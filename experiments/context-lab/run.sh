@@ -12,3 +12,9 @@ docker run --rm --platform linux/amd64 --network none --read-only \
     -v rust-agent-target:/target:ro "$image" /target/release/examples/parentage
 docker run --rm --platform linux/amd64 --network none --read-only \
     -v rust-agent-target:/target:ro "$image" /target/release/examples/lifecycle
+if [ "${CHECK_DISPATCH:-0}" = 1 ]; then
+    docker run --rm --platform linux/amd64 --network none \
+        -v "$PWD:/src:ro" -w /src -v rust-agent-target:/target \
+        -v rust-agent-registry:/usr/local/cargo/registry:ro \
+        -e CARGO_TARGET_DIR=/target "$image" python3 context-lab/dispatch.py
+fi
