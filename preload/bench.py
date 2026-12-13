@@ -30,6 +30,8 @@ async def run(variant, preload, size, high=False, bench=False, pressure=False,
     if config:
         cfg.update(config)
     sensors = cfg["sensors"]
+    wants_metrics = cfg["runtime"]["metrics_interval_ms"] > 0
+    snapshots = []
     active = cfg["enabled"] and cfg["sample_rate"] > 0
     units = (int(sensors["http_server"]) + 2 * sensors["http_client"]) if active else 0
     partial = 0 < cfg["sample_rate"] < 1
@@ -87,6 +89,9 @@ os.execv(sys.argv[1],sys.argv[1:])
                     recorded.set()
                     continue
                 if line.startswith(b"{"):
+                    if wants_metrics and b'"type":"metrics"' in line:
+                        snapshots.append(json.loads(line))
+                        continue
                     lines.append(line)
                     if len(lines) == units * count:
                         recorded.set()
@@ -135,6 +140,11 @@ os.execv(sys.argv[1],sys.argv[1:])
             if session:
                 session.stop()
             cpu, rss = usage(proc.pid)
+            if wants_metrics:
+                for _ in range(100):
+                    if snapshots and snapshots[-1]["http.server"]["request.duration_ns"]["count"] == count:
+                        break
+                    await aio.sleep(.02)
             if config or check_logs:
                 await aio.sleep(.15)
         finally:
@@ -153,6 +163,14 @@ os.execv(sys.argv[1],sys.argv[1:])
         assert diagnostics and all(b"component=http_server " in l and b"SECRET" not in l for l in diagnostics)
     else:
         assert not diagnostics, diagnostics[:2]
+    if wants_metrics:
+        last = snapshots[-1]
+        assert last["http.server"]["request.duration_ns"]["count"] == count
+        assert last["http.client"]["request.duration_ns"]["count"] == 2 * count
+        assert last["http.client"]["errors"] == count
+        assert last["agent"]["queue_lost"] == 0
+        if profile:
+            (profile / "metrics.json").write_text(json.dumps(last, indent=2) + "\n")
     paths = [f"/{branch}/{i}" for i in range(count) for branch in ("stock", "price")]
     assert Counter(calls) == Counter((p, False) for p in paths)
     if pressure:
@@ -206,16 +224,22 @@ os.execv(sys.argv[1],sys.argv[1:])
 
 async def main():
     if len(sys.argv) > 1:
-        for mode in ("control", "full", "sample10"):
+        for mode in ("control", "full", "sample10", "metrics_only", "metrics10"):
+            cfg = {"sample_rate": .1} if mode == "sample10" else None
+            if mode.startswith("metrics"):
+                cfg = {"sample_rate": 0 if mode == "metrics_only" else .1,
+                       "runtime": {"metrics_interval_ms": 250}}
             print(mode, await run("ordinary", mode != "control", 6000, bench=True,
                                   profile=Path(sys.argv[1]) / mode,
-                                  config={"sample_rate": .1} if mode == "sample10" else None))
+                                  config=cfg))
         return
     for variant in VARIANTS:
         for size in (1, 100):
             for enabled in (False, True):
                 await aio.wait_for(run(variant, enabled, size), 35)
             print("ok", variant, size, "control + preload")
+    await run("ordinary", True, 100, config={"sample_rate": 0, "runtime": {"metrics_interval_ms": 100}})
+    print("ok 100 SERVER + 200 CLIENT with zero spans")
     await run("ordinary", True, 1, high=True)
     print("ok high fd")
     await aio.wait_for(run("ordinary", True, 1100, pressure=True), 30)

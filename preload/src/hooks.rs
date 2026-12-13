@@ -1,10 +1,15 @@
+use crate::metrics::Connection;
 use crate::{config::Config, exchange::Exchange};
 use libc::{c_int, c_void, iovec};
-use rust_agent::span::Kind;
+use rust_agent::span::{Kind, Outcome};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex, OnceLock},
+};
+use std::{
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
 };
 
 struct Socket {
@@ -66,11 +71,18 @@ fn cookie(fd: c_int) -> Option<u64> {
     (rc == 0).then_some(value)
 }
 
-pub fn register(fd: c_int, kind: Kind) {
+pub extern "C" fn shutdown() {
+    crate::preserve_errno(|| {
+        if let Some(Some(c)) = CONFIG.get() {
+            c.shutdown()
+        }
+    });
+}
+pub fn register(fd: c_int, kind: Kind, connect: Option<(Instant, Duration)>, errno: c_int) {
     let Some(config) = CONFIG.get_or_init(Config::load) else {
         return;
     };
-    if !config.enabled(kind) {
+    if !config.enabled(kind) || config.stopping.load(Relaxed) {
         return;
     }
     let mut ty = 0i32;
@@ -88,16 +100,41 @@ pub fn register(fd: c_int, kind: Kind) {
     {
         return;
     }
+    if !matches!(errno, 0 | libc::EINPROGRESS) {
+        if let Some(reason) = failure(errno, false) {
+            config.stats.role(kind).connect_failed();
+            config.log.send(
+                kind.into(),
+                if errno == libc::ETIMEDOUT {
+                    "connect_timeout"
+                } else {
+                    reason
+                },
+                fd as u64,
+                0,
+            );
+        }
+        return;
+    }
     let Some(id) = cookie(fd) else { return };
+    let Some(connection) = Connection::new(&config.stats, kind, config.runtime.max_connections)
+    else {
+        return;
+    };
+    let mut exchange = Exchange::new(kind);
+    exchange.metrics = config.runtime.metrics_interval_ms > 0;
+    if let Some((started, elapsed)) = connect {
+        if errno == 0 {
+            exchange.connected = Some(elapsed);
+            connection.role().connected(elapsed)
+        } else {
+            exchange.connecting = Some(started)
+        }
+    }
+    exchange.connection = Some(connection);
     config.log.send(kind.into(), "registered", fd as u64, 0);
     if let Ok(mut map) = table(fd).lock() {
-        map.insert(
-            fd,
-            Socket {
-                id,
-                exchange: Exchange::new(kind),
-            },
-        );
+        map.insert(fd, Socket { id, exchange });
     }
 }
 enum Io {
@@ -173,6 +210,11 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
         return;
     }
     // The usual case is one completion. Allocate overflow only for pipelining.
+    if !matches!(event, Io::Eof)
+        && let Some(start) = x.connecting.take()
+    {
+        x.first_io = Some(start.elapsed());
+    }
     let mut first = None;
     let mut more = Vec::new();
     let mut complete = |e| {
@@ -204,7 +246,8 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
         });
         if failed {
             config.log.send(kind.into(), "unsupported", fd as u64, 0);
-            x.end(false, &mut complete)
+            config.stats.invalid.fetch_add(1, Relaxed);
+            x.abort(Outcome::Failure("protocol_error"), &mut complete)
         }
         failed
     };
@@ -215,6 +258,47 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
     for e in first.into_iter().chain(more) {
         config.submit(e)
     }
+}
+
+fn failure(errno: c_int, read: bool) -> Option<&'static str> {
+    match errno {
+        libc::ECONNRESET => Some("connection_reset"),
+        libc::ECONNREFUSED => Some("connection_refused"),
+        libc::ETIMEDOUT => Some(if read {
+            "read_timeout"
+        } else {
+            "write_timeout"
+        }),
+        libc::EPIPE => Some("broken_pipe"),
+        libc::ENETUNREACH => Some("network_unreachable"),
+        libc::EHOSTUNREACH => Some("host_unreachable"),
+        libc::ECONNABORTED => Some("connection_aborted"),
+        _ => None,
+    }
+}
+fn io_error(fd: c_int, read: bool) {
+    let Some(reason) = failure(unsafe { *libc::__errno_location() }, read) else {
+        return;
+    };
+    crate::preserve_errno(|| {
+        let Some(Some(c)) = CONFIG.get() else { return };
+        let Ok(mut slots) = table(fd).lock() else {
+            return;
+        };
+        let Some(mut socket) = slots.remove(&fd) else {
+            return;
+        };
+        drop(slots);
+        if cookie(fd) != Some(socket.id) {
+            return;
+        }
+        let x = &mut socket.exchange;
+        if x.connecting.is_some() && x.observed.is_none() {
+            c.stats.role(x.kind).connect_failed()
+        }
+        c.log.send(x.kind.into(), reason, fd as u64, 0);
+        x.abort(Outcome::Failure(reason), |e| c.submit(e));
+    });
 }
 
 type Receive = unsafe extern "C" fn(c_int, *mut c_void, usize, c_int) -> isize;
@@ -235,12 +319,75 @@ macro_rules! next {
     }};
 }
 
+// SO_ERROR is read-and-clear. Observe the application's successful read only.
+// Never issue a separate SO_ERROR query, including on EINPROGRESS.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn getsockopt(
+    fd: c_int,
+    level: c_int,
+    opt: c_int,
+    val: *mut c_void,
+    len: *mut libc::socklen_t,
+) -> c_int {
+    type Get =
+        unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, *mut libc::socklen_t) -> c_int;
+    let original = next!(c"getsockopt", Get);
+    let result = unsafe { original(fd, level, opt, val, len) };
+    if result == 0
+        && level == libc::SOL_SOCKET
+        && opt == libc::SO_ERROR
+        && !val.is_null()
+        && !len.is_null()
+        && unsafe { len.read_unaligned() } as usize == size_of::<c_int>()
+    {
+        let code = unsafe { val.cast::<c_int>().read_unaligned() };
+        crate::preserve_errno(|| {
+            let Some(Some(config)) = CONFIG.get() else {
+                return;
+            };
+            let Ok(mut slots) = table(fd).lock() else {
+                return;
+            };
+            let Some(socket) = slots.get_mut(&fd) else {
+                return;
+            };
+            let x = &mut socket.exchange;
+            let Some(start) = x.connecting else { return };
+            if x.observed.is_some() || cookie(fd) != Some(socket.id) {
+                return;
+            }
+            if code == 0 {
+                // A zero status alone does not establish a connected peer.
+                if let Some(peer) = address(fd, false) {
+                    x.endpoints.peer = Some(peer);
+                    x.endpoints.local = address(fd, true);
+                    let elapsed = start.elapsed();
+                    x.observed = Some(elapsed);
+                    config.stats.role(x.kind).observed(elapsed);
+                }
+            } else if !matches!(code, libc::EINPROGRESS | libc::EALREADY | libc::EAGAIN) {
+                let reason = match code {
+                    libc::ETIMEDOUT => "connect_timeout",
+                    _ => failure(code, false).unwrap_or("connect_error"),
+                };
+                config.stats.role(x.kind).connect_failed();
+                config.log.send(x.kind.into(), reason, fd as u64, 0);
+                slots.remove(&fd);
+            }
+        });
+    }
+    result
+}
+
 // All three functions forward the original ABI and inspect only the successful
 // byte count. The matching limit depends on the direction of the exchange.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
     let original = next!(c"recv", Receive);
     let n = unsafe { original(fd, buf, len, flags) };
+    if n < 0 {
+        io_error(fd, true)
+    }
     if n >= 0 && len > 0 && flags & (libc::MSG_PEEK | libc::MSG_TRUNC) == 0 {
         crate::preserve_errno(|| {
             let event = if n == 0 { Io::Eof } else { Io::Receive };
@@ -256,6 +403,9 @@ unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int)
 unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize {
     let original = next!(c"send", SendBytes);
     let n = unsafe { original(fd, buf, len, flags) };
+    if n < 0 {
+        io_error(fd, false)
+    }
     if n > 0 {
         crate::preserve_errno(|| {
             observe(fd, Io::Send, |state| {
@@ -270,6 +420,9 @@ unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_in
 unsafe extern "C" fn writev(fd: c_int, vec: *const iovec, count: c_int) -> isize {
     let original = next!(c"writev", WriteVec);
     let n = unsafe { original(fd, vec, count) };
+    if n < 0 {
+        io_error(fd, false)
+    }
     if n > 0 {
         crate::preserve_errno(|| {
             observe(fd, Io::Send, |state| {
@@ -322,4 +475,19 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
         });
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retryable_errors_do_not_end_pending_requests() {
+        for errno in [libc::EAGAIN, libc::EINTR, libc::EINPROGRESS] {
+            assert!(failure(errno, true).is_none())
+        }
+        assert_eq!(failure(libc::ETIMEDOUT, true), Some("read_timeout"));
+        assert_eq!(failure(libc::ETIMEDOUT, false), Some("write_timeout"));
+        assert_eq!(failure(libc::ECONNRESET, true), Some("connection_reset"));
+        assert_eq!(failure(libc::EPIPE, false), Some("broken_pipe"));
+    }
 }

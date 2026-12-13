@@ -1,5 +1,8 @@
-use crate::exchange::{Event, export};
 use crate::logging::{Logger, Logging};
+use crate::{
+    exchange::{Event, export},
+    metrics::Stats,
+};
 use rust_agent::span::Kind;
 use serde::Deserialize;
 use std::{
@@ -7,10 +10,11 @@ use std::{
     fs::OpenOptions,
     io::Read,
     os::unix::fs::OpenOptionsExt,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{atomic::Ordering, mpsc},
+};
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
 };
 
 use crate::settings::Sensors;
@@ -26,6 +30,28 @@ struct Settings {
     sample_rate: f64,
     #[serde(default)]
     logging: Logging,
+    #[serde(default)]
+    runtime: Runtime,
+}
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Runtime {
+    pub metrics_interval_ms: u64,
+    pub max_connections: u64,
+    pub max_field_bytes: u64,
+    pub queue_capacity: usize,
+    pub shutdown_ms: u64,
+}
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            metrics_interval_ms: 0,
+            max_connections: 4096,
+            max_field_bytes: 16 * 1024 * 1024,
+            queue_capacity: 2048,
+            shutdown_ms: 100,
+        }
+    }
 }
 fn full() -> f64 {
     1.0
@@ -34,8 +60,12 @@ fn full() -> f64 {
 pub struct Config {
     pub sensors: Arc<Sensors>,
     pub rate: f64,
-    tx: mpsc::SyncSender<Event>,
-    lost: AtomicU64,
+    tx: mpsc::SyncSender<Option<Event>>,
+    pub runtime: Runtime,
+    pub stats: Arc<Stats>,
+    pub stopping: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    pid: u32,
     pub log: Logger,
 }
 
@@ -59,7 +89,11 @@ impl Config {
         let mut settings: Settings = serde_json::from_slice(&bytes).ok()?;
         if !settings.enabled
             || !(0.0..=1.0).contains(&settings.sample_rate)
-            || settings.sample_rate == 0.0
+            || (settings.sample_rate == 0.0 && settings.runtime.metrics_interval_ms == 0)
+            || !(1..=65536).contains(&settings.runtime.queue_capacity)
+            || !(1..=1000000).contains(&settings.runtime.max_connections)
+            || settings.runtime.shutdown_ms > 5000
+            || !matches!(settings.runtime.metrics_interval_ms, 0 | 100..=86400000)
         {
             return None;
         }
@@ -70,29 +104,67 @@ impl Config {
             .ok()
             .or(settings.service_name)
             .unwrap_or_else(|| "unknown_service".into());
-        let (tx, rx) = mpsc::sync_channel(2048);
+        let runtime = settings.runtime;
+        let (tx, rx) = mpsc::sync_channel(runtime.queue_capacity);
+        let stats = Arc::new(Stats::with_limit(runtime.max_field_bytes));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (counters, stop, finished, params) = (
+            stats.clone(),
+            stopping.clone(),
+            done.clone(),
+            runtime.clone(),
+        );
         let log = Logger::start(settings.logging);
         std::thread::Builder::new()
             .name("agent-export".into())
-            .spawn(move || export(rx, &service, worker))
+            .spawn(move || {
+                export(rx, &service, worker, &counters, &params, &stop);
+                finished.store(true, Ordering::Release)
+            })
             .ok()?;
+        unsafe {
+            libc::atexit(crate::hooks::shutdown);
+        }
         Some(Self {
             sensors,
             rate: settings.sample_rate,
             tx,
-            lost: AtomicU64::new(0),
+            stats,
+            stopping,
+            done,
+            runtime,
+            pid: std::process::id(),
             log,
         })
     }
     pub fn enabled(&self, k: Kind) -> bool {
         self.sensors.get(k).enabled
     }
+    pub fn shutdown(&self) {
+        if self.pid != std::process::id() || self.stopping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.try_send(None);
+        let start = Instant::now();
+        while !self.done.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_millis(self.runtime.shutdown_ms)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     pub fn submit(&self, event: Event) {
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        self.stats.created.fetch_add(1, Ordering::Relaxed);
         let component = event.kind.into();
         let (label, code) = event.diagnostic();
         let us = event.elapsed.as_micros() as u64;
-        if self.tx.try_send(event).is_err() {
-            let total = self.lost.fetch_add(1, Ordering::Relaxed) + 1;
+        self.stats.queued.fetch_add(1, Ordering::Relaxed);
+        if self.tx.try_send(Some(event)).is_err() {
+            self.stats.queued.fetch_sub(1, Ordering::Relaxed);
+            let total = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if total.is_power_of_two() {
                 self.log
                     .send(crate::logging::Component::Exporter, "queue_lost", total, 0)

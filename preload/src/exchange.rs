@@ -1,4 +1,8 @@
 use crate::{
+    config::Runtime,
+    metrics::{Connection, Measurement, Stats},
+};
+use crate::{
     framing::Body,
     settings::{Sensor, Sensors},
 };
@@ -7,6 +11,10 @@ use rust_agent::{
     attributes::{self, Policy},
     context,
     span::{Kind, Outcome, Record, Recorder},
+};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Relaxed},
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -30,7 +38,20 @@ struct Size {
     body: u64,
 }
 
+#[derive(Default)]
+struct Timing {
+    request_headers: Duration,
+    request_done: Option<Duration>,
+    first_byte: Option<Duration>,
+    response_headers: Option<Duration>,
+    connect: Option<Duration>,
+    observed: Option<Duration>,
+    first_io: Option<Duration>,
+    reused: bool,
+}
 pub struct Event {
+    timing: Timing,
+    lease: Option<crate::metrics::Fields>,
     pub kind: Kind,
     start: Instant,
     wall: SystemTime,
@@ -121,6 +142,11 @@ impl Builder {
     }
 }
 impl Event {
+    fn budget_ok(&mut self) -> bool {
+        self.lease
+            .as_mut()
+            .is_none_or(|lease| lease.retain(self.fields.capacity()))
+    }
     pub fn diagnostic(&self) -> (&'static str, u64) {
         match self.outcome {
             Outcome::Response(code) => ("response", code.into()),
@@ -182,6 +208,25 @@ impl Event {
                 attrs.insert("http.route".into(), route.into());
             }
         }
+        let t = self.timing;
+        for (key, time) in [
+            ("agent.http.request_headers_ns", Some(t.request_headers)),
+            ("agent.http.request_complete_ns", t.request_done),
+            ("agent.http.ttfb_ns", t.first_byte),
+            ("agent.http.response_headers_ns", t.response_headers),
+            (
+                "agent.http.response_body_ns",
+                t.response_headers.and_then(|v| self.elapsed.checked_sub(v)),
+            ),
+            ("agent.tcp.connect_ns", t.connect),
+            ("agent.tcp.connect_observed_ns", t.observed),
+            ("agent.tcp.connect_to_first_io_ns", t.first_io),
+        ] {
+            if let Some(value) = time {
+                attrs.insert(key.into(), (value.as_nanos() as u64).into());
+            }
+        }
+        attrs.insert("agent.http.connection_reused".into(), t.reused.into());
         attrs.insert("network.protocol.name".into(), "http".into());
         attrs.insert("network.transport".into(), "tcp".into());
         attrs.insert("url.scheme".into(), "http".into());
@@ -231,37 +276,81 @@ impl Event {
     }
 }
 
-pub fn export(rx: Receiver<Event>, service: &str, sensors: Arc<Sensors>) {
+pub fn export(
+    rx: Receiver<Option<Event>>,
+    service: &str,
+    sensors: Arc<Sensors>,
+    stats: &Stats,
+    params: &Runtime,
+    stopping: &AtomicBool,
+) {
     let recorder = Recorder::new(service);
     let mut builders = [Kind::Server, Kind::Client].map(|kind| Builder::new(sensors.get(kind)));
     let mut out = std::io::stderr();
     let mut line = Vec::with_capacity(4096);
-    // Batch ready records only. Never wait for another request to flush.
-    while let Ok(first) = rx.recv() {
+    let interval = Duration::from_millis(params.metrics_interval_ms);
+    let mut last = Instant::now();
+    loop {
+        let stop = stopping.load(Acquire);
+        let drained = stop && stats.queued.load(Relaxed) == 0;
+        if !interval.is_zero() && (drained || last.elapsed() >= interval) {
+            let snapshot = stats.snapshot(service, params.queue_capacity, drained);
+            if writeln!(out, "{snapshot}").is_err() {
+                stats.write_errors.fetch_add(1, Relaxed);
+            }
+            last = Instant::now();
+        }
+        if drained {
+            break;
+        }
+        let first = if interval.is_zero() {
+            match rx.recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(interval.saturating_sub(last.elapsed())) {
+                Ok(e) => e,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        };
+        let Some(first) = first else { continue };
         line.clear();
-        for event in std::iter::once(first).chain(rx.try_iter().take(3)) {
+        let mut batch = 0;
+        for event in std::iter::once(first).chain(rx.try_iter().take(3).flatten()) {
+            stats.queued.fetch_sub(1, Relaxed);
             let kind = event.kind;
             let Some(record) = event.record(
                 &recorder,
                 &mut builders[usize::from(kind == Kind::Client)],
                 sensors.get(kind),
             ) else {
+                stats.failed.fetch_add(1, Relaxed);
                 continue;
             };
             let offset = line.len();
             if serde_json::to_writer(&mut line, &record).is_ok() {
                 line.push(b'\n');
+                batch += 1
             } else {
-                line.truncate(offset)
+                line.truncate(offset);
+                stats.failed.fetch_add(1, Relaxed);
             }
         }
         if out.write_all(&line).is_err() {
-            break;
+            stats.failed.fetch_add(batch, Relaxed);
+            stats.write_errors.fetch_add(1, Relaxed);
+            std::thread::sleep(Duration::from_millis(10));
+        } else {
+            stats.exported.fetch_add(batch, Relaxed);
         }
     }
 }
 
 struct Pending {
+    start: Instant,
+    measurement: Option<Measurement>,
     head: bool,
     event: Option<Event>,
     status: Option<u16>,
@@ -300,6 +389,13 @@ impl Stream {
 pub struct Exchange {
     pub kind: Kind,
     pub endpoints: Endpoints,
+    pub connection: Option<Connection>,
+    pub connecting: Option<Instant>,
+    pub connected: Option<Duration>,
+    pub observed: Option<Duration>,
+    pub first_io: Option<Duration>,
+    pub metrics: bool,
+    reused: bool,
     input: Stream,
     output: Stream,
     start: Option<(Instant, SystemTime)>,
@@ -310,6 +406,13 @@ impl Exchange {
         Self {
             kind,
             endpoints: Endpoints::default(),
+            connection: None,
+            connecting: None,
+            connected: None,
+            observed: None,
+            first_io: None,
+            metrics: false,
+            reused: false,
             input: Stream::default(),
             output: Stream::default(),
             start: None,
@@ -346,7 +449,17 @@ impl Exchange {
                     self.pending.front_mut()
                 }
                 .ok_or(())?;
+                if let Some(m) = &mut p.measurement {
+                    if request {
+                        m.request += payload
+                    } else {
+                        m.response += payload
+                    }
+                }
                 if let Some(e) = &mut p.event {
+                    if request && stream.body.done() {
+                        e.timing.request_done = Some(e.start.elapsed());
+                    }
                     let size = if request {
                         &mut e.request
                     } else {
@@ -362,6 +475,18 @@ impl Exchange {
             }
             if request && self.start.is_none() {
                 self.start = Some((Instant::now(), SystemTime::now()))
+            }
+            if !request
+                && stream.buf.is_empty()
+                && let Some(p) = self.pending.front_mut()
+            {
+                let elapsed = p.start.elapsed();
+                if let Some(e) = &mut p.event {
+                    e.timing.first_byte.get_or_insert(elapsed);
+                }
+                if let Some(m) = &mut p.measurement {
+                    m.first.get_or_insert(elapsed);
+                }
             }
             if !stream.header(&mut data)? {
                 break;
@@ -396,10 +521,20 @@ impl Exchange {
                 stream.body = Body::from_headers(r.headers, true)?;
                 let (start, wall) = self.start.take().ok_or(())?;
                 let head = method == Method::HEAD;
-                let event = if s.exclude_paths.iter().any(|p| p == path) {
+                let excluded = s.exclude_paths.iter().any(|p| p == path);
+                let measurement = if !excluded && self.metrics {
+                    self.connection.as_ref().map(|c| Measurement::new(c, start))
+                } else {
+                    None
+                };
+                let reused = std::mem::replace(&mut self.reused, true);
+                let mut event = if excluded {
                     log("excluded");
                     None
-                } else if rate < 1.0 && rand::random::<f64>() >= rate {
+                } else if rate == 0.0 || (rate < 1.0 && rand::random::<f64>() >= rate) {
+                    if let Some(c) = &self.connection {
+                        c.stats().sampled_out.fetch_add(1, Relaxed);
+                    }
                     log("sampled_out");
                     None
                 } else {
@@ -417,7 +552,18 @@ impl Exchange {
                     let mut fields = Vec::with_capacity(path.len() + 192);
                     fields.extend_from_slice(path.as_bytes());
                     collect(&mut fields, r.headers, s, true, self.kind);
+                    let elapsed = start.elapsed();
                     Some(Event {
+                        lease: self.connection.as_ref().map(crate::metrics::Fields::new),
+                        timing: Timing {
+                            request_headers: elapsed,
+                            request_done: stream.body.done().then_some(elapsed),
+                            observed: if reused { None } else { self.observed },
+                            connect: if reused { None } else { self.connected },
+                            first_io: if reused { None } else { self.first_io },
+                            reused,
+                            ..Timing::default()
+                        },
                         kind: self.kind,
                         start,
                         wall,
@@ -437,7 +583,15 @@ impl Exchange {
                         response: Size::default(),
                     })
                 };
+                if let Some(e) = &mut event
+                    && !e.budget_ok()
+                {
+                    event = None;
+                    log("field_limit");
+                }
                 self.pending.push_back(Pending {
+                    start,
+                    measurement,
                     head,
                     event,
                     status: None,
@@ -468,7 +622,12 @@ impl Exchange {
                     Body::from_headers(r.headers, false)?
                 };
                 if let Some(e) = &mut p.event {
-                    collect(&mut e.fields, r.headers, s, false, self.kind)
+                    e.timing.response_headers = Some(e.start.elapsed());
+                    collect(&mut e.fields, r.headers, s, false, self.kind);
+                    if !e.budget_ok() {
+                        p.event = None;
+                        log("field_limit");
+                    }
                 }
                 stream.clear();
                 if stream.body.done() {
@@ -484,6 +643,9 @@ impl Exchange {
     fn finish(&mut self, emit: &mut impl FnMut(Event)) -> Result<(), ()> {
         let p = self.pending.pop_front().ok_or(())?;
         let code = p.status.ok_or(())?;
+        if let Some(m) = p.measurement {
+            m.finish(Outcome::Response(code))
+        }
         if let Some(mut e) = p.event {
             e.elapsed = e.start.elapsed();
             e.outcome = Outcome::Response(code);
@@ -499,14 +661,21 @@ impl Exchange {
         if eof && matches!(self.output.body, Body::Close) {
             let _ = self.finish(&mut emit);
         }
+        let outcome = if eof && self.kind == Kind::Client {
+            Outcome::Failure("unexpected_eof")
+        } else {
+            Outcome::Dropped
+        };
+        self.abort(outcome, emit)
+    }
+    pub fn abort(&mut self, outcome: Outcome, mut emit: impl FnMut(Event)) {
         for p in self.pending.drain(..) {
+            if let Some(m) = p.measurement {
+                m.finish(outcome)
+            }
             if let Some(mut e) = p.event {
                 e.elapsed = e.start.elapsed();
-                e.outcome = if eof && self.kind == Kind::Client {
-                    Outcome::Failure("unexpected_eof")
-                } else {
-                    Outcome::Dropped
-                };
+                e.outcome = outcome;
                 emit(e)
             }
         }

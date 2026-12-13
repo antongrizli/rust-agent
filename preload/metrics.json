@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "service_name": "service-a",
+  "sensors": {
+    "http_client": true,
+    "http_server": true
+  },
+  "sample_rate": 0.1,
+  "runtime": {
+    "metrics_interval_ms": 10000,
+    "queue_capacity": 2048,
+    "max_connections": 4096,
+    "max_field_bytes": 16777216,
+    "shutdown_ms": 100
+  }
+}

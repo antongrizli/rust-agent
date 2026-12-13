@@ -5,6 +5,7 @@ mod exchange;
 mod framing;
 mod hooks;
 mod logging;
+mod metrics;
 mod settings;
 use libc::{c_int, sockaddr, socklen_t};
 use rust_agent::span::Kind;
@@ -53,7 +54,7 @@ pub unsafe extern "C" fn accept4(
     };
     let result = unsafe { accept(fd, address, length, flags) };
     if result >= 0 {
-        preserve_errno(|| hooks::register(result, Kind::Server));
+        preserve_errno(|| hooks::register(result, Kind::Server, None, 0));
     }
     result
 }
@@ -71,9 +72,13 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const sockaddr, length: so
         unsafe { *libc::__errno_location() = libc::ENOSYS };
         return -1;
     };
+    let started = std::time::Instant::now();
     let result = unsafe { connect(fd, address, length) };
-    if result == 0 || unsafe { *libc::__errno_location() } == libc::EINPROGRESS {
-        preserve_errno(|| hooks::register(fd, Kind::Client));
-    }
+    let errno = if result == 0 {
+        0
+    } else {
+        unsafe { *libc::__errno_location() }
+    };
+    preserve_errno(|| hooks::register(fd, Kind::Client, Some((started, started.elapsed())), errno));
     result
 }

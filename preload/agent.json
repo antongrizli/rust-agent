@@ -6,6 +6,13 @@
     "http_server": true
   },
   "sample_rate": 1.0,
+  "runtime": {
+    "metrics_interval_ms": 0,
+    "queue_capacity": 2048,
+    "max_connections": 4096,
+    "max_field_bytes": 16777216,
+    "shutdown_ms": 100
+  },
   "logging": {
     "components": [],
     "output": "file",

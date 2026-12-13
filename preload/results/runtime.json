@@ -1,0 +1,782 @@
+{
+  "control": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 0,
+      "peak_rss_kib": 11088,
+      "cpu_ms": 640.0,
+      "p50_ms": 1.030083,
+      "p95_ms": 1.339667,
+      "p99_ms": 1.984708
+    },
+    "sched": {
+      "elapsed_ms": 854.053959,
+      "minor_faults": 15267,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 76.018677,
+          "runnable_wait_ms": 0.186539,
+          "slices": 3095
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 283.810247,
+          "runnable_wait_ms": 0.587252,
+          "slices": 7356
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 284.161353,
+          "runnable_wait_ms": 0.53713,
+          "slices": 7365
+        }
+      ]
+    },
+    "perf_log": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.\n\n\n"
+  },
+  "full": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 18060,
+      "peak_rss_kib": 14316,
+      "cpu_ms": 880.0,
+      "p50_ms": 0.86975,
+      "p95_ms": 1.129209,
+      "p99_ms": 1.674333
+    },
+    "sched": {
+      "elapsed_ms": 782.518334,
+      "minor_faults": 12726,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 85.213508,
+          "runnable_wait_ms": 0.623662,
+          "slices": 3047
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 306.446599,
+          "runnable_wait_ms": 0.530572,
+          "slices": 5781
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 306.498051,
+          "runnable_wait_ms": 0.44371,
+          "slices": 5704
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 181.966968,
+          "runnable_wait_ms": 0.360006,
+          "slices": 943
+        }
+      ]
+    },
+    "perf_log": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.\n\n\n"
+  },
+  "metrics10": {
+    "metrics": {
+      "agent": {
+        "created": 1820,
+        "export_cpu_ns": 52475253,
+        "export_failed": 0,
+        "exported": 1820,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 1627,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 16240,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      },
+      "bounds_bytes": [
+        0,
+        128,
+        512,
+        1024,
+        4096,
+        16384,
+        65536,
+        1048576,
+        16777216
+      ],
+      "bounds_ns": [
+        100000,
+        500000,
+        1000000,
+        2000000,
+        5000000,
+        10000000,
+        100000000,
+        1000000000,
+        10000000000
+      ],
+      "final": false,
+      "http.client": {
+        "active_requests": 0,
+        "connect.duration_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "connect.errors": 0,
+        "connect.observed_ns": {
+          "count": 20,
+          "counts": [
+            1,
+            9,
+            2,
+            7,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 17470416
+        },
+        "connection.duration_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "dropped": 0,
+        "errors": 6020,
+        "open_connections": 20,
+        "request.body.size": {
+          "count": 12040,
+          "counts": [
+            12040,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "request.duration_ns": {
+          "count": 12040,
+          "counts": [
+            2642,
+            9379,
+            2,
+            15,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 1590901721
+        },
+        "response.body.size": {
+          "count": 12040,
+          "counts": [
+            12040,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "response.first_byte_ns": {
+          "count": 12040,
+          "counts": [
+            2766,
+            9257,
+            2,
+            13,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 1578386508
+        }
+      },
+      "http.server": {
+        "active_requests": 0,
+        "connect.duration_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "connect.errors": 0,
+        "connect.observed_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "connection.duration_ns": {
+          "count": 6020,
+          "counts": [
+            0,
+            71,
+            5600,
+            323,
+            25,
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "sum": 4616344249
+        },
+        "dropped": 0,
+        "errors": 0,
+        "open_connections": 0,
+        "request.body.size": {
+          "count": 6020,
+          "counts": [
+            6020,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "request.duration_ns": {
+          "count": 6020,
+          "counts": [
+            2,
+            5994,
+            12,
+            0,
+            11,
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "sum": 1309359670
+        },
+        "response.body.size": {
+          "count": 6020,
+          "counts": [
+            0,
+            6020,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 42140
+        },
+        "response.first_byte_ns": {
+          "count": 6020,
+          "counts": [
+            2,
+            5994,
+            12,
+            1,
+            10,
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "sum": 1301329410
+        }
+      },
+      "service.name": "service-a",
+      "type": "metrics",
+      "unix_ms": 1797199844822
+    },
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 1820,
+      "peak_rss_kib": 14320,
+      "cpu_ms": 720.0,
+      "p50_ms": 0.857167,
+      "p95_ms": 1.18675,
+      "p99_ms": 1.735875
+    },
+    "sched": {
+      "elapsed_ms": 762.611542,
+      "minor_faults": 14563,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 85.362429,
+          "runnable_wait_ms": 17.347206,
+          "slices": 3899
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 301.500735,
+          "runnable_wait_ms": 0.415755,
+          "slices": 6838
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 301.062782,
+          "runnable_wait_ms": 0.476412,
+          "slices": 6821
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 35.061502,
+          "runnable_wait_ms": 0.186584,
+          "slices": 1212
+        }
+      ]
+    },
+    "perf_log": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.\n\n\n"
+  },
+  "metrics_only": {
+    "metrics": {
+      "agent": {
+        "created": 0,
+        "export_cpu_ns": 6717708,
+        "export_failed": 0,
+        "exported": 0,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 0,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 18060,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      },
+      "bounds_bytes": [
+        0,
+        128,
+        512,
+        1024,
+        4096,
+        16384,
+        65536,
+        1048576,
+        16777216
+      ],
+      "bounds_ns": [
+        100000,
+        500000,
+        1000000,
+        2000000,
+        5000000,
+        10000000,
+        100000000,
+        1000000000,
+        10000000000
+      ],
+      "final": false,
+      "http.client": {
+        "active_requests": 0,
+        "connect.duration_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "connect.errors": 0,
+        "connect.observed_ns": {
+          "count": 20,
+          "counts": [
+            1,
+            5,
+            6,
+            3,
+            5,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 25201418
+        },
+        "connection.duration_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "dropped": 0,
+        "errors": 6020,
+        "open_connections": 20,
+        "request.body.size": {
+          "count": 12040,
+          "counts": [
+            12040,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "request.duration_ns": {
+          "count": 12040,
+          "counts": [
+            2921,
+            9076,
+            24,
+            16,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 1582029102
+        },
+        "response.body.size": {
+          "count": 12040,
+          "counts": [
+            12040,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "response.first_byte_ns": {
+          "count": 12040,
+          "counts": [
+            3029,
+            8970,
+            24,
+            14,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 1569701365
+        }
+      },
+      "http.server": {
+        "active_requests": 0,
+        "connect.duration_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "connect.errors": 0,
+        "connect.observed_ns": {
+          "count": 0,
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "connection.duration_ns": {
+          "count": 6020,
+          "counts": [
+            0,
+            31,
+            5799,
+            172,
+            11,
+            6,
+            1,
+            0,
+            0,
+            0
+          ],
+          "sum": 4411801768
+        },
+        "dropped": 0,
+        "errors": 0,
+        "open_connections": 0,
+        "request.body.size": {
+          "count": 6020,
+          "counts": [
+            6020,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 0
+        },
+        "request.duration_ns": {
+          "count": 6020,
+          "counts": [
+            2,
+            5981,
+            25,
+            2,
+            9,
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "sum": 1310811414
+        },
+        "response.body.size": {
+          "count": 6020,
+          "counts": [
+            0,
+            6020,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "sum": 42140
+        },
+        "response.first_byte_ns": {
+          "count": 6020,
+          "counts": [
+            2,
+            5982,
+            24,
+            2,
+            9,
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "sum": 1303036569
+        }
+      },
+      "service.name": "service-a",
+      "type": "metrics",
+      "unix_ms": 1797199843281
+    },
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 0,
+      "peak_rss_kib": 13952,
+      "cpu_ms": 650.0,
+      "p50_ms": 0.819083,
+      "p95_ms": 1.078542,
+      "p99_ms": 1.533458
+    },
+    "sched": {
+      "elapsed_ms": 707.652042,
+      "minor_faults": 12777,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 84.005651,
+          "runnable_wait_ms": 0.351205,
+          "slices": 3057
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 292.525508,
+          "runnable_wait_ms": 0.414912,
+          "slices": 5660
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 285.60821,
+          "runnable_wait_ms": 0.526411,
+          "slices": 5596
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 0.190958,
+          "runnable_wait_ms": 0.0,
+          "slices": 3
+        }
+      ]
+    },
+    "perf_log": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.\n\n\n"
+  },
+  "sample10": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 1747,
+      "peak_rss_kib": 14268,
+      "cpu_ms": 690.0,
+      "p50_ms": 0.836291,
+      "p95_ms": 1.061709,
+      "p99_ms": 1.655166
+    },
+    "sched": {
+      "elapsed_ms": 727.56775,
+      "minor_faults": 12693,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 84.129182,
+          "runnable_wait_ms": 0.483206,
+          "slices": 3053
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 295.204217,
+          "runnable_wait_ms": 0.409214,
+          "slices": 5623
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 291.812382,
+          "runnable_wait_ms": 0.471819,
+          "slices": 5673
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 28.672681,
+          "runnable_wait_ms": 0.185083,
+          "slices": 1229
+        }
+      ]
+    },
+    "perf_log": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.\n\n\n"
+  }
+}

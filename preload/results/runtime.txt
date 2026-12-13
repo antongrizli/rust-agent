@@ -1,0 +1,39 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ordinary disconnect outcomes {'/stock/1': 'response', '/price/1': 'failure', '/orders/1': 'dropped', '/orders/3': 'dropped', '/price/3': 'dropped', '/stock/3': 'dropped', '/stock/2': 'response', '/price/2': 'response', '/orders/2': 'response'}
+ok HTTP/1.1 body boundaries, pipeline, role policies, redaction and addresses
+ok sampling-independent HTTP metrics, timing, connection cap, final flush
+ok SO_ERROR unchanged, periodic snapshots and bounded shutdown under backpressure
+ok ordinary 1 control + preload
+ok ordinary 100 control + preload
+ok debug-bin 1 control + preload
+ok debug-bin 100 control + preload
+ok dynamic 1 control + preload
+ok dynamic 100 control + preload
+ok lto 1 control + preload
+ok lto 100 control + preload
+ok stripped 1 control + preload
+ok stripped 100 control + preload
+ok static 1 control + preload
+ok static 100 control + preload
+ok 100 SERVER + 200 CLIENT with zero spans
+ok high fd
+ok blocked stderr, 1100 responses, overflow reported
+ok config, sensor selection, sampling, stdout/stderr and file rotation
+trial 0 False [0.935041, 1.230209, 1.7185, 320.0, 11032]
+trial 0 True [0.990666, 1.227416, 1.340041, 450.0, 14236]
+trial 1 True [0.98325, 1.212917, 1.372583, 460.0, 14272]
+trial 1 False [0.904917, 1.136917, 1.396791, 320.0, 11092]
+trial 2 False [0.894917, 1.109625, 1.347, 320.0, 11020]
+trial 2 True [0.945375, 1.154417, 1.264708, 440.0, 14280]
+trial 3 True [0.982334, 1.250916, 2.115625, 460.0, 14268]
+trial 3 False [0.885917, 1.09225, 1.400083, 310.0, 11076]
+trial 4 False [0.89125, 1.097417, 1.26675, 320.0, 11056]
+trial 4 True [0.968792, 1.184208, 1.310375, 450.0, 14256]
+trial 5 True [0.942208, 1.197208, 1.452875, 430.0, 14244]
+trial 5 False [0.885458, 1.095625, 1.366125, 310.0, 11028]
+median False [0.8930834999999999, 1.1035210000000002, 1.3814579999999999, 320.0, 11044.0]
+median True [0.975563, 1.2050625, 1.356312, 450.0, 14262.0]
