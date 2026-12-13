@@ -7,6 +7,7 @@ mod hooks;
 mod logging;
 mod metrics;
 mod settings;
+mod tls;
 use libc::{c_int, sockaddr, socklen_t};
 use rust_agent::span::Kind;
 use std::sync::OnceLock;

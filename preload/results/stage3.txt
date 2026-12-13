@@ -1,0 +1,65 @@
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+OpenSSL 3.0.22 25 Aug 2026 (Library: OpenSSL 3.0.22 25 Aug 2026)
+openssl client 12 passive ok hellos 1 1 openssl 0 0
+openssl client 13 passive ok hellos 1 1 openssl 0 0
+openssl server 12 passive ok hellos 1 1 openssl 0 0
+openssl server 13 passive ok hellos 1 1 openssl 0 0
+openssl client 13 passive rejected hellos 1 1 openssl 0 0
+openssl client 12 openssl ok hellos 1 1 openssl 1 0
+openssl client 13 openssl ok hellos 1 1 openssl 1 0
+openssl server 12 openssl ok hellos 1 1 openssl 1 0
+openssl server 13 openssl ok hellos 1 1 openssl 1 0
+openssl client 13 openssl rejected hellos 1 1 openssl 0 1
+native client 12 passive ok hellos 1 1 openssl 0 0
+native client 13 passive ok hellos 1 1 openssl 0 0
+native server 12 passive ok hellos 1 1 openssl 0 0
+native server 13 passive rejected hellos 1 0 openssl 0 0
+native client 13 passive rejected hellos 1 1 openssl 0 0
+native client 12 openssl ok hellos 1 1 openssl 1 0
+native client 13 openssl ok hellos 1 1 openssl 1 0
+native server 12 openssl ok hellos 1 1 openssl 1 0
+native server 13 openssl rejected hellos 1 0 openssl 0 1
+native client 13 openssl rejected hellos 1 1 openssl 0 1
+rustls client 12 passive ok hellos 1 1 openssl 0 0
+rustls client 13 passive ok hellos 1 1 openssl 0 0
+rustls server 12 passive ok hellos 1 1 openssl 0 0
+rustls server 13 passive ok hellos 1 1 openssl 0 0
+rustls client 13 passive rejected hellos 1 1 openssl 0 0
+ok 40 cases, 29 successes, eight hostname mismatches, three version rejections
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ok HTTP/1.1 body boundaries, pipeline, role policies, redaction and addresses
+ok sampling-independent HTTP metrics, timing, connection cap, final flush
+ok SO_ERROR unchanged, periodic snapshots and bounded shutdown under backpressure
+ok ordinary 1 control + preload
+ok ordinary 100 control + preload
+ok debug-bin 1 control + preload
+ok debug-bin 100 control + preload
+ok dynamic 1 control + preload
+ok dynamic 100 control + preload
+ok lto 1 control + preload
+ok lto 100 control + preload
+ok stripped 1 control + preload
+ok stripped 100 control + preload
+ok static 1 control + preload
+ok static 100 control + preload
+ok 100 SERVER + 200 CLIENT with zero spans
+ok high fd
+ok blocked stderr, 1100 responses, overflow reported
+ok config, sensor selection, sampling, stdout/stderr and file rotation
+trial 0 False [0.888791, 1.182041, 1.618917, 310.0, 11040]
+trial 0 True [0.986292, 1.226041, 1.360584, 460.0, 14300]
+trial 1 True [0.993083, 1.251, 1.401833, 480.0, 14292]
+trial 1 False [0.91225, 1.132708, 1.251459, 310.0, 11016]
+trial 2 False [0.894875, 1.090834, 1.209625, 320.0, 11064]
+trial 2 True [0.96025, 1.216333, 1.362542, 440.0, 14296]
+trial 3 True [0.973, 1.217792, 1.337125, 450.0, 14308]
+trial 3 False [0.914708, 1.123666, 1.285, 320.0, 11056]
+trial 4 False [0.897708, 1.150958, 1.395458, 310.0, 11088]
+trial 4 True [0.977458, 1.202917, 1.31925, 470.0, 14328]
+trial 5 True [0.976125, 1.23125, 1.484875, 450.0, 14344]
+trial 5 False [0.904458, 1.134625, 1.409084, 310.0, 10992]
+median False [0.901083, 1.1336665, 1.340229, 310.0, 11048.0]
+median True [0.9767915, 1.2219164999999998, 1.3615629999999999, 455.0, 14304.0]

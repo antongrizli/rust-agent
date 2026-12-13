@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "service_name": "https-fixture",
+  "sensors": {
+    "http_server": true,
+    "http_client": true,
+    "tls": true
+  },
+  "runtime": { "metrics_interval_ms": 10000, "shutdown_ms": 500 }
+}

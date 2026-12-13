@@ -1,0 +1,15 @@
+[package]
+name = "https-fixture"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[features]
+openssl = ["dep:openssl"]
+native = ["dep:native-tls"]
+rustls = ["dep:rustls"]
+
+[dependencies]
+openssl = { version = "0.10", optional = true }
+native-tls = { version = "0.2", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }

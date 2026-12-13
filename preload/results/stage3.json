@@ -1,0 +1,335 @@
+{
+  "control": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 0,
+      "peak_rss_kib": 11080,
+      "cpu_ms": 630.0,
+      "p50_ms": 0.810916,
+      "p95_ms": 1.179708,
+      "p99_ms": 1.581084
+    },
+    "sched": {
+      "elapsed_ms": 714.787042,
+      "minor_faults": 13631,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 74.578514,
+          "runnable_wait_ms": 0.367329,
+          "slices": 3021
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 282.894041,
+          "runnable_wait_ms": 0.398579,
+          "slices": 5991
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 271.397798,
+          "runnable_wait_ms": 0.537884,
+          "slices": 5978
+        }
+      ]
+    },
+    "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+  },
+  "export_profile": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 18060,
+      "peak_rss_kib": 14416,
+      "cpu_ms": 910.0,
+      "p50_ms": 0.884792,
+      "p95_ms": 1.146708,
+      "p99_ms": 1.626167
+    },
+    "sched": {
+      "elapsed_ms": 795.281459,
+      "minor_faults": 12790,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 86.324009,
+          "runnable_wait_ms": 0.482705,
+          "slices": 3012
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 311.498099,
+          "runnable_wait_ms": 0.53883,
+          "slices": 5867
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 314.698722,
+          "runnable_wait_ms": 0.541873,
+          "slices": 5654
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 199.681543,
+          "runnable_wait_ms": 0.171499,
+          "slices": 960
+        }
+      ]
+    },
+    "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+    "agent": {
+      "created": 18060,
+      "export_cpu_ns": 220934332,
+      "export_failed": 0,
+      "export_profile": {
+        "build_cpu_ns": 157575119,
+        "drop_cpu_ns": 20025042,
+        "json_cpu_ns": 21759400,
+        "write_cpu_ns": 8714079,
+        "write_wall_ns": 7206070,
+        "writes": 4902
+      },
+      "exported": 18060,
+      "field_bytes": 0,
+      "field_limit_hits": 0,
+      "parse_stops": 0,
+      "peak_field_bytes": 6100,
+      "queue_capacity": 2048,
+      "queue_lost": 0,
+      "queue_size": 0,
+      "sampled_out": 0,
+      "socket_limit_hits": 0,
+      "tracked": 20,
+      "write_errors": 0
+    }
+  },
+  "full": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 18060,
+      "peak_rss_kib": 14376,
+      "cpu_ms": 890.0,
+      "p50_ms": 0.873917,
+      "p95_ms": 1.20375,
+      "p99_ms": 1.637167
+    },
+    "sched": {
+      "elapsed_ms": 789.320251,
+      "minor_faults": 12527,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 80.443147,
+          "runnable_wait_ms": 0.176787,
+          "slices": 2968
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 308.433064,
+          "runnable_wait_ms": 0.376742,
+          "slices": 5841
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 322.804985,
+          "runnable_wait_ms": 0.444956,
+          "slices": 5589
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 180.649161,
+          "runnable_wait_ms": 0.159668,
+          "slices": 1058
+        }
+      ]
+    },
+    "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+  },
+  "metrics10": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 1773,
+      "peak_rss_kib": 14364,
+      "cpu_ms": 720.0,
+      "p50_ms": 0.844667,
+      "p95_ms": 1.104375,
+      "p99_ms": 2.496958
+    },
+    "sched": {
+      "elapsed_ms": 743.296376,
+      "minor_faults": 12831,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 84.573766,
+          "runnable_wait_ms": 0.290663,
+          "slices": 3038
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 302.419833,
+          "runnable_wait_ms": 0.534296,
+          "slices": 5820
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 304.45567,
+          "runnable_wait_ms": 0.430533,
+          "slices": 5711
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 31.627214,
+          "runnable_wait_ms": 0.185043,
+          "slices": 1255
+        }
+      ]
+    },
+    "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+    "agent": {
+      "created": 1773,
+      "export_cpu_ns": 51244595,
+      "export_failed": 0,
+      "export_profile": {
+        "build_cpu_ns": 0,
+        "drop_cpu_ns": 0,
+        "json_cpu_ns": 0,
+        "write_cpu_ns": 0,
+        "write_wall_ns": 0,
+        "writes": 0
+      },
+      "exported": 1773,
+      "field_bytes": 0,
+      "field_limit_hits": 0,
+      "parse_stops": 0,
+      "peak_field_bytes": 1829,
+      "queue_capacity": 2048,
+      "queue_lost": 0,
+      "queue_size": 0,
+      "sampled_out": 16287,
+      "socket_limit_hits": 0,
+      "tracked": 20,
+      "write_errors": 0
+    }
+  },
+  "metrics_only": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 0,
+      "peak_rss_kib": 14012,
+      "cpu_ms": 650.0,
+      "p50_ms": 0.815958,
+      "p95_ms": 1.037167,
+      "p99_ms": 1.442708
+    },
+    "sched": {
+      "elapsed_ms": 698.46275,
+      "minor_faults": 12887,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 81.852429,
+          "runnable_wait_ms": 0.231414,
+          "slices": 3059
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 283.624929,
+          "runnable_wait_ms": 0.408872,
+          "slices": 5667
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 284.429312,
+          "runnable_wait_ms": 0.514413,
+          "slices": 5701
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 0.144541,
+          "runnable_wait_ms": 0.0,
+          "slices": 2
+        }
+      ]
+    },
+    "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+    "agent": {
+      "created": 0,
+      "export_cpu_ns": 7178333,
+      "export_failed": 0,
+      "export_profile": {
+        "build_cpu_ns": 0,
+        "drop_cpu_ns": 0,
+        "json_cpu_ns": 0,
+        "write_cpu_ns": 0,
+        "write_wall_ns": 0,
+        "writes": 0
+      },
+      "exported": 0,
+      "field_bytes": 0,
+      "field_limit_hits": 0,
+      "parse_stops": 0,
+      "peak_field_bytes": 0,
+      "queue_capacity": 2048,
+      "queue_lost": 0,
+      "queue_size": 0,
+      "sampled_out": 18060,
+      "socket_limit_hits": 0,
+      "tracked": 20,
+      "write_errors": 0
+    }
+  },
+  "sample10": {
+    "summary": {
+      "requests": 6000,
+      "warmup": 20,
+      "total_spans": 1867,
+      "peak_rss_kib": 14348,
+      "cpu_ms": 750.0,
+      "p50_ms": 0.864083,
+      "p95_ms": 1.0975,
+      "p99_ms": 1.473458
+    },
+    "sched": {
+      "elapsed_ms": 741.810293,
+      "minor_faults": 12758,
+      "major_faults": 0,
+      "threads": [
+        {
+          "name": "ordinary",
+          "cpu_ms": 85.355101,
+          "runnable_wait_ms": 0.199456,
+          "slices": 2963
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 311.301452,
+          "runnable_wait_ms": 0.472333,
+          "slices": 5576
+        },
+        {
+          "name": "tokio-rt-worker",
+          "cpu_ms": 314.364958,
+          "runnable_wait_ms": 0.498335,
+          "slices": 5743
+        },
+        {
+          "name": "agent-export",
+          "cpu_ms": 31.380611,
+          "runnable_wait_ms": 0.169169,
+          "slices": 1372
+        }
+      ]
+    },
+    "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+  }
+}

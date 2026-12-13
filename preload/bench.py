@@ -224,11 +224,13 @@ os.execv(sys.argv[1],sys.argv[1:])
 
 async def main():
     if len(sys.argv) > 1:
-        for mode in ("control", "full", "sample10", "metrics_only", "metrics10"):
+        for mode in ("control", "full", "sample10", "metrics_only", "metrics10", "export_profile"):
             cfg = {"sample_rate": .1} if mode == "sample10" else None
             if mode.startswith("metrics"):
                 cfg = {"sample_rate": 0 if mode == "metrics_only" else .1,
                        "runtime": {"metrics_interval_ms": 250}}
+            if mode == "export_profile":
+                cfg = {"runtime": {"metrics_interval_ms": 250, "profile_export": True}}
             print(mode, await run("ordinary", mode != "control", 6000, bench=True,
                                   profile=Path(sys.argv[1]) / mode,
                                   config=cfg))

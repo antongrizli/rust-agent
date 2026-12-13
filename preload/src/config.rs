@@ -37,6 +37,7 @@ struct Settings {
 #[serde(default, deny_unknown_fields)]
 pub struct Runtime {
     pub metrics_interval_ms: u64,
+    pub profile_export: bool,
     pub max_connections: u64,
     pub max_field_bytes: u64,
     pub queue_capacity: usize,
@@ -46,6 +47,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             metrics_interval_ms: 0,
+            profile_export: false,
             max_connections: 4096,
             max_field_bytes: 16 * 1024 * 1024,
             queue_capacity: 2048,
@@ -139,7 +141,10 @@ impl Config {
         })
     }
     pub fn enabled(&self, k: Kind) -> bool {
-        self.sensors.get(k).enabled
+        self.sensors.get(k).enabled || self.tls_enabled()
+    }
+    pub fn tls_enabled(&self) -> bool {
+        self.sensors.tls && self.runtime.metrics_interval_ms > 0
     }
     pub fn shutdown(&self) {
         if self.pid != std::process::id() || self.stopping.swap(true, Ordering::AcqRel) {

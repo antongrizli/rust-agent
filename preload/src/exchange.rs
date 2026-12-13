@@ -276,6 +276,16 @@ impl Event {
     }
 }
 
+// Optional per-phase thread CPU sampling. No clock reads on the default path.
+fn phase(clock: &mut Option<u64>, counter: &std::sync::atomic::AtomicU64) {
+    if let Some(start) = *clock {
+        *clock = crate::metrics::export_cpu();
+        if let Some(end) = *clock {
+            counter.fetch_add(end.saturating_sub(start), Relaxed);
+        }
+    }
+}
+
 pub fn export(
     rx: Receiver<Option<Event>>,
     service: &str,
@@ -318,6 +328,11 @@ pub fn export(
         let Some(first) = first else { continue };
         line.clear();
         let mut batch = 0;
+        let mut clock = if params.profile_export {
+            crate::metrics::export_cpu()
+        } else {
+            None
+        };
         for event in std::iter::once(first).chain(rx.try_iter().take(3).flatten()) {
             stats.queued.fetch_sub(1, Relaxed);
             let kind = event.kind;
@@ -329,6 +344,7 @@ pub fn export(
                 stats.failed.fetch_add(1, Relaxed);
                 continue;
             };
+            phase(&mut clock, &stats.build_cpu);
             let offset = line.len();
             if serde_json::to_writer(&mut line, &record).is_ok() {
                 line.push(b'\n');
@@ -337,8 +353,20 @@ pub fn export(
                 line.truncate(offset);
                 stats.failed.fetch_add(1, Relaxed);
             }
+            phase(&mut clock, &stats.json_cpu);
+            drop(record);
+            phase(&mut clock, &stats.drop_cpu);
         }
-        if out.write_all(&line).is_err() {
+        let wall = params.profile_export.then(Instant::now);
+        let result = out.write_all(&line);
+        if let Some(start) = wall {
+            stats
+                .write_wall
+                .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+            stats.writes.fetch_add(1, Relaxed);
+            phase(&mut clock, &stats.write_cpu);
+        }
+        if result.is_err() {
             stats.failed.fetch_add(batch, Relaxed);
             stats.write_errors.fetch_add(1, Relaxed);
             std::thread::sleep(Duration::from_millis(10));

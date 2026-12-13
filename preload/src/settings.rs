@@ -8,6 +8,7 @@ use serde::Deserialize;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sensors {
+    pub tls: bool,
     http_client: SensorsEntry,
     http_server: SensorsEntry,
 }
@@ -68,7 +69,7 @@ impl Sensors {
                 );
             }
         }
-        (self.http_client.0.enabled || self.http_server.0.enabled).then_some(())
+        (self.tls || self.http_client.0.enabled || self.http_server.0.enabled).then_some(())
     }
 }
 

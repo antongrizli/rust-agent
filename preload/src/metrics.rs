@@ -37,6 +37,7 @@ impl Histogram {
 
 #[derive(Default)]
 pub struct Role {
+    pub tls: Tls,
     active: Counter,
     connections: Counter,
     errors: Counter,
@@ -87,6 +88,12 @@ pub struct Stats {
     pub dropped: Counter,
     pub queued: Counter,
     pub exported: Counter,
+    pub build_cpu: Counter,
+    pub json_cpu: Counter,
+    pub drop_cpu: Counter,
+    pub write_cpu: Counter,
+    pub writes: Counter,
+    pub write_wall: Counter,
     pub write_errors: Counter,
     pub failed: Counter,
     pub sampled_out: Counter,
@@ -109,9 +116,18 @@ impl Stats {
         json!({"type":"metrics","final":final_report,"service.name":service,
         "unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "bounds_ns":NS,"bounds_bytes":BYTES,
+        "tls.client":self.client.tls.value(),"tls.server":self.server.tls.value(),
         "http.server":self.server.value(),"http.client":self.client.value(),
         "agent":{
         "export_cpu_ns":export_cpu(),
+        "export_profile":{
+          "build_cpu_ns":self.build_cpu.load(Relaxed),
+          "json_cpu_ns":self.json_cpu.load(Relaxed),
+          "drop_cpu_ns":self.drop_cpu.load(Relaxed),
+          "write_cpu_ns":self.write_cpu.load(Relaxed),
+          "writes":self.writes.load(Relaxed),
+          "write_wall_ns":self.write_wall.load(Relaxed)
+        },
         "field_bytes":self.fields.load(Relaxed),"peak_field_bytes":self.field_peak.load(Relaxed),
         "field_limit_hits":self.field_refused.load(Relaxed),
         "tracked":self.sockets.load(Relaxed),"socket_limit_hits":self.refused.load(Relaxed),
@@ -125,7 +141,7 @@ impl Stats {
 }
 
 // Called only by the exporter. This deliberately excludes CPU spent in application threads.
-fn export_cpu() -> Option<u64> {
+pub fn export_cpu() -> Option<u64> {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -286,5 +302,40 @@ mod tests {
         assert_eq!(stats.server.active.load(Relaxed), 0);
         assert_eq!(stats.server.dropped.load(Relaxed), 1);
         assert!(Connection::new(&stats, Kind::Client, 1).is_some());
+    }
+}
+
+#[derive(Default)]
+pub struct Tls {
+    clients: Counter,
+    v12: Counter,
+    v13: Counter,
+    alerts: Counter,
+    hello: Histogram,
+    calls: Histogram,
+    success: Counter,
+    incomplete: Counter,
+}
+impl Tls {
+    pub fn client_hello(&self) {
+        self.clients.fetch_add(1, Relaxed);
+    }
+    pub fn server_hello(&self, version: u16, time: Duration) {
+        if version == 13 { &self.v13 } else { &self.v12 }.fetch_add(1, Relaxed);
+        self.hello.add(time.as_nanos() as u64, &NS)
+    }
+    pub fn alert(&self) {
+        self.alerts.fetch_add(1, Relaxed);
+    }
+    #[cfg(feature = "openssl-metrics")]
+    pub fn call(&self, ok: bool, time: Duration) {
+        self.calls.add(time.as_nanos() as u64, &NS);
+        if ok { &self.success } else { &self.incomplete }.fetch_add(1, Relaxed);
+    }
+    pub fn value(&self) -> Value {
+        json!({"client_hello":self.clients.load(Relaxed),"tls12":self.v12.load(Relaxed),
+               "tls13":self.v13.load(Relaxed),"early_alerts":self.alerts.load(Relaxed),
+               "server_hello_ns":self.hello.value(),"openssl_call_ns":self.calls.value(),
+               "openssl_success":self.success.load(Relaxed),"openssl_non_success":self.incomplete.load(Relaxed)})
     }
 }

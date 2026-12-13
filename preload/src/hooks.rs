@@ -1,4 +1,5 @@
 use crate::metrics::Connection;
+use crate::tls::{Probe, Protocol};
 use crate::{config::Config, exchange::Exchange};
 use libc::{c_int, c_void, iovec};
 use rust_agent::span::{Kind, Outcome};
@@ -13,6 +14,7 @@ use std::{
 };
 
 struct Socket {
+    protocol: Protocol,
     id: u64,
     exchange: Exchange,
 }
@@ -134,7 +136,14 @@ pub fn register(fd: c_int, kind: Kind, connect: Option<(Instant, Duration)>, err
     exchange.connection = Some(connection);
     config.log.send(kind.into(), "registered", fd as u64, 0);
     if let Ok(mut map) = table(fd).lock() {
-        map.insert(fd, Socket { id, exchange });
+        map.insert(
+            fd,
+            Socket {
+                id,
+                exchange,
+                protocol: Protocol::Unknown,
+            },
+        );
     }
 }
 enum Io {
@@ -200,6 +209,9 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
     let Some(socket) = map.get_mut(&fd) else {
         return;
     };
+    if matches!(socket.protocol, Protocol::Ignore) {
+        return;
+    }
     let x = &mut socket.exchange;
     let kind = x.kind;
     if matches!(event, Io::Eof) && kind == Kind::Server {
@@ -233,7 +245,34 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
             x.endpoints.peer = address(fd, false);
         }
         let request = matches!(event, Io::Receive) == (kind == Kind::Server);
+        let mut disabled = false;
         let failed = consume(&mut |bytes| {
+            if matches!(socket.protocol, Protocol::Unknown) {
+                socket.protocol = if request && bytes.first() == Some(&22) {
+                    if config.tls_enabled() {
+                        Protocol::Tls(Box::new(Probe::new()))
+                    } else {
+                        disabled = true;
+                        Protocol::Ignore
+                    }
+                } else if config.sensors.get(kind).enabled {
+                    Protocol::Http
+                } else {
+                    disabled = true;
+                    Protocol::Ignore
+                };
+            }
+            match &mut socket.protocol {
+                Protocol::Tls(probe) => {
+                    if probe.feed(request, bytes, &config.stats.role(kind).tls) {
+                        socket.protocol = Protocol::Ignore;
+                    }
+                    return false;
+                }
+                Protocol::Http => {}
+                Protocol::Ignore => return false,
+                Protocol::Unknown => unreachable!(),
+            }
             x.feed(
                 request,
                 bytes,
@@ -249,7 +288,7 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
             config.stats.invalid.fetch_add(1, Relaxed);
             x.abort(Outcome::Failure("protocol_error"), &mut complete)
         }
-        failed
+        failed || disabled
     };
     if stop {
         map.remove(&fd);
@@ -489,5 +528,42 @@ mod tests {
         assert_eq!(failure(libc::ETIMEDOUT, false), Some("write_timeout"));
         assert_eq!(failure(libc::ECONNRESET, true), Some("connection_reset"));
         assert_eq!(failure(libc::EPIPE, false), Some("broken_pipe"));
+    }
+}
+
+// Opt-in ABI for processes linked to a single compatible dynamic libssl.
+// The SSL handle remains opaque. No data APIs or OpenSSL error queue reads.
+#[cfg(feature = "openssl-metrics")]
+mod openssl {
+    use super::*;
+    type Handshake = unsafe extern "C" fn(*mut c_void) -> c_int;
+    unsafe fn handshake(ssl: *mut c_void, kind: Kind, original: Handshake) -> c_int {
+        let Some(config) = CONFIG
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|c| c.tls_enabled())
+        else {
+            return unsafe { original(ssl) };
+        };
+        let start = Instant::now();
+        let result = unsafe { original(ssl) };
+        crate::preserve_errno(|| {
+            config
+                .stats
+                .role(kind)
+                .tls
+                .call(result == 1, start.elapsed())
+        });
+        result
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn SSL_connect(ssl: *mut c_void) -> c_int {
+        let original = next!(c"SSL_connect", Handshake);
+        unsafe { handshake(ssl, Kind::Client, *original) }
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn SSL_accept(ssl: *mut c_void) -> c_int {
+        let original = next!(c"SSL_accept", Handshake);
+        unsafe { handshake(ssl, Kind::Server, *original) }
     }
 }
