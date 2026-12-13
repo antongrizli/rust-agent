@@ -160,6 +160,26 @@ impl ActiveSpan {
         }
     }
 
+    /// Build a record using the duration measured before asynchronous export.
+    pub fn into_record(
+        mut self,
+        outcome: Outcome,
+        attrs: Attributes,
+        elapsed: std::time::Duration,
+    ) -> Option<Record> {
+        let pending = self.pending.take()?;
+        Some(
+            build(
+                pending,
+                &self.context,
+                outcome,
+                attrs,
+                elapsed.as_nanos() as u64,
+            )
+            .1,
+        )
+    }
+
     pub fn finish(mut self, outcome: Outcome, attrs: Attributes) {
         if let Some(pending) = self.pending.take() {
             complete(pending, &self.context, outcome, attrs);
@@ -175,13 +195,19 @@ impl Drop for ActiveSpan {
     }
 }
 
-fn complete(
+fn complete(pending: PendingSpan, context: &Context, outcome: Outcome, attrs: Attributes) {
+    let elapsed = pending.started_at.elapsed().as_nanos() as u64;
+    let (recorder, record) = build(pending, context, outcome, attrs, elapsed);
+    recorder.push(record);
+}
+
+fn build(
     mut pending: PendingSpan,
     context: &Context,
     outcome: Outcome,
     response_attrs: Attributes,
-) {
-    let duration_ns = pending.started_at.elapsed().as_nanos() as u64;
+    duration_ns: u64,
+) -> (Recorder, Record) {
     pending.attributes.extend(response_attrs);
 
     let (outcome_str, status_str) = match outcome {
@@ -232,7 +258,7 @@ fn complete(
         outcome: outcome_str.to_owned(),
         attributes: pending.attributes,
     };
-    pending.recorder.push(record);
+    (pending.recorder, record)
 }
 
 #[cfg(test)]

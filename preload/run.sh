@@ -9,7 +9,7 @@ docker run --rm --platform linux/amd64 -v "$PWD:/src:ro" -w /src \
     rustc -V
     cargo build --locked --release -p rust-agent-preload
     cargo test --locked --release --workspace'
-docker run --rm --platform linux/amd64 --network none --read-only \
+docker run --rm --platform linux/amd64 --network none --read-only --tmpfs /tmp \
     -v rust-agent-target:/target:ro -v "$PWD:/src:ro" -w /src "$image" sh -ec '
     for variant in ordinary debug-bin lto stripped dynamic static; do
         sha256sum /target/$variant

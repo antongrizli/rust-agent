@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::str::FromStr;
 
@@ -203,20 +203,28 @@ fn is_forbidden(name_lower: &str) -> bool {
 }
 
 fn collect_headers(attrs: &mut Attributes, prefix: &str, headers: &HeaderMap, allowed: &[String]) {
-    let mut seen = HashSet::new();
+    let mut seen: [Option<Cow<str>>; MAX_HEADER_NAMES] = std::array::from_fn(|_| None);
     let mut recorded_names = 0usize;
 
     for raw_name in allowed {
         if recorded_names >= MAX_HEADER_NAMES {
             break;
         }
-        let lower = raw_name.to_ascii_lowercase();
-        if is_forbidden(&lower) || !seen.insert(lower.clone()) {
+        let lower = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(raw_name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw_name.as_str())
+        };
+        if is_forbidden(&lower)
+            || seen[..recorded_names]
+                .iter()
+                .any(|s| s.as_ref() == Some(&lower))
+        {
             continue;
         }
 
         let mut values = Vec::new();
-        for hv in headers.get_all(lower.as_str()) {
+        for hv in headers.get_all(lower.as_ref()) {
             if values.len() >= MAX_HEADER_VALUES {
                 break;
             }
@@ -224,12 +232,13 @@ fn collect_headers(attrs: &mut Attributes, prefix: &str, headers: &HeaderMap, al
                 continue;
             }
             if let Ok(text) = hv.to_str() {
-                values.push(text.to_owned());
+                values.push(serde_json::Value::String(text.to_owned()));
             }
         }
 
         if !values.is_empty() {
-            attrs.insert(format!("{prefix}{lower}"), serde_json::json!(values));
+            attrs.insert(format!("{prefix}{lower}"), serde_json::Value::Array(values));
+            seen[recorded_names] = Some(lower);
             recorded_names += 1;
         }
     }

@@ -8,6 +8,8 @@ from pathlib import Path
 import statistics
 import sys
 import time
+import tempfile
+from sessions import Session
 
 LIB = "/target/stage2/release/librust_agent_preload.so"
 VARIANTS = ["ordinary", "debug-bin", "dynamic", "lto", "stripped", "static"]
@@ -21,8 +23,16 @@ def usage(pid):
     return cpu_ms, rss
 
 
-async def run(variant, preload, size, high=False, bench=False, pressure=False):
-    calls, lines = [], []
+async def run(variant, preload, size, high=False, bench=False, pressure=False,
+              profile=None, config=None, overrides=None, check_logs=False):
+    calls, lines, diagnostics = [], [], []
+    cfg = json.loads(Path(__file__).with_name("agent.json").read_text())
+    if config:
+        cfg.update(config)
+    sensors = cfg["sensors"]
+    active = cfg["enabled"] and cfg["sample_rate"] > 0
+    units = (int(sensors["http_server"]) + 2 * sensors["http_client"]) if active else 0
+    partial = 0 < cfg["sample_rate"] < 1
     recorded = aio.Event()
     release = aio.Event()
     if not pressure:
@@ -50,7 +60,15 @@ async def run(variant, preload, size, high=False, bench=False, pressure=False):
         base = "http://127.0.0.1:" + str(server.sockets[0].getsockname()[1])
         env = dict(DOWNSTREAM=base, TOKIO_WORKER_THREADS="2")
         if preload:
-            env.update(LD_PRELOAD=LIB, RUST_AGENT_ENABLED="1", RUST_AGENT_SERVICE_NAME="service-a")
+            env.update(LD_PRELOAD=LIB, RUST_AGENT_CONFIG="/src/preload/agent.json")
+            if pressure:
+                env.update(RUST_AGENT_LOGGING="exporter", RUST_AGENT_LOG_OUTPUT="stderr")
+            if config:
+                f = tempfile.NamedTemporaryFile(mode="w")
+                json.dump(cfg, f)
+                f.flush()
+                env["RUST_AGENT_CONFIG"] = f.name
+            env.update(overrides or {})
         args = ["/target/" + variant]
         if high:
             args = [sys.executable, "-c", """
@@ -65,18 +83,18 @@ os.execv(sys.argv[1],sys.argv[1:])
         async def drain():
             await release.wait()
             async for line in proc.stderr:
-                if line.startswith(b"rust-agent queue_lost=") and pressure:
-                    assert int(line.split(b"=")[1]) > 0
+                if b"event=queue_lost " in line and pressure:
                     recorded.set()
                     continue
                 if line.startswith(b"{"):
                     lines.append(line)
-                    if len(lines) == 3 * count:
+                    if len(lines) == units * count:
                         recorded.set()
                 else:
-                    print(line[:200], file=sys.stderr)
+                    diagnostics.append(line)
 
         reader_task = aio.create_task(drain())
+        session = Session(profile, proc.pid) if profile else None
         try:
             address = (await proc.stdout.readline()).decode().strip()
             port = int(address.split(":")[1])
@@ -104,27 +122,46 @@ os.execv(sys.argv[1],sys.argv[1:])
 
             for i in range(warm):
                 await get(i)
+            if session:
+                await session.start()
             cpu0, _ = usage(proc.pid)
             times = []
             batch = 10 if bench or pressure else size
             for offset in range(warm, count, batch):
                 times.extend(await aio.gather(*(get(i) for i in range(offset, offset + batch))))
             release.set()
-            if expected:
+            if expected and units and not partial:
                 await aio.wait_for(recorded.wait(), 5)
+            if session:
+                session.stop()
             cpu, rss = usage(proc.pid)
+            if config or check_logs:
+                await aio.sleep(.15)
         finally:
             release.set()
+            if session:
+                await session.finish()
             if proc.returncode is None:
                 proc.terminate()
             await proc.wait()
             await reader_task
+            if check_logs == "stdout":
+                diagnostics.extend((await proc.stdout.read()).splitlines())
+            if config and preload:
+                f.close()
+    if check_logs:
+        assert diagnostics and all(b"component=http_server " in l and b"SECRET" not in l for l in diagnostics)
+    else:
+        assert not diagnostics, diagnostics[:2]
     paths = [f"/{branch}/{i}" for i in range(count) for branch in ("stock", "price")]
     assert Counter(calls) == Counter((p, False) for p in paths)
     if pressure:
         assert 0 < len(lines) < 3 * count
         return
-    assert len(lines) == (3 * count if expected else 0), len(lines)
+    if partial:
+        assert 0 < len(lines) < units * count
+    else:
+        assert len(lines) == (units * count if expected else 0), len(lines)
     assert not any(b"SECRET" in line for line in lines)
     if expected:
         rows = [json.loads(line) for line in lines]
@@ -148,13 +185,28 @@ os.execv(sys.argv[1],sys.argv[1:])
             assert a["http.response.status_code"] == (503 if error else 200)
             assert r["status"] == ("ERROR" if error else "UNSET")
             seen.append(path)
-        assert Counter(seen) == Counter(paths + [f"/orders/{i}" for i in range(count)])
+        wanted = (paths if sensors["http_client"] else []) + (
+            [f"/orders/{i}" for i in range(count)] if sensors["http_server"] else [])
+        if partial:
+            assert Counter(seen) <= Counter(wanted)
+        elif active:
+            assert Counter(seen) == Counter(wanted)
     times.sort()
     measures = [times[math.ceil(size * p / 100) - 1] for p in (50, 95, 99)]
+    if profile:
+        summary = dict(requests=size, warmup=warm, total_spans=len(lines), peak_rss_kib=rss,
+                       cpu_ms=cpu-cpu0, p50_ms=measures[0], p95_ms=measures[1], p99_ms=measures[2])
+        (profile / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return [*measures, cpu - cpu0, rss]
 
 
 async def main():
+    if len(sys.argv) > 1:
+        for mode in ("control", "full", "sample10"):
+            print(mode, await run("ordinary", mode != "control", 6000, bench=True,
+                                  profile=Path(sys.argv[1]) / mode,
+                                  config={"sample_rate": .1} if mode == "sample10" else None))
+        return
     for variant in VARIANTS:
         for size in (1, 100):
             for enabled in (False, True):
@@ -164,6 +216,27 @@ async def main():
     print("ok high fd")
     await aio.wait_for(run("ordinary", True, 1100, pressure=True), 30)
     print("ok blocked stderr, 1100 responses, overflow reported")
+    for cfg in [{"enabled": False}, {"sample_rate": 0}, {"sample_rate": .5},
+                {"sensors": {"http_client": False, "http_server": True}},
+                {"sensors": {"http_client": True, "http_server": False}}]:
+        await run("ordinary", True, 50, config=cfg)
+    await run("ordinary", True, 3, overrides={"RUST_AGENT_LOGGING": "http_server, exporter",
+              "RUST_AGENT_LOG_OUTPUT": "stderr"}, check_logs=True)
+    await run("ordinary", True, 3, config={"logging": {"components": ["http_server"],
+              "output": "stdout"}}, check_logs="stdout")
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "sensor.log"
+        cfg = {"logging": {"components": ["http_client"], "path": str(path),
+                           "max_bytes": 320, "max_files": 3}}
+        await run("ordinary", True, 10, config=cfg)
+        first = path.read_bytes()
+        await run("ordinary", True, 10, config=cfg)
+        assert first == path.read_bytes() and len(list(Path(td).iterdir())) == 3
+        for file in Path(td).iterdir():
+            data = file.read_bytes()
+            assert 0 < len(data) <= 320 and b"SECRET" not in data
+            assert all(b"component=http_client " in line for line in data.splitlines())
+    print("ok config, sensor selection, sampling, stdout/stderr and file rotation")
     samples = {False: [], True: []}
     for trial in range(6):
         for enabled in (bool(trial % 2), not bool(trial % 2)):

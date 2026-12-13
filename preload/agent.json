@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "service_name": "service-a",
+  "sensors": {
+    "http_client": true,
+    "http_server": true
+  },
+  "sample_rate": 1.0,
+  "logging": {
+    "components": [],
+    "output": "file",
+    "path": "rust-agent.log",
+    "max_files": 4,
+    "max_bytes": 10485760
+  }
+}

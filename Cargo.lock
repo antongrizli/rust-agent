@@ -553,7 +553,9 @@ dependencies = [
  "http",
  "httparse",
  "libc",
+ "rand",
  "rust-agent",
+ "serde",
  "serde_json",
  "url",
 ]

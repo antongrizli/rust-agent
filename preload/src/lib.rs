@@ -1,7 +1,9 @@
 //! Linux/glibc preload adapter. The core stays portable.
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
+mod config;
 mod exchange;
 mod hooks;
+mod logging;
 use libc::{c_int, sockaddr, socklen_t};
 use rust_agent::span::Kind;
 use std::sync::OnceLock;
