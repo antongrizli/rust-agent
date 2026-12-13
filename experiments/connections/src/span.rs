@@ -1,4 +1,4 @@
-//! Independent observations. There is no validated parent at this layer.
+//! Continue validated incoming traces. Outbound calls lack a verified local parent.
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
@@ -61,9 +61,15 @@ impl Completed {
         server: std::net::SocketAddrV4,
         request: &crate::request::Request,
     ) {
-        let Some((trace, span)) = identifiers() else {
+        let Some((new_trace, span)) = identifiers() else {
             return;
         };
+        let remote = match role {
+            Role::Server => request.parent(),
+            Role::Client => None,
+        };
+        let trace = remote.map_or(new_trace, |parent| parent.trace);
+        let flags = remote.map_or(1, |parent| parent.flags & 1);
         let Ok(start) = self.start.duration_since(UNIX_EPOCH) else {
             return;
         };
@@ -93,7 +99,8 @@ impl Completed {
             "kind": kind,
             "trace_id": format!("{trace:032x}"),
             "span_id": format!("{span:016x}"),
-            "parent_span_id": null,
+            "parent_span_id": remote.map(|parent| format!("{:016x}", parent.span)),
+            "trace_flags": flags,
             "start_unix_ns": start.as_nanos() as u64,
             "duration_ns": self.duration_ns,
             "outcome": "response",

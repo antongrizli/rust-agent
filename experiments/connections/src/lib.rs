@@ -3,6 +3,7 @@ mod fixture;
 mod request;
 mod span;
 mod status;
+mod traceparent;
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 compile_error!("requires Linux with glibc");
 

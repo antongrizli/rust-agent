@@ -5,6 +5,7 @@ pub const LIMIT: usize = 40;
 
 #[derive(Default)]
 pub struct Request {
+    incoming: crate::traceparent::Incoming,
     method: Option<&'static str>,
     token: [u8; 28],
     len: usize,
@@ -12,6 +13,17 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn feed_incoming(&mut self, data: &[u8]) {
+        self.feed(data);
+        if !self.done || self.path().is_some() {
+            self.incoming.feed(data);
+        }
+    }
+
+    pub fn parent(&self) -> Option<crate::traceparent::Parent> {
+        self.path().and_then(|_| self.incoming.parent())
+    }
+
     pub fn feed(&mut self, data: &[u8]) {
         if self.done {
             return;

@@ -69,6 +69,7 @@ fn endpoint(fd: c_int, local: bool) -> Option<std::net::SocketAddrV4> {
 }
 
 enum Direction<'a> {
+    Incoming(&'a mut Request),
     Request(&'a mut Request),
     Response(&'a mut Phase),
 }
@@ -76,6 +77,7 @@ enum Direction<'a> {
 impl Direction<'_> {
     fn limit(&self) -> usize {
         match self {
+            Self::Incoming(_) => crate::traceparent::BUDGET,
             Self::Request(_) => request::LIMIT,
             Self::Response(_) => 13,
         }
@@ -83,6 +85,10 @@ impl Direction<'_> {
 
     fn feed(&mut self, data: &[u8]) -> Option<Completed> {
         match self {
+            Self::Incoming(request) => {
+                request.feed_incoming(data);
+                None
+            }
             Self::Request(request) => {
                 request.feed(data);
                 None
@@ -120,7 +126,10 @@ fn observe(fd: c_int, received: bool, consume: impl FnOnce(Direction<'_>) -> Opt
             socket.request = Request::default();
         }
         socket.phase.request_io();
-        consume(Direction::Request(&mut socket.request));
+        consume(match socket.role {
+            Role::Server => Direction::Incoming(&mut socket.request),
+            Role::Client => Direction::Request(&mut socket.request),
+        });
         return;
     }
     if matches!(socket.phase, Phase::Waiting) {
