@@ -21,4 +21,7 @@ for variant in ordinary stripped dynamic; do
     docker run --rm --network none --read-only --platform linux/amd64 \
         -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
         "$image" python3 /observer/check.py "/target/$variant" /target/probe.so
+    docker run --rm --network none --read-only --platform linux/amd64 \
+        -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
+        "$image" python3 /observer/concurrency.py "/target/$variant" /target/probe.so
 done
