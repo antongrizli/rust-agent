@@ -55,7 +55,12 @@ fn identifiers() -> Option<(u128, u64)> {
 }
 
 impl Completed {
-    pub fn emit(self, role: Role) {
+    pub fn emit(
+        self,
+        role: Role,
+        server: std::net::SocketAddrV4,
+        request: &crate::request::Request,
+    ) {
         let Some((trace, span)) = identifiers() else {
             return;
         };
@@ -70,13 +75,21 @@ impl Completed {
         let mut attrs = serde_json::json!({
             "network.protocol.version": "1.1",
             "http.response.status_code": self.code,
+            "server.address": server.ip().to_string(),
+            "server.port": server.port(),
         });
+        if let Some(method) = request.method() {
+            attrs["http.request.method"] = method.into();
+        }
+        if let Some(path) = request.path() {
+            attrs["url.path"] = path.into();
+        }
         if failed {
             attrs["error.type"] = self.code.to_string().into();
         }
         let record = serde_json::json!({
             "service.name": "service-a",
-            "name": "HTTP",
+            "name": request.method().unwrap_or("HTTP"),
             "kind": kind,
             "trace_id": format!("{trace:032x}"),
             "span_id": format!("{span:016x}"),

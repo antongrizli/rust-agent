@@ -1,5 +1,6 @@
 //! Opt-in loopback experiment, limited to sequential request/response exchanges.
 use crate::{
+    request::{self, Request},
     span::{Completed, Role},
     status::Phase,
 };
@@ -10,6 +11,7 @@ struct Socket {
     id: u64,
     role: Role,
     phase: Phase,
+    request: Request,
 }
 
 const LIMIT: usize = 1024;
@@ -43,11 +45,54 @@ pub fn register(fd: c_int, role: Role) {
     *entry = Some(Socket {
         role,
         phase: Phase::default(),
+        request: Request::default(),
         id,
     });
 }
 
-fn observe(fd: c_int, received: bool, response: impl FnOnce(&mut Phase) -> Option<Completed>) {
+fn endpoint(fd: c_int, local: bool) -> Option<std::net::SocketAddrV4> {
+    let mut addr = unsafe { std::mem::zeroed::<libc::sockaddr_in>() };
+    let mut len = size_of_val(&addr) as libc::socklen_t;
+    let lookup = if local {
+        libc::getsockname
+    } else {
+        libc::getpeername
+    };
+    let result = unsafe { lookup(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len) };
+    if result != 0 || len as usize != size_of_val(&addr) || addr.sin_family != libc::AF_INET as u16
+    {
+        return None;
+    }
+    let ip = std::net::Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
+    (ip == std::net::Ipv4Addr::LOCALHOST)
+        .then(|| std::net::SocketAddrV4::new(ip, u16::from_be(addr.sin_port)))
+}
+
+enum Direction<'a> {
+    Request(&'a mut Request),
+    Response(&'a mut Phase),
+}
+
+impl Direction<'_> {
+    fn limit(&self) -> usize {
+        match self {
+            Self::Request(_) => request::LIMIT,
+            Self::Response(_) => 13,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Option<Completed> {
+        match self {
+            Self::Request(request) => {
+                request.feed(data);
+                None
+            }
+            Self::Response(phase) => phase.response_io(data),
+        }
+    }
+}
+
+fn observe(fd: c_int, received: bool, consume: impl FnOnce(Direction<'_>) -> Option<Completed>) {
     let Some(slot) = SOCKETS.get(fd as usize) else {
         return;
     };
@@ -57,37 +102,37 @@ fn observe(fd: c_int, received: bool, response: impl FnOnce(&mut Phase) -> Optio
         *entry = None;
         return;
     }
-    if received != matches!(socket.role, Role::Client) {
-        socket.phase.request_io();
-        return;
-    }
-    if !matches!(socket.phase, Phase::Prefix { .. }) {
-        return;
-    }
-    // A nonblocking connect may only have completed since registration.
-    let mut peer = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
-    let mut len = size_of_val(&peer) as libc::socklen_t;
-    if unsafe {
-        libc::getpeername(
-            fd,
-            (&mut peer as *mut libc::sockaddr_storage).cast(),
-            &mut len,
-        )
-    } != 0
-        || peer.ss_family != libc::AF_INET as u16
-    {
-        return;
-    }
-    let addr = unsafe { &*(&peer as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
-    if addr.sin_addr.s_addr.to_ne_bytes() != [127, 0, 0, 1] {
-        return;
-    }
-    let role = socket.role;
-    let Some(span) = response(&mut socket.phase) else {
+    // Only the isolated IPv4 loopback fixture is eligible, in both directions.
+    let Some(peer) = endpoint(fd, false) else {
         return;
     };
+    let server = match socket.role {
+        Role::Client => peer,
+        Role::Server => {
+            let Some(local) = endpoint(fd, true) else {
+                return;
+            };
+            local
+        }
+    };
+    if received != matches!(socket.role, Role::Client) {
+        if matches!(socket.phase, Phase::Waiting) {
+            socket.request = Request::default();
+        }
+        socket.phase.request_io();
+        consume(Direction::Request(&mut socket.request));
+        return;
+    }
+    if matches!(socket.phase, Phase::Waiting) {
+        return;
+    }
+    let Some(span) = consume(Direction::Response(&mut socket.phase)) else {
+        return;
+    };
+    let role = socket.role;
+    let request = std::mem::take(&mut socket.request);
     drop(entry);
-    span.emit(role);
+    span.emit(role, server, &request);
 }
 
 type Receive = unsafe extern "C" fn(c_int, *mut c_void, usize, c_int) -> isize;
@@ -109,16 +154,16 @@ macro_rules! next {
 }
 
 // All three functions forward the original ABI and inspect only the successful
-// byte count. The matcher consumes at most the first 13 bytes of a response.
+// byte count. The matching limit depends on the direction of the exchange.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
     let original = next!(c"recv", Receive);
     let n = unsafe { original(fd, buf, len, flags) };
     if n > 0 && flags & (libc::MSG_PEEK | libc::MSG_TRUNC) == 0 {
         crate::preserve_errno(|| {
-            observe(fd, true, |state| {
-                state.response_io(unsafe {
-                    std::slice::from_raw_parts(buf.cast(), (n as usize).min(13))
+            observe(fd, true, |mut state| {
+                state.feed(unsafe {
+                    std::slice::from_raw_parts(buf.cast(), (n as usize).min(state.limit()))
                 })
             })
         });
@@ -132,9 +177,9 @@ unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_in
     let n = unsafe { original(fd, buf, len, flags) };
     if n > 0 {
         crate::preserve_errno(|| {
-            observe(fd, false, |state| {
-                state.response_io(unsafe {
-                    std::slice::from_raw_parts(buf.cast(), (n as usize).min(13))
+            observe(fd, false, |mut state| {
+                state.feed(unsafe {
+                    std::slice::from_raw_parts(buf.cast(), (n as usize).min(state.limit()))
                 })
             })
         });
@@ -148,15 +193,15 @@ unsafe extern "C" fn writev(fd: c_int, vec: *const iovec, count: c_int) -> isize
     let n = unsafe { original(fd, vec, count) };
     if n > 0 {
         crate::preserve_errno(|| {
-            observe(fd, false, |state| {
-                let mut left = (n as usize).min(13);
+            observe(fd, false, |mut state| {
+                let mut left = (n as usize).min(state.limit());
                 for part in unsafe { std::slice::from_raw_parts(vec, count as usize) } {
                     let size = part.iov_len.min(left);
                     if size == 0 {
                         continue;
                     }
                     let bytes = unsafe { std::slice::from_raw_parts(part.iov_base.cast(), size) };
-                    if let Some(code) = state.response_io(bytes) {
+                    if let Some(code) = state.feed(bytes) {
                         return Some(code);
                     }
                     left -= size;

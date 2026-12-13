@@ -1,5 +1,6 @@
 //! Linux/glibc experiment with optional synthetic HTTP status counters.
 mod fixture;
+mod request;
 mod span;
 mod status;
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]

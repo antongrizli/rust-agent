@@ -3,9 +3,11 @@ import hashlib
 import json
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from check import PARENT
 import selectors
 import subprocess
 import sys
@@ -22,6 +24,8 @@ class Dependency(BaseHTTPRequestHandler):
         self.server.paths.append(self.path)
         _, route, index = self.path.split("/")
         code = self.server.codes[int(index)][int(route == "price")]
+        if self.server.barrier:
+            self.server.barrier.wait(timeout=5)
         if code == 429:
             time.sleep(0.075)
         if self.server.split:
@@ -37,14 +41,21 @@ class Dependency(BaseHTTPRequestHandler):
         pass
 
 
-def check_spans(events, expected, start, end):
+def check_spans(events, expected, start, end, ports):
+    assert not any("PRIVATE" in line for line in events)
     rows = [json.loads(line) for line in events if line.startswith("{")]
     actual = Counter()
     for row in rows:
         kind = row["kind"]
         attrs = row["attributes"]
         code = attrs["http.response.status_code"]
-        actual[kind, code] += 1
+        method = attrs["http.request.method"]
+        path = attrs["url.path"]
+        actual[kind, method, path, code] += 1
+        assert row["name"] == method
+        assert attrs["server.address"] == "127.0.0.1"
+        assert attrs["server.port"] == ports[kind]
+        assert "url.query" not in attrs
         assert attrs["network.protocol.version"] == "1.1"
         assert row["parent_span_id"] is None
         for field, size in (("trace_id", 32), ("span_id", 16)):
@@ -61,11 +72,12 @@ def check_spans(events, expected, start, end):
     for field in ("trace_id", "span_id"):
         assert len({row[field] for row in rows}) == len(rows)
     print("verified spans", dict(actual), flush=True)
-    return len(rows)
+    return rows
 
 
-def run(binary, server, count, reuse, mixed=False):
+def run(binary, server, count, reuse, mixed=False, overlap=False):
     server.paths = []
+    server.barrier = threading.Barrier(4) if overlap else None
     server.codes = MIXED if mixed else [(200, 503)] * count
     expected = Counter()
     env = {"DOWNSTREAM": f"http://127.0.0.1:{server.server_port}",
@@ -86,18 +98,38 @@ def run(binary, server, count, reuse, mixed=False):
             assert address.startswith("127.0.0.1:"), address
             client = HTTPConnection(address, timeout=5)
             start = time.time_ns()
+            if overlap:
+                def same_path(index):
+                    conn = HTTPConnection(address, timeout=10)
+                    parent = PARENT.replace("00f067aa0ba902b7", f"{index:016x}")
+                    conn.request("GET", "/orders/0", headers={"traceparent": parent})
+                    response = conn.getresponse()
+                    assert response.status == 200 and response.read() == b"200,503"
+                    conn.close()
+                with ThreadPoolExecutor(2) as pool:
+                    list(pool.map(same_path, (1, 2)))
             for i, (stock, price) in enumerate(server.codes):
-                client.request("GET", f"/orders/{i}")
+                order = 0 if overlap else i
+                expected.update([("SERVER", "GET", f"/orders/{order}", 200),
+                                 ("CLIENT", "GET", f"/stock/{order}", stock),
+                                 ("CLIENT", "GET", f"/price/{order}", price)])
+                if overlap:
+                    continue
+                client.request("GET", f"/orders/{i}?test=PRIVATE", headers={"X-Test": "PRIVATE"})
                 response = client.getresponse()
                 assert response.status == 200 and response.read() == f"{stock},{price}".encode()
-                expected.update([("SERVER", 200), ("CLIENT", stock), ("CLIENT", price)])
                 if not reuse:
                     client.close()
             if mixed:
                 client.request("GET", "/missing")
                 response = client.getresponse()
                 assert response.status == 404 and response.read() == b""
-                expected.update([("SERVER", 404)])
+                expected.update([("SERVER", "GET", "/missing", 404)])
+                client.request("POST", "/orders/42?test=PRIVATE", body=b"PRIVATE")
+                response = client.getresponse()
+                assert response.status == 405
+                response.read()
+                expected.update([("SERVER", "POST", "/orders/42", 405)])
             client.close()
             time.sleep(0.05)
         finally:
@@ -107,14 +139,28 @@ def run(binary, server, count, reuse, mixed=False):
             assert not reader.is_alive()
             end = time.time_ns()
     assert sorted(server.paths) == sorted(
-        f"/{path}/{i}" for i in range(count) for path in ("stock", "price"))
+        f"/{path}/{0 if overlap else i}" for i in range(count) for path in ("stock", "price"))
     events = [line.decode().strip() for line in events]
     accepted = events.count("rust-agent accept4")
     attempts = events.count("rust-agent connect")
     print(binary.name, count, "reuse" if reuse else "fresh",
           "accept4", accepted, "connect", attempts, "downstream", len(server.paths), flush=True)
-    spans = check_spans(events, expected, start, end)
-    assert len(events) == accepted + attempts + spans, events
+    rows = check_spans(events, expected, start, end,
+                       {"SERVER": client.port, "CLIENT": server.server_port})
+    assert len(events) == accepted + attempts + len(rows), events
+    if overlap:
+        parents = [row for row in rows if row["kind"] == "SERVER"]
+        assert len(parents) == 2
+        # A first branch may start before the second inbound request arrives.
+        # The barrier guarantees both parents overlap the later branches.
+        clients = [row for row in rows if row["kind"] == "CLIENT"]
+        ambiguous = sum(
+            all(p["start_unix_ns"] <= row["start_unix_ns"]
+                <= p["start_unix_ns"] + p["duration_ns"] for p in parents)
+            for row in clients
+        )
+        print("clients with two time-compatible parents", ambiguous, flush=True)
+        assert ambiguous >= 2
     assert accepted == (min(count, 1) if reuse else count)
     if count == 5:
         assert 1 <= attempts < 2 * count, "expected connection reuse by Reqwest"
@@ -136,6 +182,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Dependency) as server:
         print("split status line", flush=True)
         run(binary, server, 5, True)
         run(binary, server, len(MIXED), True, mixed=True)
+        run(binary, server, 2, False, overlap=True)
     finally:
         server.shutdown()
 assert hashlib.sha256(binary.read_bytes()).digest() == digest
