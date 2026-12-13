@@ -13,13 +13,8 @@ use std::{
     },
 };
 
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct Sensors {
-    http_client: bool,
-    http_server: bool,
-}
-
+use crate::settings::Sensors;
+use std::sync::Arc;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -37,7 +32,7 @@ fn full() -> f64 {
 }
 
 pub struct Config {
-    sensors: Sensors,
+    pub sensors: Arc<Sensors>,
     pub rate: f64,
     tx: mpsc::SyncSender<Event>,
     lost: AtomicU64,
@@ -61,14 +56,16 @@ impl Config {
         if bytes.len() > 65536 {
             return None;
         }
-        let settings: Settings = serde_json::from_slice(&bytes).ok()?;
+        let mut settings: Settings = serde_json::from_slice(&bytes).ok()?;
         if !settings.enabled
-            || !(settings.sensors.http_client || settings.sensors.http_server)
             || !(0.0..=1.0).contains(&settings.sample_rate)
             || settings.sample_rate == 0.0
         {
             return None;
         }
+        settings.sensors.prepare()?;
+        let sensors = Arc::new(settings.sensors);
+        let worker = sensors.clone();
         let service = env::var("RUST_AGENT_SERVICE_NAME")
             .ok()
             .or(settings.service_name)
@@ -77,10 +74,10 @@ impl Config {
         let log = Logger::start(settings.logging);
         std::thread::Builder::new()
             .name("agent-export".into())
-            .spawn(move || export(rx, &service))
+            .spawn(move || export(rx, &service, worker))
             .ok()?;
         Some(Self {
-            sensors: settings.sensors,
+            sensors,
             rate: settings.sample_rate,
             tx,
             lost: AtomicU64::new(0),
@@ -88,10 +85,7 @@ impl Config {
         })
     }
     pub fn enabled(&self, k: Kind) -> bool {
-        match k {
-            Kind::Server => self.sensors.http_server,
-            Kind::Client => self.sensors.http_client,
-        }
+        self.sensors.get(k).enabled
     }
     pub fn submit(&self, event: Event) {
         let component = event.kind.into();
@@ -115,7 +109,9 @@ mod tests {
     #[test]
     fn config() {
         let s: Settings = serde_json::from_str(include_str!("../agent.json")).unwrap();
-        assert!(s.enabled && s.sensors.http_client && s.sensors.http_server);
+        assert!(
+            s.enabled && s.sensors.get(Kind::Client).enabled && s.sensors.get(Kind::Server).enabled
+        );
         assert!(
             serde_json::from_str::<Settings>(r#"{"enabled":true,"sensors":{"http_clinet":true}}"#)
                 .is_err()

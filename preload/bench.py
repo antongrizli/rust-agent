@@ -171,6 +171,10 @@ os.execv(sys.argv[1],sys.argv[1:])
             a = r["attributes"]
             assert r["service.name"] == "service-a" and r["outcome"] == "response"
             assert a["http.request.method"] == "GET"
+            assert a["http.request.body.size"] == 0
+            assert a["http.response.body.size"] == (7 if r["kind"] == "SERVER" else 0)
+            assert a["network.local.address"] == a["network.peer.address"] == "127.0.0.1"
+            assert a["network.protocol.name"] == "http" and a["network.transport"] == "tcp"
             if r["kind"] == "SERVER":
                 path = a["url.path"]
                 i = int(path.split("/")[-1])

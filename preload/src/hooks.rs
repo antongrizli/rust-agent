@@ -1,6 +1,7 @@
 use crate::{config::Config, exchange::Exchange};
 use libc::{c_int, c_void, iovec};
-use rust_agent::span::{Kind, Outcome};
+use rust_agent::span::Kind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex, OnceLock},
@@ -105,7 +106,54 @@ enum Io {
     Eof,
 }
 
-fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut Exchange) -> bool) {
+fn address(fd: c_int, local: bool) -> Option<SocketAddr> {
+    let mut storage = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
+    let mut len = size_of_val(&storage) as libc::socklen_t;
+    let get = if local {
+        libc::getsockname
+    } else {
+        libc::getpeername
+    };
+    if unsafe {
+        get(
+            fd,
+            (&mut storage as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return None;
+    }
+    // The kernel fills a sockaddr_storage aligned for either address family.
+    match storage.ss_family as i32 {
+        libc::AF_INET if len as usize == size_of::<libc::sockaddr_in>() => {
+            let a = unsafe {
+                &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()
+            };
+            Some(
+                (
+                    Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),
+                    u16::from_be(a.sin_port),
+                )
+                    .into(),
+            )
+        }
+        libc::AF_INET6 if len as usize == size_of::<libc::sockaddr_in6>() => {
+            let a = unsafe {
+                &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(a.sin6_addr.s6_addr),
+                u16::from_be(a.sin6_port),
+                0,
+                a.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) {
     let Some(Some(config)) = CONFIG.get() else {
         return;
     };
@@ -116,45 +164,55 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut Exchange) -> bool) {
         return;
     };
     let x = &mut socket.exchange;
-    let request = matches!(event, Io::Receive) == (x.kind == Kind::Server);
-    if matches!(event, Io::Eof) && (x.kind != Kind::Client || !x.active()) {
-        return;
-    }
-    if !matches!(event, Io::Eof) && !x.wants(request) {
+    let kind = x.kind;
+    if matches!(event, Io::Eof) && kind == Kind::Server {
         return;
     }
     if cookie(fd) != Some(socket.id) {
         map.remove(&fd);
         return;
     }
-    let kind = x.kind;
-    let completed = if matches!(event, Io::Eof) {
-        x.end(Outcome::Failure("unexpected_eof"))
-    } else if consume(x) {
-        match x.parse(request, config.rate) {
-            Ok(e) => {
-                if request {
-                    config.log.send(
-                        kind.into(),
-                        if x.active() { "request" } else { "sampled_out" },
-                        fd as u64,
-                        0,
-                    )
-                }
-                e
-            }
-            Err(()) => {
-                config.log.send(kind.into(), "unsupported", fd as u64, 0);
-                let e = x.end(Outcome::Dropped);
-                map.remove(&fd);
-                e
-            }
+    // The usual case is one completion. Allocate overflow only for pipelining.
+    let mut first = None;
+    let mut more = Vec::new();
+    let mut complete = |e| {
+        if first.is_none() {
+            first = Some(e)
+        } else {
+            more.push(e)
         }
-    } else {
-        return;
     };
+    let stop = if matches!(event, Io::Eof) {
+        x.end(true, &mut complete);
+        true
+    } else {
+        if x.endpoints.peer.is_none() {
+            x.endpoints.local = address(fd, true);
+            x.endpoints.peer = address(fd, false);
+        }
+        let request = matches!(event, Io::Receive) == (kind == Kind::Server);
+        let failed = consume(&mut |bytes| {
+            x.feed(
+                request,
+                bytes,
+                config.sensors.get(kind),
+                config.rate,
+                &mut complete,
+                |label| config.log.send(kind.into(), label, fd as u64, 0),
+            )
+            .is_err()
+        });
+        if failed {
+            config.log.send(kind.into(), "unsupported", fd as u64, 0);
+            x.end(false, &mut complete)
+        }
+        failed
+    };
+    if stop {
+        map.remove(&fd);
+    }
     drop(map);
-    if let Some(e) = completed {
+    for e in first.into_iter().chain(more) {
         config.submit(e)
     }
 }
@@ -187,7 +245,7 @@ unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int)
         crate::preserve_errno(|| {
             let event = if n == 0 { Io::Eof } else { Io::Receive };
             observe(fd, event, |state| {
-                state.feed(unsafe { std::slice::from_raw_parts(buf.cast(), n as usize) })
+                state(unsafe { std::slice::from_raw_parts(buf.cast(), n as usize) })
             })
         });
     }
@@ -201,7 +259,7 @@ unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_in
     if n > 0 {
         crate::preserve_errno(|| {
             observe(fd, Io::Send, |state| {
-                state.feed(unsafe { std::slice::from_raw_parts(buf.cast(), n as usize) })
+                state(unsafe { std::slice::from_raw_parts(buf.cast(), n as usize) })
             })
         });
     }
@@ -222,7 +280,7 @@ unsafe extern "C" fn writev(fd: c_int, vec: *const iovec, count: c_int) -> isize
                         continue;
                     }
                     let bytes = unsafe { std::slice::from_raw_parts(part.iov_base.cast(), size) };
-                    if state.feed(bytes) {
+                    if state(bytes) {
                         return true;
                     }
                     left -= size;
@@ -258,9 +316,9 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
         && let Some(Some(config)) = CONFIG.get()
     {
         crate::preserve_errno(|| {
-            if let Some(event) = pending.exchange.end(Outcome::Dropped) {
-                config.submit(event)
-            }
+            pending
+                .exchange
+                .end(pending.exchange.kind == Kind::Server, |e| config.submit(e));
         });
     }
     n

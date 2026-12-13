@@ -1,0 +1,228 @@
+use super::*;
+
+fn send(x: &mut Exchange, req: bool, data: &[u8], sensor: &Sensor, events: &mut Vec<Event>) {
+    x.feed(req, data, sensor, 1.0, &mut |e| events.push(e), |_| {})
+        .unwrap();
+}
+const GET: &[u8] = b"GET /item/23 HTTP/1.1\r\nHost: a\r\n\r\n";
+const EMPTY: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+#[test]
+fn fragmented_headers_and_keep_alive() {
+    let mut x = Exchange::new(Kind::Server);
+    let mut events = vec![];
+    let s = Sensor::default();
+    let req=b"POST /v2/items/a%20b?key=SECRET HTTP/1.1\r\nHost: example.org\r\nContent-Length: 6\r\nAuthorization: SECRET\r\n\r\nSECRET";
+    let res=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;foo=1\r\nabc\r\n2\r\nde\r\n0\r\nX-Test: SECRET\r\n\r\n";
+    for _ in 0..2 {
+        for a in req.chunks(1) {
+            send(&mut x, true, a, &s, &mut events)
+        }
+        for b in res.chunks(1) {
+            send(&mut x, false, b, &s, &mut events)
+        }
+    }
+    assert_eq!(events.len(), 2);
+    for e in events {
+        assert!(!e.fields.windows(6).any(|s| s == b"SECRET"));
+        let elapsed = e.elapsed.as_nanos() as u64;
+        let row = e
+            .record(&Recorder::new("test"), &mut Builder::new(&s), &s)
+            .unwrap();
+        assert_eq!(row.duration_ns, elapsed);
+        assert_eq!(row.attributes["url.path"], "/v2/items/a%20b");
+        for (name, size) in [("request", req.len()), ("response", res.len())] {
+            assert_eq!(row.attributes[&format!("http.{name}.size")], size);
+        }
+        assert_eq!(row.attributes["http.request.body.size"], 6);
+        assert_eq!(row.attributes["http.response.body.size"], 5);
+    }
+}
+
+#[test]
+fn pipeline_skips_excluded_and_handles_head() {
+    let mut x = Exchange::new(Kind::Client);
+    let mut events = vec![];
+    let s = Sensor {
+        exclude_paths: vec!["/health".into()],
+        ..Sensor::default()
+    };
+    send(&mut x,true,b"GET /health HTTP/1.1\r\nHost: a\r\n\r\nHEAD /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n",&s,&mut events);
+    send(&mut x,false,b"HTTP/1.1 204 OK\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 77\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\n",&s,&mut events);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].method, Method::HEAD);
+    assert_eq!(events[0].response.body, 0);
+    assert_eq!(events[1].outcome, Outcome::Response(304));
+}
+#[test]
+fn continue_and_close_delimited() {
+    let mut x = Exchange::new(Kind::Client);
+    let mut events = vec![];
+    let s = Sensor::default();
+    send(
+        &mut x,
+        true,
+        b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+        &s,
+        &mut events,
+    );
+    send(
+        &mut x,
+        false,
+        b"HTTP/1.1 100 Continue\r\n\r\n",
+        &s,
+        &mut events,
+    );
+    send(&mut x, true, b"3\r\nabc\r\n0\r\n\r\n", &s, &mut events);
+    send(
+        &mut x,
+        false,
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ntest",
+        &s,
+        &mut events,
+    );
+    assert!(events.is_empty());
+    x.end(true, |e| events.push(e));
+    assert_eq!(events[0].response.body, 4);
+    assert_eq!(events[0].request.body, 3);
+    assert_eq!(events[0].outcome, Outcome::Response(200));
+}
+#[test]
+fn sampling_keeps_message_boundaries() {
+    let mut x = Exchange::new(Kind::Client);
+    let mut events = vec![];
+    let s = Sensor::default();
+    for rate in [0.0, 1.0, 0.0] {
+        x.feed(true, GET, &s, rate, &mut |_| panic!(), |_| {})
+            .unwrap()
+    }
+    for _ in 0..3 {
+        send(&mut x, false, EMPTY, &s, &mut events)
+    }
+    assert_eq!(events.len(), 1);
+}
+#[test]
+fn reject_unsupported_or_oversized_input() {
+    for data in [
+        &b"\x16\x03\x01"[..],
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+        &vec![b'a'; LIMIT + 1],
+    ] {
+        let mut x = Exchange::new(Kind::Client);
+        assert!(
+            x.feed(
+                true,
+                data,
+                &Sensor::default(),
+                1.0,
+                &mut |_| panic!(),
+                |_| {}
+            )
+            .is_err()
+        );
+    }
+}
+#[test]
+fn incomplete_body() {
+    let mut x = Exchange::new(Kind::Client);
+    let mut events = vec![];
+    let s = Sensor::default();
+    send(&mut x, true, GET, &s, &mut events);
+    send(
+        &mut x,
+        false,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ntest",
+        &s,
+        &mut events,
+    );
+    assert!(events.is_empty());
+    x.end(true, |e| events.push(e));
+    assert_eq!(events[0].outcome, Outcome::Failure("unexpected_eof"));
+}
+#[test]
+fn normalize_and_filter_before_queue() {
+    let mut cfg:Sensors=serde_json::from_str(r#"{"http_server":{"enabled":true,"request_headers":["X-Tag","Cookie","Authorization","user-agent"],"response_headers":["x-test","set-cookie"],"mask_headers":["x-tag"],"max_values":1,"url_normalization":{"enabled":true,"rules":[{"pattern":"^/token/.*$","replacement":"/token/{private}"}]}}}"#).unwrap();
+    cfg.prepare().unwrap();
+    let s = cfg.get(Kind::Server);
+    let mut x = Exchange::new(Kind::Server);
+    let mut events = vec![];
+    assert_eq!(s.normalization.path("/order/123").0, "/order/{id}");
+    send(&mut x,true,b"GET /token/SECRET?q=SECRET HTTP/1.1\r\nHost: a\r\nX-Tag: SECRET\r\nCookie: SECRET\r\nAuthorization: SECRET\r\nUser-Agent: test\r\n\r\n",s,&mut events);
+    send(
+        &mut x,
+        false,
+        b"HTTP/1.1 204 OK\r\nX-Test: yes\r\nX-Test: SECRET\r\nSet-Cookie: SECRET\r\n\r\n",
+        s,
+        &mut events,
+    );
+    let e = events.pop().unwrap();
+    assert!(!e.fields.windows(6).any(|a| a == b"SECRET"));
+    let row = e
+        .record(&Recorder::new("test"), &mut Builder::new(s), s)
+        .unwrap();
+    assert_eq!(row.name, "GET /token/{private}");
+    assert_eq!(row.attributes["http.request.header.x-tag"][0], "[REDACTED]");
+    assert_eq!(row.attributes["http.response.header.x-test"][0], "yes");
+    assert_eq!(row.attributes["user_agent.original"], "test");
+}
+
+#[test]
+fn route_limit_and_rule_provenance() {
+    let mut cfg:Sensors=serde_json::from_str(r#"{"http_server":{"enabled":true,"url_normalization":{"enabled":true,"max_routes":1,"rules":[{"pattern":"^/other$","replacement":"/item/{id}"}]}}}"#).unwrap();
+    cfg.prepare().unwrap();
+    let s = cfg.get(Kind::Server);
+    let mut builder = Builder::new(s);
+    let mut x = Exchange::new(Kind::Server);
+    let mut events = vec![];
+    for path in ["/item/23", "/unexpected", "/other"] {
+        send(
+            &mut x,
+            true,
+            format!("GET {path} HTTP/1.1\r\nHost: local\r\n\r\n").as_bytes(),
+            s,
+            &mut events,
+        );
+        send(&mut x, false, EMPTY, s, &mut events);
+    }
+    let rows: Vec<_> = events
+        .into_iter()
+        .map(|e| e.record(&Recorder::new("test"), &mut builder, s).unwrap())
+        .collect();
+    assert!(!rows[0].attributes.contains_key("http.route"));
+    assert_eq!(rows[1].name, "GET {other}");
+    assert_eq!(rows[2].attributes["http.route"], "/item/{id}");
+}
+#[test]
+fn invalid_framing_and_pipeline_limit() {
+    let mut x = Exchange::new(Kind::Server);
+    let s = Sensor::default();
+    let mut events = vec![];
+    send(&mut x, true, GET, &s, &mut events);
+    assert!(
+        x.feed(
+            false,
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n",
+            &s,
+            1.0,
+            &mut |_| panic!(),
+            |_| {}
+        )
+        .is_err()
+    );
+    let mut x = Exchange::new(Kind::Client);
+    assert!(
+        x.feed(
+            true,
+            &GET.repeat(DEPTH + 1),
+            &s,
+            1.0,
+            &mut |_| panic!(),
+            |_| {}
+        )
+        .is_err()
+    );
+    x.end(false, |e| events.push(e));
+    assert_eq!(events.len(), DEPTH);
+}

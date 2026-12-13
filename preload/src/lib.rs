@@ -2,8 +2,10 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 mod config;
 mod exchange;
+mod framing;
 mod hooks;
 mod logging;
+mod settings;
 use libc::{c_int, sockaddr, socklen_t};
 use rust_agent::span::Kind;
 use std::sync::OnceLock;

@@ -15,4 +15,5 @@ docker run --rm --platform linux/amd64 --network none --read-only --tmpfs /tmp \
         sha256sum /target/$variant
     done
     python3 -u experiments/observer/disconnect.py /target/ordinary /target/stage2/release/librust_agent_preload.so
+    timeout 15 python3 -u preload/wire.py
     python3 -u preload/bench.py'

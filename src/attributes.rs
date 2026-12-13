@@ -18,6 +18,10 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "cookie",
     "set-cookie",
     "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "baggage",
     "traceparent",
     "tracestate",
 ];
@@ -198,7 +202,7 @@ fn is_default_port(scheme: &str, port: u16) -> bool {
     matches!((scheme, port), ("http", 80) | ("https", 443))
 }
 
-fn is_forbidden(name_lower: &str) -> bool {
+pub fn is_forbidden(name_lower: &str) -> bool {
     FORBIDDEN_HEADERS.contains(&name_lower)
 }
 

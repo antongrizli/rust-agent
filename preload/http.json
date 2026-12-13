@@ -1,0 +1,35 @@
+{
+  "enabled": true,
+  "service_name": "service-a",
+  "sample_rate": 1.0,
+  "sensors": {
+    "http_server": {
+      "enabled": true,
+      "request_headers": ["content-type", "user-agent", "x-request-id"],
+      "response_headers": ["content-type", "content-length"],
+      "mask_headers": ["x-request-id"],
+      "max_values": 2,
+      "max_value_bytes": 128,
+      "query_keys": ["page"],
+      "exclude_paths": ["/health", "/ready", "/metrics"],
+      "url_normalization": {
+        "enabled": true,
+        "max_routes": 256,
+        "normalize_numeric_ids": true,
+        "normalize_timestamp": true,
+        "normalize_uuid": true,
+        "normalize_hash": true,
+        "rules": [
+          {"pattern": "^/orders/[0-9]+$", "replacement": "/orders/{id}"}
+        ]
+      }
+    },
+    "http_client": {
+      "enabled": true,
+      "request_headers": ["content-type"],
+      "response_headers": ["content-type", "retry-after"],
+      "exclude_paths": ["/health"],
+      "url_normalization": {"enabled": true}
+    }
+  }
+}

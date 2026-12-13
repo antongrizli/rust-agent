@@ -1,0 +1,36 @@
+rustc 1.100.1 (20ddd0171 2026-11-25)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ordinary disconnect outcomes {'/stock/1': 'response', '/price/1': 'failure', '/orders/1': 'dropped', '/orders/3': 'dropped', '/price/3': 'dropped', '/stock/3': 'dropped', '/stock/2': 'response', '/price/2': 'response', '/orders/2': 'response'}
+ok HTTP/1.1 body boundaries, pipeline, role policies, redaction and addresses
+ok ordinary 1 control + preload
+ok ordinary 100 control + preload
+ok debug-bin 1 control + preload
+ok debug-bin 100 control + preload
+ok dynamic 1 control + preload
+ok dynamic 100 control + preload
+ok lto 1 control + preload
+ok lto 100 control + preload
+ok stripped 1 control + preload
+ok stripped 100 control + preload
+ok static 1 control + preload
+ok static 100 control + preload
+ok high fd
+ok blocked stderr, 1100 responses, overflow reported
+ok config, sensor selection, sampling, stdout/stderr and file rotation
+trial 0 False [0.940375, 1.236584, 1.454958, 340.0, 11052]
+trial 0 True [1.022375, 1.322125, 1.551792, 470.0, 13880]
+trial 1 True [1.022833, 1.31225, 1.496459, 450.0, 13824]
+trial 1 False [1.001166, 1.335792, 1.640583, 350.0, 11052]
+trial 2 False [0.9435, 1.189792, 1.456875, 330.0, 11092]
+trial 2 True [0.989625, 1.245125, 1.389333, 440.0, 13856]
+trial 3 True [1.003917, 1.278208, 1.536084, 450.0, 13880]
+trial 3 False [0.933209, 1.165666, 1.477375, 320.0, 11064]
+trial 4 False [0.907917, 1.145208, 1.409959, 320.0, 11056]
+trial 4 True [1.010959, 1.278917, 1.4545, 450.0, 13828]
+trial 5 True [1.010083, 1.319417, 1.631708, 450.0, 13828]
+trial 5 False [0.9575, 1.2415, 1.696667, 340.0, 11008]
+median False [0.9419375, 1.213188, 1.467125, 335.0, 11054.0]
+median True [1.010521, 1.2955835, 1.5162715, 450.0, 13842.0]
