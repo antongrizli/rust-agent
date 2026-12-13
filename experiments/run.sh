@@ -28,3 +28,7 @@ for variant in ordinary stripped dynamic; do
         -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
         "$image" python3 /observer/relay_test.py "/target/$variant" /target/probe.so
 done
+build cargo build --locked --release --manifest-path events/Cargo.toml
+docker run --rm --network none --read-only --platform linux/amd64 \
+    -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
+    "$image" python3 /observer/events.py

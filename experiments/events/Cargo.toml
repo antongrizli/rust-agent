@@ -1,0 +1,15 @@
+[package]
+name = "events-lab"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
