@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+image=rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+build() {
+    docker run --rm --platform linux/amd64 -v "$PWD:/src:ro" -w /src \
+        -v rust-agent-target:/target -v rust-agent-registry:/usr/local/cargo/registry \
+        -e CARGO_TARGET_DIR=/target "$image" "$@"
+}
+build rustc --edition 2024 --crate-type cdylib load-probe/lib.rs -o /target/probe.so
+build cargo build --manifest-path fixture-a/Cargo.toml --release --locked
+build cp /target/release/service-a /target/ordinary
+build strip -o /target/stripped /target/ordinary
+build cargo rustc --manifest-path fixture-a/Cargo.toml --release --locked -- -C prefer-dynamic -C rpath
+build cp /target/release/service-a /target/dynamic
+for variant in ordinary stripped dynamic; do
+    echo "$variant"
+    build readelf -lW "/target/$variant" | grep 'Requesting program interpreter'
+    build readelf -dW "/target/$variant" | grep -E 'NEEDED|RUNPATH|RPATH'
+    build readelf --dyn-syms -W "/target/$variant" | awk '/UND/ && /axum|reqwest|hyper/ {count++} END {print "Named HTTP imports:", count+0}'
+    docker run --rm --network none --read-only --platform linux/amd64 \
+        -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
+        "$image" python3 /observer/check.py "/target/$variant" /target/probe.so
+done
