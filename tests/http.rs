@@ -446,3 +446,338 @@ async fn client_connect() {
             .is_none()
     );
 }
+
+fn parse_wire_traceparent(headers: &http::HeaderMap) -> (String, String, u8) {
+    let values: Vec<_> = headers.get_all("traceparent").iter().collect();
+    assert_eq!(values.len(), 1, "expected exactly one traceparent on wire");
+    let raw = values[0].to_str().unwrap();
+    let parts: Vec<&str> = raw.split('-').collect();
+    assert_eq!(parts.len(), 4, "unexpected traceparent format: {raw}");
+    assert_eq!(parts[0], "00");
+    assert_eq!(parts[1].len(), 32);
+    assert_eq!(parts[2].len(), 16);
+    let flags = u8::from_str_radix(parts[3], 16).unwrap();
+    (parts[1].to_owned(), parts[2].to_owned(), flags)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_single() {
+    use std::collections::HashSet;
+
+    use rust_agent::span::Kind;
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert("traceparent", HeaderValue::from_static(SAMPLE_P));
+    headers.insert(
+        "tracestate",
+        HeaderValue::from_static("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"),
+    );
+
+    let single = support::fixture::run_case(vec![headers]).await;
+    assert_eq!(single.a.len(), 3);
+    assert_eq!(single.b.len(), 2);
+    assert_eq!(single.wire.len(), 2);
+    assert_eq!(single.responses.len(), 1);
+    assert_eq!(single.responses[0].status, 200);
+    assert_eq!(
+        single.responses[0].body,
+        "order=0;stock=200;price=503;SECRET"
+    );
+    assert_eq!(
+        single.responses[0]
+            .headers
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "a_resp=SECRET"
+    );
+
+    let serialized_records =
+        serde_json::to_string(&(&single.a, &single.b)).expect("serialize records");
+    assert!(!serialized_records.contains("SECRET"));
+    assert!(!serialized_records.contains("x-test-order"));
+
+    let s = single
+        .a
+        .iter()
+        .find(|r| r.kind == Kind::Server)
+        .expect("server span S");
+    assert_eq!(s.name, "GET /orders/{id}");
+    assert_eq!(s.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(s.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(s.trace_flags, 1);
+    assert_eq!(s.attributes["http.response.status_code"], 200);
+    assert_eq!(s.status, "UNSET");
+
+    let children_of_s: Vec<_> = single
+        .a
+        .iter()
+        .filter(|r| r.kind == Kind::Client && r.parent_span_id.as_deref() == Some(&s.span_id))
+        .collect();
+    assert_eq!(children_of_s.len(), 2);
+
+    let expected_client_ids: HashSet<String> =
+        children_of_s.iter().map(|c| c.span_id.clone()).collect();
+    let mut observed_parent_ids = HashSet::new();
+
+    for wire in &single.wire {
+        assert_eq!(
+            wire.headers.get("x-test-order").unwrap().to_str().unwrap(),
+            "0"
+        );
+        assert_eq!(
+            wire.headers.get("authorization").unwrap().to_str().unwrap(),
+            "Bearer SECRET"
+        );
+        assert_eq!(
+            wire.headers.get("tracestate").unwrap().to_str().unwrap(),
+            "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+        );
+        let (wire_trace, wire_parent, wire_flags) = parse_wire_traceparent(&wire.headers);
+        assert_eq!(wire_trace, s.trace_id);
+        assert_eq!(wire_flags, 1);
+        observed_parent_ids.insert(wire_parent.clone());
+
+        let client_span = children_of_s
+            .iter()
+            .find(|c| c.span_id == wire_parent)
+            .expect("matching CLIENT span on A");
+        let b_span = single
+            .b
+            .iter()
+            .find(|b| b.parent_span_id.as_deref() == Some(wire_parent.as_str()))
+            .expect("matching SERVER span on B");
+        assert_eq!(b_span.trace_id, s.trace_id);
+        assert_eq!(b_span.attributes["url.path"], wire.path);
+        assert!(
+            client_span.attributes["url.full"]
+                .as_str()
+                .unwrap()
+                .ends_with(&wire.path)
+        );
+        if wire.path == "/stock" {
+            assert_eq!(client_span.attributes["http.response.status_code"], 200);
+            assert_eq!(client_span.status, "UNSET");
+            assert_eq!(b_span.attributes["http.response.status_code"], 200);
+            assert_eq!(b_span.status, "UNSET");
+        } else {
+            assert_eq!(wire.path, "/price");
+            assert_eq!(client_span.attributes["http.response.status_code"], 503);
+            assert_eq!(client_span.status, "ERROR");
+            assert_eq!(b_span.attributes["http.response.status_code"], 503);
+            assert_eq!(b_span.status, "ERROR");
+        }
+    }
+
+    assert_eq!(observed_parent_ids, expected_client_ids);
+    let unique_span_ids: HashSet<&str> = single
+        .a
+        .iter()
+        .chain(single.b.iter())
+        .map(|r| r.span_id.as_str())
+        .collect();
+    assert_eq!(unique_span_ids.len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_roots() {
+    use std::collections::HashSet;
+
+    use rust_agent::span::Kind;
+
+    let missing = http::HeaderMap::new();
+    let mut corrupted = http::HeaderMap::new();
+    corrupted.insert(
+        "traceparent",
+        HeaderValue::from_static("00-00000000000000000000000000000000-00f067aa0ba902b7-01"),
+    );
+    corrupted.insert("tracestate", HeaderValue::from_static("dropme=1"));
+
+    let capture = support::fixture::run_case(vec![missing, corrupted]).await;
+    assert_eq!(capture.a.len(), 6);
+    assert_eq!(capture.b.len(), 4);
+    assert_eq!(capture.wire.len(), 4);
+
+    let servers: Vec<_> = capture
+        .a
+        .iter()
+        .filter(|r| r.kind == Kind::Server)
+        .collect();
+    assert_eq!(servers.len(), 2);
+    for s in &servers {
+        assert!(s.parent_span_id.is_none());
+        assert_eq!(s.trace_flags, 1);
+    }
+    assert_ne!(servers[0].trace_id, servers[1].trace_id);
+    for wire in &capture.wire {
+        assert!(wire.headers.get("tracestate").is_none());
+        let (_, _, flags) = parse_wire_traceparent(&wire.headers);
+        assert_eq!(flags, 1);
+    }
+
+    let unique_span_ids: HashSet<&str> = capture
+        .a
+        .iter()
+        .chain(capture.b.iter())
+        .map(|r| r.span_id.as_str())
+        .collect();
+    assert_eq!(unique_span_ids.len(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_parallel() {
+    use std::collections::{HashMap, HashSet};
+
+    use rust_agent::span::Kind;
+
+    let shared_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut inputs = Vec::with_capacity(100);
+    let mut expected_inputs: HashMap<usize, (String, String, u8, String)> = HashMap::new();
+
+    for i in 0..100usize {
+        let trace_id = if i < 2 {
+            shared_trace.to_owned()
+        } else {
+            format!("{:032x}", i + 0x1000)
+        };
+        let parent_id = format!("{:016x}", i + 1);
+        let flags: u8 = if i % 5 == 0 { 0 } else { 1 };
+        let tracestate = format!("order=o{i}");
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            HeaderValue::from_str(&format!("00-{trace_id}-{parent_id}-{flags:02x}")).unwrap(),
+        );
+        headers.insert("tracestate", HeaderValue::from_str(&tracestate).unwrap());
+        inputs.push(headers);
+        expected_inputs.insert(i, (trace_id, parent_id, flags, tracestate));
+    }
+
+    let batch = support::fixture::run_case(inputs).await;
+    assert_eq!(batch.a.len() + batch.b.len(), 500);
+    assert_eq!(batch.a.len(), 300);
+    assert_eq!(batch.b.len(), 200);
+    assert_eq!(batch.wire.len(), 200);
+    assert_eq!(batch.responses.len(), 100);
+
+    let serialized_records =
+        serde_json::to_string(&(&batch.a, &batch.b)).expect("serialize records");
+    assert!(!serialized_records.contains("SECRET"));
+    assert!(!serialized_records.contains("x-test-order"));
+
+    let unique_span_ids: HashSet<&str> = batch
+        .a
+        .iter()
+        .chain(batch.b.iter())
+        .map(|r| r.span_id.as_str())
+        .collect();
+    assert_eq!(unique_span_ids.len(), 500);
+
+    let mut accounted_spans: HashSet<&str> = HashSet::new();
+
+    for resp in &batch.responses {
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.body,
+            format!("order={};stock=200;price=503;SECRET", resp.order_id)
+        );
+    }
+
+    for (order_id, (exp_trace, exp_parent, exp_flags, exp_state)) in &expected_inputs {
+        let s_matches: Vec<_> = batch
+            .a
+            .iter()
+            .filter(|r| {
+                r.kind == Kind::Server && r.parent_span_id.as_deref() == Some(exp_parent.as_str())
+            })
+            .collect();
+        assert_eq!(
+            s_matches.len(),
+            1,
+            "missing/duplicate S for order {order_id}"
+        );
+        let s = s_matches[0];
+        assert!(accounted_spans.insert(s.span_id.as_str()));
+        assert_eq!(&s.trace_id, exp_trace);
+        assert_eq!(s.trace_flags, *exp_flags);
+        assert_eq!(s.attributes["url.path"], format!("/orders/{order_id}"));
+        assert_eq!(s.attributes["http.route"], "/orders/{id}");
+        assert_eq!(s.attributes["http.response.status_code"], 200);
+        assert_eq!(s.status, "UNSET");
+
+        let children_of_s: Vec<_> = batch
+            .a
+            .iter()
+            .filter(|r| r.kind == Kind::Client && r.parent_span_id.as_deref() == Some(&s.span_id))
+            .collect();
+        assert_eq!(children_of_s.len(), 2);
+        let expected_client_ids: HashSet<String> =
+            children_of_s.iter().map(|c| c.span_id.clone()).collect();
+
+        let order_wire: Vec<_> = batch
+            .wire
+            .iter()
+            .filter(|w| {
+                w.headers.get("x-test-order").and_then(|v| v.to_str().ok())
+                    == Some(&order_id.to_string())
+            })
+            .collect();
+        assert_eq!(
+            order_wire.len(),
+            2,
+            "expected 2 wire calls for order {order_id}"
+        );
+
+        let mut observed_parent_ids = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        for w in order_wire {
+            assert!(seen_paths.insert(w.path.as_str()));
+            assert_eq!(
+                w.headers.get("tracestate").unwrap().to_str().unwrap(),
+                exp_state
+            );
+            let (wire_trace, wire_parent, wire_flags) = parse_wire_traceparent(&w.headers);
+            assert_eq!(&wire_trace, exp_trace);
+            assert_eq!(wire_flags, *exp_flags);
+            observed_parent_ids.insert(wire_parent.clone());
+
+            let c = children_of_s
+                .iter()
+                .find(|c| c.span_id == wire_parent)
+                .expect("wire parent must match C of this order's S");
+            assert!(accounted_spans.insert(c.span_id.as_str()));
+            assert_eq!(&c.trace_id, exp_trace);
+            assert_eq!(c.trace_flags, *exp_flags);
+
+            let b_matches: Vec<_> = batch
+                .b
+                .iter()
+                .filter(|b| b.parent_span_id.as_deref() == Some(wire_parent.as_str()))
+                .collect();
+            assert_eq!(b_matches.len(), 1);
+            let b = b_matches[0];
+            assert!(accounted_spans.insert(b.span_id.as_str()));
+            assert_eq!(&b.trace_id, exp_trace);
+            assert_eq!(b.trace_flags, *exp_flags);
+            assert_eq!(b.attributes["url.path"], w.path);
+            if w.path == "/stock" {
+                assert_eq!(c.attributes["http.response.status_code"], 200);
+                assert_eq!(b.attributes["http.response.status_code"], 200);
+                assert_eq!(c.status, "UNSET");
+                assert_eq!(b.status, "UNSET");
+            } else {
+                assert_eq!(w.path, "/price");
+                assert_eq!(c.attributes["http.response.status_code"], 503);
+                assert_eq!(b.attributes["http.response.status_code"], 503);
+                assert_eq!(c.status, "ERROR");
+                assert_eq!(b.status, "ERROR");
+            }
+        }
+        assert_eq!(observed_parent_ids, expected_client_ids);
+    }
+
+    // Ensure zero unaccounted spans.
+    assert_eq!(accounted_spans.len(), 500);
+}
