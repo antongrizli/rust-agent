@@ -92,6 +92,12 @@ impl Incoming {
 }
 
 impl Parent {
+    pub fn parse_v00(value: &[u8]) -> Option<Self> {
+        let mut parent = Self::default();
+        (value.len() == 55 && value.iter().enumerate().all(|(i, b)| parent.push(i, *b)))
+            .then_some(parent)
+    }
+
     fn push(&mut self, index: usize, byte: u8) -> bool {
         match index {
             0 | 1 => return byte == b'0',

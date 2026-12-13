@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import SimpleQueue
 from check import PARENT
 import selectors
 import subprocess
@@ -27,6 +28,8 @@ class Dependency(BaseHTTPRequestHandler):
         self.server.forwarded.append(self.headers.get_all("traceparent", []))
         _, route, index = self.path.split("/")
         code = self.server.codes[int(index)][int(route == "price")]
+        if self.server.markers:
+            code = self.server.markers[route].get_nowait()
         if self.server.barrier:
             self.server.barrier.wait(timeout=5)
         if code == 429:
@@ -63,8 +66,12 @@ def check_spans(events, expected, start, end, ports, parents):
         assert "url.query" not in attrs
         assert attrs["network.protocol.version"] == "1.1"
         parent = row["parent_span_id"]
-        if parent is not None:
-            assert kind == "SERVER" and parent != row["span_id"]
+        if parent is not None and kind == "CLIENT":
+            assert any(s["kind"] == "SERVER" and s["span_id"] == parent
+                       and s["trace_id"] == row["trace_id"] and s["trace_flags"] == row["trace_flags"]
+                       for s in rows)
+        elif parent is not None:
+            assert parent != row["span_id"]
             observed_parents[path, row["trace_id"], parent, row["trace_flags"]] += 1
         else:
             assert row["trace_id"] not in roots and row["trace_id"] != TRACE
@@ -89,11 +96,39 @@ def check_spans(events, expected, start, end, ports, parents):
     return rows
 
 
+def check_parentage(rows, replies):
+    """Only the external caller sees which two response codes came back together."""
+    server_ids = {row["parent_span_id"]: row["span_id"] for row in rows
+                  if row["kind"] == "SERVER"}
+    expected = {}
+    for remote, codes in replies:
+        for code in codes:
+            assert code not in expected
+            expected[code] = server_ids[remote]
+    actual = {row["attributes"]["http.response.status_code"]: row["parent_span_id"]
+              for row in rows if row["kind"] == "CLIENT"}
+    assert actual.keys() == expected.keys() and len(expected) == 4
+    assert sorted(Counter(expected.values()).values()) == [2, 2]
+    wrong = [code for code, parent in actual.items()
+             if parent is not None and parent != expected[code]]
+    linked = sum(parent is not None for parent in actual.values())
+    print("parentage oracle", "correct", linked - len(wrong),
+          "unlinked", len(actual) - linked, "wrong", len(wrong), flush=True)
+    assert not wrong, wrong
+
+
 def run(binary, server, count, reuse, mixed=False, parallel=None):
     server.paths = []
     server.forwarded = []
     server.barrier = threading.Barrier(4) if parallel else None
     server.codes = MIXED if mixed else [(200, 503)] * count
+    server.markers = {}
+    if parallel == "oracle":
+        server.codes = [(201, 502), (202, 503)]
+        for route, codes in zip(("stock", "price"), zip(*server.codes)):
+            server.markers[route] = SimpleQueue()
+            for code in codes:
+                server.markers[route].put(code)
     expected = Counter()
     parents = Counter()
     env = {"DOWNSTREAM": f"http://127.0.0.1:{server.server_port}",
@@ -121,17 +156,21 @@ def run(binary, server, count, reuse, mixed=False, parallel=None):
                     parent = f"00-{trace}-{parent_id}-01"
                     conn.request("GET", f"/orders/{order}", headers={"traceparent": parent})
                     response = conn.getresponse()
-                    assert response.status == 200 and response.read() == b"200,503"
+                    assert response.status == 200
+                    codes = tuple(map(int, response.read().split(b",")))
+                    if parallel != "oracle":
+                        assert codes == (200, 503)
                     conn.close()
+                    return parent_id, codes
                 cases = [(0, TRACE, "0000000000000001"),
-                         (0, TRACE, "0000000000000002") if parallel == "same"
+                         (0, TRACE, "0000000000000002") if parallel != "distinct"
                          else (1, "a" * 32, "0000000000000002")]
                 with ThreadPoolExecutor(2) as pool:
-                    list(pool.map(concurrent_request, cases))
+                    replies = list(pool.map(concurrent_request, cases))
                 parents.update((f"/orders/{order}", trace, parent_id, 1)
                                for order, trace, parent_id in cases)
             for i, (stock, price) in enumerate(server.codes):
-                order = 0 if parallel == "same" else i
+                order = 0 if parallel in ("same", "oracle") else i
                 expected.update([("SERVER", "GET", f"/orders/{order}", 200),
                                  ("CLIENT", "GET", f"/stock/{order}", stock),
                                  ("CLIENT", "GET", f"/price/{order}", price)])
@@ -174,7 +213,7 @@ def run(binary, server, count, reuse, mixed=False, parallel=None):
             assert not reader.is_alive()
             end = time.time_ns()
     assert sorted(server.paths) == sorted(
-        f"/{path}/{0 if parallel == 'same' else i}" for i in range(count) for path in ("stock", "price"))
+        f"/{path}/{0 if parallel in ('same', 'oracle') else i}" for i in range(count) for path in ("stock", "price"))
     assert server.forwarded == [[] for _ in range(2 * count)]
     events = [line.decode().strip() for line in events]
     accepted = events.count("rust-agent accept4")
@@ -184,6 +223,10 @@ def run(binary, server, count, reuse, mixed=False, parallel=None):
     rows = check_spans(events, expected, start, end,
                        {"SERVER": client.port, "CLIENT": server.server_port}, parents)
     assert len(events) == accepted + attempts + len(rows), events
+    if parallel == "oracle":
+        check_parentage(rows, replies)
+    else:
+        assert all(r["parent_span_id"] is None for r in rows if r["kind"] == "CLIENT")
     if parallel:
         parents = [row for row in rows if row["kind"] == "SERVER"]
         assert len(parents) == 2
@@ -220,6 +263,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Dependency) as server:
         run(binary, server, len(MIXED), True, mixed=True)
         run(binary, server, 2, False, parallel="same")
         run(binary, server, 2, False, parallel="distinct")
+        run(binary, server, 2, False, parallel="oracle")
     finally:
         server.shutdown()
 assert hashlib.sha256(binary.read_bytes()).digest() == digest

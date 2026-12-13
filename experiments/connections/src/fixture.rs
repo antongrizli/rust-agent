@@ -130,6 +130,13 @@ fn observe(fd: c_int, received: bool, consume: impl FnOnce(Direction<'_>) -> Opt
             Role::Server => Direction::Incoming(&mut socket.request),
             Role::Client => Direction::Request(&mut socket.request),
         });
+        if let Role::Server = socket.role
+            && let Some(parent) = socket.request.parent()
+            && let Phase::Prefix { start, .. } = &mut socket.phase
+            && let Some(context) = &mut start.context
+        {
+            context.inherit(parent);
+        }
         return;
     }
     if matches!(socket.phase, Phase::Waiting) {

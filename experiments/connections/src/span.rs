@@ -1,4 +1,5 @@
 //! Continue validated incoming traces. Outbound calls lack a verified local parent.
+use agent_trace_context::Context;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
@@ -9,11 +10,13 @@ pub enum Role {
 
 #[derive(Clone, Copy)]
 pub struct Start {
+    pub context: Option<Context>,
     wall: SystemTime,
     monotonic: Instant,
 }
 
 pub struct Completed {
+    context: Option<Context>,
     start: SystemTime,
     pub duration_ns: u64,
     pub code: u16,
@@ -24,34 +27,18 @@ impl Start {
         Self {
             wall: SystemTime::now(),
             monotonic: Instant::now(),
+            context: Context::start(None),
         }
     }
 
     pub fn finish(self, code: u16) -> Completed {
         Completed {
             start: self.wall,
+            context: self.context,
             duration_ns: self.monotonic.elapsed().as_nanos() as u64,
             code,
         }
     }
-}
-
-fn identifiers() -> Option<(u128, u64)> {
-    let mut random = [0u8; 24];
-    // Fail open if Linux cannot supply IDs immediately.
-    let n = unsafe {
-        libc::getrandom(
-            random.as_mut_ptr().cast(),
-            random.len(),
-            libc::GRND_NONBLOCK,
-        )
-    };
-    if n != random.len() as isize {
-        return None;
-    }
-    let trace = u128::from_be_bytes(random[..16].try_into().ok()?);
-    let span = u64::from_be_bytes(random[16..].try_into().ok()?);
-    (trace != 0 && span != 0).then_some((trace, span))
 }
 
 impl Completed {
@@ -61,15 +48,10 @@ impl Completed {
         server: std::net::SocketAddrV4,
         request: &crate::request::Request,
     ) {
-        let Some((new_trace, span)) = identifiers() else {
-            return;
-        };
-        let remote = match role {
-            Role::Server => request.parent(),
-            Role::Client => None,
-        };
-        let trace = remote.map_or(new_trace, |parent| parent.trace);
-        let flags = remote.map_or(1, |parent| parent.flags & 1);
+        let Some(context) = self.context else { return };
+        let trace = context.current.trace;
+        let span = context.current.span;
+        let flags = context.current.flags;
         let Ok(start) = self.start.duration_since(UNIX_EPOCH) else {
             return;
         };
@@ -99,7 +81,7 @@ impl Completed {
             "kind": kind,
             "trace_id": format!("{trace:032x}"),
             "span_id": format!("{span:016x}"),
-            "parent_span_id": remote.map(|parent| format!("{:016x}", parent.span)),
+            "parent_span_id": context.parent_span_id.map(|id| format!("{id:016x}")),
             "trace_flags": flags,
             "start_unix_ns": start.as_nanos() as u64,
             "duration_ns": self.duration_ns,

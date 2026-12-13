@@ -8,5 +8,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+agent-trace-context = { path = "../trace-context" }
 libc = "0.2"
 serde_json = "1"
