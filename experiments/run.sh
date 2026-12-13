@@ -8,11 +8,19 @@ build() {
         -e CARGO_TARGET_DIR=/target "$image" "$@"
 }
 build rustc --edition 2024 --crate-type cdylib load-probe/lib.rs -o /target/probe.so
+build cargo build --manifest-path fixture-a/Cargo.toml --locked
+build cp /target/debug/service-a /target/debug-bin
 build cargo build --manifest-path fixture-a/Cargo.toml --release --locked
 build cp /target/release/service-a /target/ordinary
 build strip -o /target/stripped /target/ordinary
+build env CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    cargo build --manifest-path fixture-a/Cargo.toml --release --locked --target-dir /target/lto-build
+build cp /target/lto-build/release/service-a /target/lto
 build cargo rustc --manifest-path fixture-a/Cargo.toml --release --locked -- -C prefer-dynamic -C rpath
 build cp /target/release/service-a /target/dynamic
+build env RUSTFLAGS="-C target-feature=+crt-static" \
+    cargo build --manifest-path fixture-a/Cargo.toml --target x86_64-unknown-linux-gnu --release --locked
+build cp /target/x86_64-unknown-linux-gnu/release/service-a /target/static
 build cargo test --locked --release --manifest-path trace-context/Cargo.toml
 CHECK_DISPATCH=1 sh context-lab/run.sh
 build cargo test --locked --release --manifest-path connections/Cargo.toml
@@ -42,3 +50,6 @@ build cargo build --locked --release --manifest-path events/Cargo.toml
 docker run --rm --network none --read-only --platform linux/amd64 \
     -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
     "$image" python3 /observer/events.py
+docker run --rm --network none --read-only --platform linux/amd64 \
+    -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
+    "$image" python3 /observer/matrix.py
