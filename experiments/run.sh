@@ -13,6 +13,7 @@ build cp /target/release/service-a /target/ordinary
 build strip -o /target/stripped /target/ordinary
 build cargo rustc --manifest-path fixture-a/Cargo.toml --release --locked -- -C prefer-dynamic -C rpath
 build cp /target/release/service-a /target/dynamic
+build cargo build --locked --release --manifest-path connections/Cargo.toml
 for variant in ordinary stripped dynamic; do
     echo "$variant"
     build readelf -lW "/target/$variant" | grep 'Requesting program interpreter'
@@ -27,6 +28,9 @@ for variant in ordinary stripped dynamic; do
     docker run --rm --network none --read-only --platform linux/amd64 \
         -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
         "$image" python3 /observer/relay_test.py "/target/$variant" /target/probe.so
+    docker run --rm --network none --read-only --platform linux/amd64 \
+        -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
+        "$image" python3 /observer/connections.py "/target/$variant"
 done
 build cargo build --locked --release --manifest-path events/Cargo.toml
 docker run --rm --network none --read-only --platform linux/amd64 \
