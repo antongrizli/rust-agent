@@ -10,3 +10,5 @@ docker run --rm --platform linux/amd64 --network none --read-only \
     -v rust-agent-target:/target:ro "$image" /target/release/context-lab
 docker run --rm --platform linux/amd64 --network none --read-only \
     -v rust-agent-target:/target:ro "$image" /target/release/examples/parentage
+docker run --rm --platform linux/amd64 --network none --read-only \
+    -v rust-agent-target:/target:ro "$image" /target/release/examples/lifecycle

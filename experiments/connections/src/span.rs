@@ -19,7 +19,14 @@ pub struct Completed {
     context: Option<Context>,
     start: SystemTime,
     pub duration_ns: u64,
-    pub code: u16,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Response(u16),
+    UnexpectedEof,
+    Dropped,
 }
 
 impl Start {
@@ -31,12 +38,12 @@ impl Start {
         }
     }
 
-    pub fn finish(self, code: u16) -> Completed {
+    pub fn finish(self, outcome: Outcome) -> Completed {
         Completed {
             start: self.wall,
             context: self.context,
             duration_ns: self.monotonic.elapsed().as_nanos() as u64,
-            code,
+            outcome,
         }
     }
 }
@@ -59,21 +66,28 @@ impl Completed {
             Role::Client => ("CLIENT", 400),
             Role::Server => ("SERVER", 500),
         };
-        let failed = self.code >= threshold;
         let mut attrs = serde_json::json!({
             "network.protocol.version": "1.1",
-            "http.response.status_code": self.code,
             "server.address": server.ip().to_string(),
             "server.port": server.port(),
         });
+        let (outcome, error) = match self.outcome {
+            Outcome::Response(code) => {
+                attrs["http.response.status_code"] = code.into();
+                ("response", (code >= threshold).then(|| code.to_string()))
+            }
+            Outcome::Dropped => ("dropped", None),
+            Outcome::UnexpectedEof => ("failure", Some("unexpected_eof".to_owned())),
+        };
         if let Some(method) = request.method() {
             attrs["http.request.method"] = method.into();
         }
         if let Some(path) = request.path() {
             attrs["url.path"] = path.into();
         }
-        if failed {
-            attrs["error.type"] = self.code.to_string().into();
+        let failed = error.is_some();
+        if let Some(reason) = error {
+            attrs["error.type"] = reason.into();
         }
         let record = serde_json::json!({
             "service.name": "service-a",
@@ -85,7 +99,7 @@ impl Completed {
             "trace_flags": flags,
             "start_unix_ns": start.as_nanos() as u64,
             "duration_ns": self.duration_ns,
-            "outcome": "response",
+            "outcome": outcome,
             "status": if failed { "ERROR" } else { "UNSET" },
             "attributes": attrs,
         });

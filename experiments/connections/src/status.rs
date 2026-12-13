@@ -1,5 +1,5 @@
 //! Sequential HTTP/1.1 exchanges with a single final response.
-use crate::span::{Completed, Start};
+use crate::span::{Completed, Outcome, Start};
 
 #[derive(Default)]
 pub enum Phase {
@@ -23,6 +23,13 @@ impl Phase {
         }
     }
 
+    pub fn interrupt(&mut self, reason: Outcome) -> Option<Completed> {
+        match std::mem::take(self) {
+            Self::Waiting => None,
+            Self::Prefix { start, .. } => Some(start.finish(reason)),
+        }
+    }
+
     pub fn response_io(&mut self, data: &[u8]) -> Option<Completed> {
         const HTTP: &[u8] = b"HTTP/1.1 ";
         let Self::Prefix {
@@ -40,7 +47,7 @@ impl Phase {
                     *code = *code * 10 + u16::from(byte - b'0');
                 }
                 12 if byte == b' ' && (200..=599).contains(code) => {
-                    let span = start.finish(*code);
+                    let span = start.finish(Outcome::Response(*code));
                     *self = Self::Waiting;
                     return Some(span);
                 }
@@ -68,8 +75,8 @@ mod tests {
                 state.request_io();
                 let (a, b) = line.as_bytes().split_at(split);
                 let found = [state.response_io(a), state.response_io(b)];
-                let codes: Vec<_> = found.into_iter().flatten().map(|s| s.code).collect();
-                assert_eq!(codes, [code]);
+                let outcomes: Vec<_> = found.into_iter().flatten().map(|s| s.outcome).collect();
+                assert_eq!(outcomes, [Outcome::Response(code)]);
                 assert!(state.response_io(b"HTTP/1.1 503 ").is_none());
             }
         }
@@ -90,7 +97,28 @@ mod tests {
             assert!(state.response_io(b"HTTP/1.1 200 ").is_none());
         }
         state.request_io();
-        assert_eq!(state.response_io(b"HTTP/1.1 204 ").unwrap().code, 204);
+        assert_eq!(
+            state.response_io(b"HTTP/1.1 204 ").unwrap().outcome,
+            Outcome::Response(204)
+        );
+    }
+
+    #[test]
+    fn eof_only_finishes_an_active_exchange_once() {
+        let mut state = Phase::default();
+        assert!(state.interrupt(Outcome::Dropped).is_none());
+        for prefix in [b"".as_slice(), b"HTTP/1.1 50"] {
+            state.request_io();
+            assert!(state.response_io(prefix).is_none());
+            assert_eq!(
+                state.interrupt(Outcome::UnexpectedEof).unwrap().outcome,
+                Outcome::UnexpectedEof
+            );
+            assert!(state.interrupt(Outcome::Dropped).is_none());
+        }
+        state.request_io();
+        assert!(state.response_io(b"HTTP/1.1 200 ").is_some());
+        assert!(state.interrupt(Outcome::Dropped).is_none());
     }
 
     #[test]

@@ -34,6 +34,9 @@ for variant in ordinary stripped dynamic; do
     docker run --rm --network none --read-only --platform linux/amd64 \
         -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
         "$image" python3 /observer/connections.py "/target/$variant"
+    docker run --rm --network none --read-only --platform linux/amd64 \
+        -v rust-agent-target:/target:ro -v "$PWD/observer:/observer:ro" \
+        "$image" python3 /observer/disconnect.py "/target/$variant"
 done
 build cargo build --locked --release --manifest-path events/Cargo.toml
 docker run --rm --network none --read-only --platform linux/amd64 \

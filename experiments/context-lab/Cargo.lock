@@ -107,6 +107,7 @@ dependencies = [
  "hyper-util",
  "reqwest",
  "tokio",
+ "tower",
 ]
 
 [[package]]

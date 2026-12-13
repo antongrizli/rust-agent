@@ -1,7 +1,7 @@
 //! Opt-in loopback experiment, limited to sequential request/response exchanges.
 use crate::{
     request::{self, Request},
-    span::{Completed, Role},
+    span::{Completed, Outcome, Role},
     status::Phase,
 };
 use libc::{c_int, c_void, iovec};
@@ -12,6 +12,7 @@ struct Socket {
     role: Role,
     phase: Phase,
     request: Request,
+    server: Option<std::net::SocketAddrV4>,
 }
 
 const LIMIT: usize = 1024;
@@ -46,6 +47,7 @@ pub fn register(fd: c_int, role: Role) {
         role,
         phase: Phase::default(),
         request: Request::default(),
+        server: None,
         id,
     });
 }
@@ -98,7 +100,13 @@ impl Direction<'_> {
     }
 }
 
-fn observe(fd: c_int, received: bool, consume: impl FnOnce(Direction<'_>) -> Option<Completed>) {
+enum Io {
+    Receive,
+    Send,
+    Eof,
+}
+
+fn observe(fd: c_int, event: Io, consume: impl FnOnce(Direction<'_>) -> Option<Completed>) {
     let Some(slot) = SOCKETS.get(fd as usize) else {
         return;
     };
@@ -121,10 +129,18 @@ fn observe(fd: c_int, received: bool, consume: impl FnOnce(Direction<'_>) -> Opt
             local
         }
     };
-    if received != matches!(socket.role, Role::Client) {
+    // A server-side read EOF may be an ordinary half-close after a full request.
+    if matches!((&event, socket.role), (Io::Eof, Role::Server)) {
+        return;
+    }
+    if matches!(
+        (&event, socket.role),
+        (Io::Receive, Role::Server) | (Io::Send, Role::Client)
+    ) {
         if matches!(socket.phase, Phase::Waiting) {
             socket.request = Request::default();
         }
+        socket.server = Some(server);
         socket.phase.request_io();
         consume(match socket.role {
             Role::Server => Direction::Incoming(&mut socket.request),
@@ -142,7 +158,11 @@ fn observe(fd: c_int, received: bool, consume: impl FnOnce(Direction<'_>) -> Opt
     if matches!(socket.phase, Phase::Waiting) {
         return;
     }
-    let Some(span) = consume(Direction::Response(&mut socket.phase)) else {
+    let completed = match event {
+        Io::Eof => socket.phase.interrupt(Outcome::UnexpectedEof),
+        _ => consume(Direction::Response(&mut socket.phase)),
+    };
+    let Some(span) = completed else {
         return;
     };
     let role = socket.role;
@@ -175,9 +195,10 @@ macro_rules! next {
 unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
     let original = next!(c"recv", Receive);
     let n = unsafe { original(fd, buf, len, flags) };
-    if n > 0 && flags & (libc::MSG_PEEK | libc::MSG_TRUNC) == 0 {
+    if n >= 0 && len > 0 && flags & (libc::MSG_PEEK | libc::MSG_TRUNC) == 0 {
         crate::preserve_errno(|| {
-            observe(fd, true, |mut state| {
+            let event = if n == 0 { Io::Eof } else { Io::Receive };
+            observe(fd, event, |mut state| {
                 state.feed(unsafe {
                     std::slice::from_raw_parts(buf.cast(), (n as usize).min(state.limit()))
                 })
@@ -193,7 +214,7 @@ unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_in
     let n = unsafe { original(fd, buf, len, flags) };
     if n > 0 {
         crate::preserve_errno(|| {
-            observe(fd, false, |mut state| {
+            observe(fd, Io::Send, |mut state| {
                 state.feed(unsafe {
                     std::slice::from_raw_parts(buf.cast(), (n as usize).min(state.limit()))
                 })
@@ -209,7 +230,7 @@ unsafe extern "C" fn writev(fd: c_int, vec: *const iovec, count: c_int) -> isize
     let n = unsafe { original(fd, vec, count) };
     if n > 0 {
         crate::preserve_errno(|| {
-            observe(fd, false, |mut state| {
+            observe(fd, Io::Send, |mut state| {
                 let mut left = (n as usize).min(state.limit());
                 for part in unsafe { std::slice::from_raw_parts(vec, count as usize) } {
                     let size = part.iov_len.min(left);
@@ -217,8 +238,8 @@ unsafe extern "C" fn writev(fd: c_int, vec: *const iovec, count: c_int) -> isize
                         continue;
                     }
                     let bytes = unsafe { std::slice::from_raw_parts(part.iov_base.cast(), size) };
-                    if let Some(code) = state.feed(bytes) {
-                        return Some(code);
+                    if let Some(span) = state.feed(bytes) {
+                        return Some(span);
                     }
                     left -= size;
                     if left == 0 {
@@ -230,4 +251,30 @@ unsafe extern "C" fn writev(fd: c_int, vec: *const iovec, count: c_int) -> isize
         });
     }
     n
+}
+
+// Remove state before Linux can recycle the descriptor. Only the fixture's
+// loopback requests have a cached server endpoint. Never wait on a busy slot.
+fn detach(fd: c_int) -> Option<Socket> {
+    let mut slot = SOCKETS.get(fd as usize)?.try_lock().ok()?;
+    let socket = slot.take()?;
+    (socket.server.is_some() && cookie(fd) == Some(socket.id)).then_some(socket)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn close(fd: c_int) -> c_int {
+    type Close = unsafe extern "C" fn(c_int) -> c_int;
+    let original = next!(c"close", Close);
+    let mut pending = None;
+    crate::preserve_errno(|| pending = detach(fd));
+    let result = unsafe { original(fd) };
+    if result == 0
+        && let Some(mut socket) = pending
+        && let Some(server) = socket.server
+        && socket.request.path().is_some()
+        && let Some(span) = socket.phase.interrupt(Outcome::Dropped)
+    {
+        crate::preserve_errno(|| span.emit(socket.role, server, &socket.request));
+    }
+    result
 }
