@@ -1,5 +1,6 @@
 //! Linux/glibc experiment with optional synthetic HTTP status counters.
 mod fixture;
+mod span;
 mod status;
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 compile_error!("requires Linux with glibc");
@@ -46,7 +47,7 @@ pub unsafe extern "C" fn accept4(
     };
     let result = unsafe { accept(fd, address, length, flags) };
     if result >= 0 {
-        preserve_errno(|| fixture::register(result, fixture::Role::Server));
+        preserve_errno(|| fixture::register(result, span::Role::Server));
         report(b"rust-agent accept4\n");
     }
     result
@@ -67,7 +68,7 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const sockaddr, length: so
     };
     let result = unsafe { connect(fd, address, length) };
     if result == 0 || unsafe { *libc::__errno_location() } == libc::EINPROGRESS {
-        preserve_errno(|| fixture::register(fd, fixture::Role::Client));
+        preserve_errno(|| fixture::register(fd, span::Role::Client));
     }
     report(b"rust-agent connect\n");
     result

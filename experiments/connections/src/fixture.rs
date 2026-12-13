@@ -1,13 +1,10 @@
 //! Opt-in loopback experiment, limited to sequential request/response exchanges.
-use crate::{report, status::Phase};
+use crate::{
+    span::{Completed, Role},
+    status::Phase,
+};
 use libc::{c_int, c_void, iovec};
 use std::sync::{Mutex, OnceLock};
-
-#[derive(Clone, Copy)]
-pub enum Role {
-    Client,
-    Server,
-}
 
 struct Socket {
     id: u64,
@@ -50,7 +47,7 @@ pub fn register(fd: c_int, role: Role) {
     });
 }
 
-fn observe(fd: c_int, received: bool, response: impl FnOnce(&mut Phase) -> Option<u16>) {
+fn observe(fd: c_int, received: bool, response: impl FnOnce(&mut Phase) -> Option<Completed>) {
     let Some(slot) = SOCKETS.get(fd as usize) else {
         return;
     };
@@ -85,14 +82,12 @@ fn observe(fd: c_int, received: bool, response: impl FnOnce(&mut Phase) -> Optio
     if addr.sin_addr.s_addr.to_ne_bytes() != [127, 0, 0, 1] {
         return;
     }
-    let label: &[u8] = match (socket.role, response(&mut socket.phase)) {
-        (Role::Server, Some(200)) => b"http SERVER 200\n",
-        (Role::Client, Some(200)) => b"http CLIENT 200\n",
-        (Role::Client, Some(503)) => b"http CLIENT 503\n",
-        _ => return,
+    let role = socket.role;
+    let Some(span) = response(&mut socket.phase) else {
+        return;
     };
     drop(entry);
-    report(label);
+    span.emit(role);
 }
 
 type Receive = unsafe extern "C" fn(c_int, *mut c_void, usize, c_int) -> isize;
