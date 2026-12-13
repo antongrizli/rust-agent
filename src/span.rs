@@ -24,7 +24,7 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Record {
+pub struct Record<A = Attributes> {
     #[serde(rename = "service.name")]
     pub service_name: String,
     pub trace_id: String,
@@ -38,7 +38,27 @@ pub struct Record {
     pub duration_ns: u64,
     pub status: String,
     pub outcome: String,
-    pub attributes: Attributes,
+    pub attributes: A,
+}
+
+impl Record {
+    /// Keep the common envelope when an exporter serializes additional attributes.
+    pub fn map_attributes<A>(self, f: impl FnOnce(Attributes) -> A) -> Record<A> {
+        Record {
+            service_name: self.service_name,
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: self.parent_span_id,
+            trace_flags: self.trace_flags,
+            kind: self.kind,
+            name: self.name,
+            start_unix_ns: self.start_unix_ns,
+            duration_ns: self.duration_ns,
+            status: self.status,
+            outcome: self.outcome,
+            attributes: f(self.attributes),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,7 +176,11 @@ impl ActiveSpan {
     pub fn set_request(&mut self, name: String, attrs: Attributes) {
         if let Some(pending) = self.pending.as_mut() {
             pending.name = name;
-            pending.attributes.extend(attrs);
+            if pending.attributes.is_empty() {
+                pending.attributes = attrs;
+            } else {
+                pending.attributes.extend(attrs);
+            }
         }
     }
 

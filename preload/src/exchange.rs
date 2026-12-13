@@ -10,8 +10,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, Version};
 use rust_agent::{
     attributes::{self, Policy},
     context,
-    span::{Kind, Outcome, Record, Recorder},
+    span::{Attributes, Kind, Outcome, Record, Recorder},
 };
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use std::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Relaxed},
@@ -113,8 +114,7 @@ fn collect(
         out.extend_from_slice(value);
     }
 }
-fn unpack(mut bytes: &[u8], names: &[String]) -> Option<HeaderMap> {
-    let mut map = HeaderMap::new();
+fn unpack(mut bytes: &[u8], names: &[String], map: &mut HeaderMap) -> Option<()> {
     while !bytes.is_empty() {
         let n = u16::from_ne_bytes([bytes[1], bytes[2]]) as usize;
         let i = bytes[0] as usize;
@@ -126,21 +126,96 @@ fn unpack(mut bytes: &[u8], names: &[String]) -> Option<HeaderMap> {
         map.append(name, HeaderValue::from_bytes(&bytes[3..3 + n]).ok()?);
         bytes = &bytes[3 + n..];
     }
-    Some(map)
+    Some(())
 }
 
 struct Builder {
+    request: HeaderMap,
+    response: HeaderMap,
     policy: Policy,
     routes: HashSet<String>,
 }
 impl Builder {
     fn new(s: &Sensor) -> Self {
         Self {
+            request: HeaderMap::new(),
+            response: HeaderMap::new(),
             policy: s.policy(),
             routes: HashSet::new(),
         }
     }
 }
+// Keep fixed numeric and endpoint fields out of the owned attribute tree.
+struct WireAttrs {
+    base: Attributes,
+    kind: Kind,
+    timing: Timing,
+    elapsed: Duration,
+    request: Size,
+    response: Size,
+    endpoints: Endpoints,
+}
+impl Serialize for WireAttrs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in &self.base {
+            map.serialize_entry(key, value)?;
+        }
+        let t = &self.timing;
+        for (key, time) in [
+            ("agent.http.request_headers_ns", Some(t.request_headers)),
+            ("agent.http.request_complete_ns", t.request_done),
+            ("agent.http.ttfb_ns", t.first_byte),
+            ("agent.http.response_headers_ns", t.response_headers),
+            (
+                "agent.http.response_body_ns",
+                t.response_headers.and_then(|v| self.elapsed.checked_sub(v)),
+            ),
+            ("agent.tcp.connect_ns", t.connect),
+            ("agent.tcp.connect_observed_ns", t.observed),
+            ("agent.tcp.connect_to_first_io_ns", t.first_io),
+        ] {
+            if let Some(value) = time {
+                map.serialize_entry(key, &(value.as_nanos() as u64))?;
+            }
+        }
+        map.serialize_entry("agent.http.connection_reused", &t.reused)?;
+        map.serialize_entry("network.protocol.name", "http")?;
+        map.serialize_entry("network.transport", "tcp")?;
+        // Server attributes already include the scheme.
+        if self.kind == Kind::Client {
+            map.serialize_entry("url.scheme", "http")?;
+        }
+        for (wire, body, size) in [
+            ("http.request.size", "http.request.body.size", &self.request),
+            (
+                "http.response.size",
+                "http.response.body.size",
+                &self.response,
+            ),
+        ] {
+            if size.wire != 0 {
+                map.serialize_entry(wire, &size.wire)?;
+                map.serialize_entry(body, &size.body)?;
+            }
+        }
+        if let Some(peer) = self.endpoints.peer {
+            map.serialize_entry("network.peer.address", &peer.ip())?;
+            map.serialize_entry("network.peer.port", &peer.port())?;
+            map.serialize_entry("network.type", if peer.is_ipv4() { "ipv4" } else { "ipv6" })?;
+            if self.kind == Kind::Server {
+                map.serialize_entry("client.address", &peer.ip())?;
+                map.serialize_entry("client.port", &peer.port())?;
+            }
+        }
+        if let Some(local) = self.endpoints.local {
+            map.serialize_entry("network.local.address", &local.ip())?;
+            map.serialize_entry("network.local.port", &local.port())?;
+        }
+        map.end()
+    }
+}
+
 impl Event {
     fn budget_ok(&mut self) -> bool {
         self.lease
@@ -154,16 +229,37 @@ impl Event {
             Outcome::Dropped => ("dropped", 0),
         }
     }
-    fn record(self, recorder: &Recorder, builder: &mut Builder, s: &Sensor) -> Option<Record> {
+    fn record(
+        self,
+        recorder: &Recorder,
+        builder: &mut Builder,
+        s: &Sensor,
+    ) -> Option<Record<WireAttrs>> {
+        let result = self.build_record(recorder, builder, s);
+        // Release values even after malformed input, retain only the table capacity.
+        builder.request.clear();
+        builder.response.clear();
+        result
+    }
+    fn build_record(
+        self,
+        recorder: &Recorder,
+        builder: &mut Builder,
+        s: &Sensor,
+    ) -> Option<Record<WireAttrs>> {
         let policy = &builder.policy;
         let path = std::str::from_utf8(&self.fields[..self.path_len]).ok()?;
-        let request = unpack(
+        let request = &mut builder.request;
+        let response = &mut builder.response;
+        unpack(
             &self.fields[self.path_len..self.response_offset],
             &policy.request_headers,
+            request,
         )?;
-        let response = unpack(
+        unpack(
             &self.fields[self.response_offset..],
             &policy.response_headers,
+            response,
         )?;
         let (mut name, mut attrs) = match self.kind {
             Kind::Server => attributes::server(
@@ -171,13 +267,13 @@ impl Event {
                 &path.parse::<Uri>().ok()?,
                 None,
                 Version::HTTP_11,
-                &request,
+                request,
                 policy,
             ),
             Kind::Client => {
                 let host = request.get("host")?.to_str().ok()?;
                 let url = Url::parse(&format!("http://{host}{path}")).ok()?;
-                attributes::client(&self.method, &url, &request, policy)
+                attributes::client(&self.method, &url, request, policy)
             }
         };
         if self.query_mask != 0 {
@@ -208,71 +304,33 @@ impl Event {
                 attrs.insert("http.route".into(), route.into());
             }
         }
-        let t = self.timing;
-        for (key, time) in [
-            ("agent.http.request_headers_ns", Some(t.request_headers)),
-            ("agent.http.request_complete_ns", t.request_done),
-            ("agent.http.ttfb_ns", t.first_byte),
-            ("agent.http.response_headers_ns", t.response_headers),
-            (
-                "agent.http.response_body_ns",
-                t.response_headers.and_then(|v| self.elapsed.checked_sub(v)),
-            ),
-            ("agent.tcp.connect_ns", t.connect),
-            ("agent.tcp.connect_observed_ns", t.observed),
-            ("agent.tcp.connect_to_first_io_ns", t.first_io),
-        ] {
-            if let Some(value) = time {
-                attrs.insert(key.into(), (value.as_nanos() as u64).into());
-            }
-        }
-        attrs.insert("agent.http.connection_reused".into(), t.reused.into());
-        attrs.insert("network.protocol.name".into(), "http".into());
-        attrs.insert("network.transport".into(), "tcp".into());
-        attrs.insert("url.scheme".into(), "http".into());
-        for (prefix, size) in [
-            ("http.request", &self.request),
-            ("http.response", &self.response),
-        ] {
-            if size.wire != 0 {
-                attrs.insert(format!("{prefix}.size"), size.wire.into());
-                attrs.insert(format!("{prefix}.body.size"), size.body.into());
-            }
-        }
-        if let Some(peer) = self.endpoints.peer {
-            attributes::add_peer(&mut attrs, peer);
-            attrs.insert(
-                "network.type".into(),
-                if peer.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
-            );
-            if self.kind == Kind::Server {
-                attrs.insert("client.address".into(), peer.ip().to_string().into());
-                attrs.insert("client.port".into(), peer.port().into());
-            }
-        }
-        if let Some(local) = self.endpoints.local {
-            attrs.insert(
-                "network.local.address".into(),
-                local.ip().to_string().into(),
-            );
-            attrs.insert("network.local.port".into(), local.port().into());
-        }
         if let Some(agent) = request.get("user-agent").and_then(|v| v.to_str().ok()) {
             attrs.insert("user_agent.original".into(), agent.into());
         }
         let parent = if self.kind == Kind::Server {
-            context::extract(&request)
+            context::extract(request)
         } else {
             None
         };
         let mut span = recorder.start_at(self.kind, parent.as_ref(), self.start, self.wall);
         span.set_request(name, attrs);
         let response_attrs = if matches!(self.outcome, Outcome::Response(_)) {
-            attributes::response(Some(Version::HTTP_11), &response, policy)
+            attributes::response(Some(Version::HTTP_11), response, policy)
         } else {
             Default::default()
         };
-        span.into_record(self.outcome, response_attrs, self.elapsed)
+        Some(
+            span.into_record(self.outcome, response_attrs, self.elapsed)?
+                .map_attributes(|base| WireAttrs {
+                    base,
+                    kind: self.kind,
+                    timing: self.timing,
+                    elapsed: self.elapsed,
+                    request: self.request,
+                    response: self.response,
+                    endpoints: self.endpoints,
+                }),
+        )
     }
 }
 
@@ -336,11 +394,9 @@ pub fn export(
         for event in std::iter::once(first).chain(rx.try_iter().take(3).flatten()) {
             stats.queued.fetch_sub(1, Relaxed);
             let kind = event.kind;
-            let Some(record) = event.record(
-                &recorder,
-                &mut builders[usize::from(kind == Kind::Client)],
-                sensors.get(kind),
-            ) else {
+            let builder = &mut builders[usize::from(kind == Kind::Client)];
+            let result = event.record(&recorder, builder, sensors.get(kind));
+            let Some(record) = result else {
                 stats.failed.fetch_add(1, Relaxed);
                 continue;
             };

@@ -38,22 +38,31 @@ def fixture():
     input()
 
 
-def check():
+def unique(pairs):
+    obj = dict(pairs)
+    assert len(obj) == len(pairs), pairs
+    return obj
+
+
+def check(library="/target/stage2/release/librust_agent_preload.so"):
     env = {"RUST_AGENT_CONFIG": "/src/preload/http.json",
-           "LD_PRELOAD": "/target/stage2/release/librust_agent_preload.so"}
+           "LD_PRELOAD": library}
     with subprocess.Popen([sys.executable, __file__, "fixture"], env=env,
                           stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         rows = [proc.stderr.readline() for _ in range(4)]
         _, rest = proc.communicate(b"\n", timeout=5)
         assert not rest and proc.returncode == 0, rest
         assert all(line and b"SECRET" not in line for line in rows), rows
-        records = [json.loads(line) for line in rows]
+        records = [json.loads(line, object_pairs_hook=unique) for line in rows]
     assert Counter((r["kind"], r["attributes"]["http.response.status_code"]) for r in records) == Counter(
         (role, code) for role in ("SERVER", "CLIENT") for code in (200, 503))
     for r in records:
         a = r["attributes"]
         assert a["network.local.address"] == a["network.peer.address"] == "127.0.0.1"
         assert a["network.local.port"] != a["network.peer.port"]
+        if a["http.response.status_code"] == 503:
+            assert not {"user_agent.original", "http.request.header.user-agent",
+                        "http.request.header.x-request-id", "http.response.header.content-type"} & a.keys()
         if a["http.response.status_code"] == 200:
             assert a["http.request.size"] == len(REQUEST)
             assert a["http.response.size"] == len(RESPONSE)
@@ -68,8 +77,29 @@ def check():
             assert a["http.response.header.retry-after"] == ["2"]
         else:
             assert a["url.path"] == "/items/{id}" and "http.route" not in a
+    return records
+
+
+def compare(records):
+    normalized = {}
+    for r in records:
+        for k in ("trace_id", "span_id", "duration_ns", "start_unix_ns"):
+            r[k] = type(r[k]).__name__
+        a = r["attributes"]
+        for k in a:
+            if k.endswith(("_ns", ".port")):
+                a[k] = type(a[k]).__name__
+        normalized[r["kind"], a["http.response.status_code"]] = r
+    return normalized
+
+
+def main():
+    current = check()
+    if len(sys.argv) == 3 and sys.argv[1] == "--compare":
+        assert compare(current) == compare(check(sys.argv[2]))
+        print("ok equivalent JSON fields and types")
     print("ok HTTP/1.1 body boundaries, pipeline, role policies, redaction and addresses")
 
 
 if __name__ == "__main__":
-    fixture() if len(sys.argv) > 1 else check()
+    fixture() if sys.argv[1:] == ["fixture"] else main()

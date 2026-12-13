@@ -24,7 +24,7 @@ def usage(pid):
 
 
 async def run(variant, preload, size, high=False, bench=False, pressure=False,
-              profile=None, config=None, overrides=None, check_logs=False):
+              profile=None, config=None, overrides=None, check_logs=False, reader_delay=0, export_stats=None, library=LIB):
     calls, lines, diagnostics = [], [], []
     cfg = json.loads(Path(__file__).with_name("agent.json").read_text())
     if config:
@@ -62,7 +62,7 @@ async def run(variant, preload, size, high=False, bench=False, pressure=False,
         base = "http://127.0.0.1:" + str(server.sockets[0].getsockname()[1])
         env = dict(DOWNSTREAM=base, TOKIO_WORKER_THREADS="2")
         if preload:
-            env.update(LD_PRELOAD=LIB, RUST_AGENT_CONFIG="/src/preload/agent.json")
+            env.update(LD_PRELOAD=library, RUST_AGENT_CONFIG="/src/preload/agent.json")
             if pressure:
                 env.update(RUST_AGENT_LOGGING="exporter", RUST_AGENT_LOG_OUTPUT="stderr")
             if config:
@@ -93,6 +93,8 @@ os.execv(sys.argv[1],sys.argv[1:])
                         snapshots.append(json.loads(line))
                         continue
                     lines.append(line)
+                    if reader_delay and len(lines) % 32 == 0:
+                        await aio.sleep(reader_delay)
                     if len(lines) == units * count:
                         recorded.set()
                 else:
@@ -142,7 +144,8 @@ os.execv(sys.argv[1],sys.argv[1:])
             cpu, rss = usage(proc.pid)
             if wants_metrics:
                 for _ in range(100):
-                    if snapshots and snapshots[-1]["http.server"]["request.duration_ns"]["count"] == count:
+                    if (snapshots and snapshots[-1]["http.server"]["request.duration_ns"]["count"] == count
+                            and (export_stats is None or snapshots[-1]["agent"]["exported"] == len(lines))):
                         break
                     await aio.sleep(.02)
             if config or check_logs:
@@ -169,6 +172,9 @@ os.execv(sys.argv[1],sys.argv[1:])
         assert last["http.client"]["request.duration_ns"]["count"] == 2 * count
         assert last["http.client"]["errors"] == count
         assert last["agent"]["queue_lost"] == 0
+        if export_stats is not None:
+            assert last["agent"]["exported"] == len(lines)
+            export_stats.update(last["agent"])
         if profile:
             (profile / "metrics.json").write_text(json.dumps(last, indent=2) + "\n")
     paths = [f"/{branch}/{i}" for i in range(count) for branch in ("stock", "price")]
@@ -223,6 +229,23 @@ os.execv(sys.argv[1],sys.argv[1:])
 
 
 async def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--compare":
+        modes = [("control", None), ("before", sys.argv[2]), ("after", LIB)]
+        for trial in range(6):
+            order = modes[trial % 3:] + modes[:trial % 3]
+            for label, library in (order if trial < 3 else reversed(order)):
+                measures = await run("ordinary", bool(library), 3000, bench=True, library=library)
+                print(json.dumps(dict(trial=trial, mode=label, measures=measures)))
+        return
+    if sys.argv[1:] == ["--transport"]:
+        # Bound the entire burst below queue capacity to isolate writer stalls.
+        for delay in (0, .01):
+            stats = {}
+            measures = await run("ordinary", True, 600, bench=True, reader_delay=delay,
+                                 config={"runtime": {"metrics_interval_ms": 100, "profile_export": True}},
+                                 export_stats=stats)
+            print(json.dumps(dict(delay_ms_per_32=delay * 1000, measures=measures, agent=stats)))
+        return
     if len(sys.argv) > 1:
         for mode in ("control", "full", "sample10", "metrics_only", "metrics10", "export_profile"):
             cfg = {"sample_rate": .1} if mode == "sample10" else None

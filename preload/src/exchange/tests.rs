@@ -26,9 +26,10 @@ fn fragmented_headers_and_keep_alive() {
     for e in events {
         assert!(!e.fields.windows(6).any(|s| s == b"SECRET"));
         let elapsed = e.elapsed.as_nanos() as u64;
-        let row = e
-            .record(&Recorder::new("test"), &mut Builder::new(&s), &s)
-            .unwrap();
+        let row = decoded(
+            e.record(&Recorder::new("test"), &mut Builder::new(&s), &s)
+                .unwrap(),
+        );
         assert_eq!(row.duration_ns, elapsed);
         assert_eq!(row.attributes["url.path"], "/v2/items/a%20b");
         for (name, size) in [("request", req.len()), ("response", res.len())] {
@@ -159,9 +160,10 @@ fn normalize_and_filter_before_queue() {
     );
     let e = events.pop().unwrap();
     assert!(!e.fields.windows(6).any(|a| a == b"SECRET"));
-    let row = e
-        .record(&Recorder::new("test"), &mut Builder::new(s), s)
-        .unwrap();
+    let row = decoded(
+        e.record(&Recorder::new("test"), &mut Builder::new(s), s)
+            .unwrap(),
+    );
     assert_eq!(row.name, "GET /token/{private}");
     assert_eq!(row.attributes["http.request.header.x-tag"][0], "[REDACTED]");
     assert_eq!(row.attributes["http.response.header.x-test"][0], "yes");
@@ -188,7 +190,7 @@ fn route_limit_and_rule_provenance() {
     }
     let rows: Vec<_> = events
         .into_iter()
-        .map(|e| e.record(&Recorder::new("test"), &mut builder, s).unwrap())
+        .map(|e| decoded(e.record(&Recorder::new("test"), &mut builder, s).unwrap()))
         .collect();
     assert!(!rows[0].attributes.contains_key("http.route"));
     assert_eq!(rows[1].name, "GET {other}");
@@ -225,4 +227,8 @@ fn invalid_framing_and_pipeline_limit() {
     );
     x.end(false, |e| events.push(e));
     assert_eq!(events.len(), DEPTH);
+}
+
+fn decoded(row: Record<WireAttrs>) -> Record {
+    serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap()
 }

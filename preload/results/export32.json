@@ -1,0 +1,967 @@
+{
+  "transport": [
+    {
+      "delay_ms_per_32": 0,
+      "measures": [
+        1.391792,
+        1.725417,
+        2.478958,
+        110.0,
+        14148
+      ],
+      "agent": {
+        "created": 1860,
+        "export_cpu_ns": 34652574,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 21144618,
+          "drop_cpu_ns": 1499417,
+          "json_cpu_ns": 3665812,
+          "write_cpu_ns": 1590520,
+          "write_wall_ns": 1508828,
+          "writes": 690
+        },
+        "exported": 1860,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 6677,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 0,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    {
+      "delay_ms_per_32": 10.0,
+      "measures": [
+        0.975541,
+        1.31425,
+        2.499666,
+        120.0,
+        14564
+      ],
+      "agent": {
+        "created": 1860,
+        "export_cpu_ns": 60482749,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 34938056,
+          "drop_cpu_ns": 3619430,
+          "json_cpu_ns": 9000884,
+          "write_cpu_ns": 4059254,
+          "write_wall_ns": 696600121,
+          "writes": 498
+        },
+        "exported": 1860,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 291765,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 0,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    }
+  ],
+  "trials": [
+    {
+      "trial": 0,
+      "mode": "control",
+      "measures": [
+        1.184375,
+        1.426625,
+        1.598666,
+        350.0,
+        11032
+      ]
+    },
+    {
+      "trial": 0,
+      "mode": "before",
+      "measures": [
+        0.986959,
+        1.255084,
+        1.388458,
+        460.0,
+        14316
+      ]
+    },
+    {
+      "trial": 0,
+      "mode": "after",
+      "measures": [
+        0.991083,
+        1.223583,
+        1.355,
+        450.0,
+        14396
+      ]
+    },
+    {
+      "trial": 1,
+      "mode": "before",
+      "measures": [
+        0.989083,
+        1.256458,
+        1.643125,
+        460.0,
+        14352
+      ]
+    },
+    {
+      "trial": 1,
+      "mode": "after",
+      "measures": [
+        0.991291,
+        1.23475,
+        1.417167,
+        440.0,
+        14388
+      ]
+    },
+    {
+      "trial": 1,
+      "mode": "control",
+      "measures": [
+        0.862167,
+        1.090583,
+        1.437458,
+        300.0,
+        11000
+      ]
+    },
+    {
+      "trial": 2,
+      "mode": "after",
+      "measures": [
+        1.008208,
+        1.253084,
+        1.386875,
+        450.0,
+        14396
+      ]
+    },
+    {
+      "trial": 2,
+      "mode": "control",
+      "measures": [
+        0.930458,
+        1.1385,
+        1.264417,
+        320.0,
+        11048
+      ]
+    },
+    {
+      "trial": 2,
+      "mode": "before",
+      "measures": [
+        0.972916,
+        1.198333,
+        1.300333,
+        460.0,
+        14360
+      ]
+    },
+    {
+      "trial": 3,
+      "mode": "after",
+      "measures": [
+        0.989,
+        1.255459,
+        1.439333,
+        440.0,
+        14400
+      ]
+    },
+    {
+      "trial": 3,
+      "mode": "before",
+      "measures": [
+        0.961,
+        1.199333,
+        1.357875,
+        460.0,
+        14372
+      ]
+    },
+    {
+      "trial": 3,
+      "mode": "control",
+      "measures": [
+        0.907334,
+        1.13325,
+        1.353042,
+        310.0,
+        11036
+      ]
+    },
+    {
+      "trial": 4,
+      "mode": "control",
+      "measures": [
+        0.904375,
+        1.116042,
+        1.275916,
+        310.0,
+        11060
+      ]
+    },
+    {
+      "trial": 4,
+      "mode": "after",
+      "measures": [
+        1.001375,
+        1.264583,
+        1.4865,
+        440.0,
+        14388
+      ]
+    },
+    {
+      "trial": 4,
+      "mode": "before",
+      "measures": [
+        0.963917,
+        1.198667,
+        1.301083,
+        460.0,
+        14364
+      ]
+    },
+    {
+      "trial": 5,
+      "mode": "before",
+      "measures": [
+        1.022833,
+        1.261791,
+        1.391792,
+        490.0,
+        14348
+      ]
+    },
+    {
+      "trial": 5,
+      "mode": "control",
+      "measures": [
+        0.905666,
+        1.148792,
+        1.326208,
+        320.0,
+        11092
+      ]
+    },
+    {
+      "trial": 5,
+      "mode": "after",
+      "measures": [
+        0.987459,
+        1.237958,
+        1.34825,
+        430.0,
+        14340
+      ]
+    }
+  ],
+  "medians": {
+    "control": [
+      0.9065,
+      1.135875,
+      1.339625,
+      315.0,
+      11042.0
+    ],
+    "before": [
+      0.9799375,
+      1.2272085000000001,
+      1.3731665,
+      460.0,
+      14356.0
+    ],
+    "after": [
+      0.991187,
+      1.245521,
+      1.402021,
+      440.0,
+      14392.0
+    ]
+  },
+  "before": {
+    "full": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 18060,
+        "peak_rss_kib": 14376,
+        "cpu_ms": 890.0,
+        "p50_ms": 0.909958,
+        "p95_ms": 1.175292,
+        "p99_ms": 1.54175
+      },
+      "sched": {
+        "elapsed_ms": 808.158542,
+        "minor_faults": 12947,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 86.523706,
+            "runnable_wait_ms": 0.38229,
+            "slices": 3084
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 309.376338,
+            "runnable_wait_ms": 0.469453,
+            "slices": 5836
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 314.564578,
+            "runnable_wait_ms": 0.473455,
+            "slices": 5977
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 181.769514,
+            "runnable_wait_ms": 0.190539,
+            "slices": 1079
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+    },
+    "metrics_only": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 0,
+        "peak_rss_kib": 14056,
+        "cpu_ms": 660.0,
+        "p50_ms": 0.830084,
+        "p95_ms": 1.044,
+        "p99_ms": 1.427792
+      },
+      "sched": {
+        "elapsed_ms": 710.613667,
+        "minor_faults": 12797,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 83.548692,
+            "runnable_wait_ms": 0.371997,
+            "slices": 3100
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 290.552599,
+            "runnable_wait_ms": 0.448294,
+            "slices": 5509
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 287.897113,
+            "runnable_wait_ms": 0.612956,
+            "slices": 5601
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 0.147792,
+            "runnable_wait_ms": 0.0,
+            "slices": 2
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+      "agent": {
+        "created": 0,
+        "export_cpu_ns": 7198333,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 0,
+          "drop_cpu_ns": 0,
+          "json_cpu_ns": 0,
+          "write_cpu_ns": 0,
+          "write_wall_ns": 0,
+          "writes": 0
+        },
+        "exported": 0,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 0,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 18060,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    "export_profile": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 18060,
+        "peak_rss_kib": 14404,
+        "cpu_ms": 1010.0,
+        "p50_ms": 0.962458,
+        "p95_ms": 1.389167,
+        "p99_ms": 2.170042
+      },
+      "sched": {
+        "elapsed_ms": 889.210583,
+        "minor_faults": 13888,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 101.952357,
+            "runnable_wait_ms": 16.250661,
+            "slices": 3485
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 349.077112,
+            "runnable_wait_ms": 0.564045,
+            "slices": 6597
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 345.905086,
+            "runnable_wait_ms": 0.542576,
+            "slices": 6462
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 207.559177,
+            "runnable_wait_ms": 0.270209,
+            "slices": 1060
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+      "agent": {
+        "created": 18060,
+        "export_cpu_ns": 228574846,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 163224861,
+          "drop_cpu_ns": 20420198,
+          "json_cpu_ns": 22742859,
+          "write_cpu_ns": 9558909,
+          "write_wall_ns": 7959566,
+          "writes": 4940
+        },
+        "exported": 18060,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 6100,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 0,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    "metrics10": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 1782,
+        "peak_rss_kib": 14384,
+        "cpu_ms": 710.0,
+        "p50_ms": 0.849459,
+        "p95_ms": 1.095542,
+        "p99_ms": 1.474291
+      },
+      "sched": {
+        "elapsed_ms": 736.482083,
+        "minor_faults": 12798,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 83.795742,
+            "runnable_wait_ms": 0.431912,
+            "slices": 3077
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 299.673152,
+            "runnable_wait_ms": 0.481123,
+            "slices": 5630
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 299.967016,
+            "runnable_wait_ms": 0.884088,
+            "slices": 5671
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 32.901897,
+            "runnable_wait_ms": 0.133752,
+            "slices": 1250
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+      "agent": {
+        "created": 1782,
+        "export_cpu_ns": 48131647,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 0,
+          "drop_cpu_ns": 0,
+          "json_cpu_ns": 0,
+          "write_cpu_ns": 0,
+          "write_wall_ns": 0,
+          "writes": 0
+        },
+        "exported": 1782,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 1629,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 16278,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    "sample10": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 1798,
+        "peak_rss_kib": 14368,
+        "cpu_ms": 710.0,
+        "p50_ms": 0.843375,
+        "p95_ms": 1.093584,
+        "p99_ms": 1.589042
+      },
+      "sched": {
+        "elapsed_ms": 737.302542,
+        "minor_faults": 12802,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 84.432014,
+            "runnable_wait_ms": 0.263752,
+            "slices": 3105
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 296.47901,
+            "runnable_wait_ms": 0.388244,
+            "slices": 5749
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 297.710614,
+            "runnable_wait_ms": 0.356593,
+            "slices": 5561
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 30.513028,
+            "runnable_wait_ms": 0.158504,
+            "slices": 1239
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+    },
+    "control": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 0,
+        "peak_rss_kib": 11044,
+        "cpu_ms": 640.0,
+        "p50_ms": 0.856,
+        "p95_ms": 1.131958,
+        "p99_ms": 1.505459
+      },
+      "sched": {
+        "elapsed_ms": 746.577167,
+        "minor_faults": 13937,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 80.770218,
+            "runnable_wait_ms": 0.454505,
+            "slices": 3304
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 282.408634,
+            "runnable_wait_ms": 0.892995,
+            "slices": 6068
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 290.025411,
+            "runnable_wait_ms": 0.426093,
+            "slices": 6079
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+    }
+  },
+  "after": {
+    "full": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 18060,
+        "peak_rss_kib": 14448,
+        "cpu_ms": 860.0,
+        "p50_ms": 0.8985,
+        "p95_ms": 1.137792,
+        "p99_ms": 1.588708
+      },
+      "sched": {
+        "elapsed_ms": 785.703626,
+        "minor_faults": 12726,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 84.77265,
+            "runnable_wait_ms": 0.225791,
+            "slices": 3051
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 328.754094,
+            "runnable_wait_ms": 0.510124,
+            "slices": 6340
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 323.772809,
+            "runnable_wait_ms": 0.535,
+            "slices": 6263
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 114.52506,
+            "runnable_wait_ms": 0.241741,
+            "slices": 3364
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+    },
+    "metrics_only": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 0,
+        "peak_rss_kib": 14184,
+        "cpu_ms": 680.0,
+        "p50_ms": 0.920209,
+        "p95_ms": 1.187792,
+        "p99_ms": 1.41025
+      },
+      "sched": {
+        "elapsed_ms": 796.471292,
+        "minor_faults": 17466,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 89.655391,
+            "runnable_wait_ms": 33.697248,
+            "slices": 5077
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 304.098702,
+            "runnable_wait_ms": 0.423577,
+            "slices": 8594
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 296.814907,
+            "runnable_wait_ms": 0.420755,
+            "slices": 8573
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 0.232793,
+            "runnable_wait_ms": 0.0,
+            "slices": 3
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+      "agent": {
+        "created": 0,
+        "export_cpu_ns": 7998250,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 0,
+          "drop_cpu_ns": 0,
+          "json_cpu_ns": 0,
+          "write_cpu_ns": 0,
+          "write_wall_ns": 0,
+          "writes": 0
+        },
+        "exported": 0,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 0,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 18060,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    "export_profile": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 18060,
+        "peak_rss_kib": 14468,
+        "cpu_ms": 1010.0,
+        "p50_ms": 1.025375,
+        "p95_ms": 1.663792,
+        "p99_ms": 2.659667
+      },
+      "sched": {
+        "elapsed_ms": 946.014417,
+        "minor_faults": 15597,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 97.382406,
+            "runnable_wait_ms": 31.565597,
+            "slices": 4107
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 375.35378,
+            "runnable_wait_ms": 0.705333,
+            "slices": 8023
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 380.43378,
+            "runnable_wait_ms": 0.661283,
+            "slices": 8062
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 150.123839,
+            "runnable_wait_ms": 0.217752,
+            "slices": 2648
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+      "agent": {
+        "created": 18060,
+        "export_cpu_ns": 170709665,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 98987298,
+          "drop_cpu_ns": 13254316,
+          "json_cpu_ns": 27059605,
+          "write_cpu_ns": 11208339,
+          "write_wall_ns": 9075313,
+          "writes": 5817
+        },
+        "exported": 18060,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 6100,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 0,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    "metrics10": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 1816,
+        "peak_rss_kib": 14408,
+        "cpu_ms": 700.0,
+        "p50_ms": 0.840833,
+        "p95_ms": 1.091625,
+        "p99_ms": 1.65325
+      },
+      "sched": {
+        "elapsed_ms": 731.8445,
+        "minor_faults": 12838,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 83.546716,
+            "runnable_wait_ms": 0.469123,
+            "slices": 3072
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 293.716884,
+            "runnable_wait_ms": 0.402213,
+            "slices": 5761
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 294.967762,
+            "runnable_wait_ms": 0.399964,
+            "slices": 5646
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 22.377652,
+            "runnable_wait_ms": 0.203002,
+            "slices": 1354
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event.",
+      "agent": {
+        "created": 1816,
+        "export_cpu_ns": 39691278,
+        "export_failed": 0,
+        "export_profile": {
+          "build_cpu_ns": 0,
+          "drop_cpu_ns": 0,
+          "json_cpu_ns": 0,
+          "write_cpu_ns": 0,
+          "write_wall_ns": 0,
+          "writes": 0
+        },
+        "exported": 1816,
+        "field_bytes": 0,
+        "field_limit_hits": 0,
+        "parse_stops": 0,
+        "peak_field_bytes": 1832,
+        "queue_capacity": 2048,
+        "queue_lost": 0,
+        "queue_size": 0,
+        "sampled_out": 16244,
+        "socket_limit_hits": 0,
+        "tracked": 20,
+        "write_errors": 0
+      }
+    },
+    "sample10": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 1823,
+        "peak_rss_kib": 14368,
+        "cpu_ms": 690.0,
+        "p50_ms": 0.835541,
+        "p95_ms": 1.105292,
+        "p99_ms": 1.553417
+      },
+      "sched": {
+        "elapsed_ms": 732.192292,
+        "minor_faults": 12844,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 83.51324,
+            "runnable_wait_ms": 0.232833,
+            "slices": 3042
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 289.288549,
+            "runnable_wait_ms": 0.426834,
+            "slices": 5621
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 292.167674,
+            "runnable_wait_ms": 0.438747,
+            "slices": 5619
+          },
+          {
+            "name": "agent-export",
+            "cpu_ms": 21.233192,
+            "runnable_wait_ms": 0.18388,
+            "slices": 1380
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+    },
+    "control": {
+      "summary": {
+        "requests": 6000,
+        "warmup": 20,
+        "total_spans": 0,
+        "peak_rss_kib": 11036,
+        "cpu_ms": 630.0,
+        "p50_ms": 1.015959,
+        "p95_ms": 1.33625,
+        "p99_ms": 1.53875
+      },
+      "sched": {
+        "elapsed_ms": 830.462834,
+        "minor_faults": 15093,
+        "major_faults": 0,
+        "threads": [
+          {
+            "name": "ordinary",
+            "cpu_ms": 74.6446,
+            "runnable_wait_ms": 0.194005,
+            "slices": 3074
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 276.632869,
+            "runnable_wait_ms": 0.438366,
+            "slices": 7270
+          },
+          {
+            "name": "tokio-rt-worker",
+            "cpu_ms": 278.417318,
+            "runnable_wait_ms": 0.537253,
+            "slices": 7367
+          }
+        ]
+      },
+      "perf": "perf_event_open(..., PERF_FLAG_FD_CLOEXEC) failed with unexpected error 1 (Operation not permitted)\nperf_event_open(..., 0) failed unexpectedly with error 1 (Operation not permitted)\nError:\nNo permission to enable cpu-clock:u event."
+    }
+  }
+}
