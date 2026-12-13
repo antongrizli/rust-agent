@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -43,28 +44,63 @@ pub struct Record {
 #[derive(Clone, Debug)]
 pub struct Recorder {
     service: Arc<str>,
-    records: Arc<Mutex<Vec<Record>>>,
+    sink: Arc<Sink>,
+}
+
+#[derive(Debug)]
+enum Sink {
+    Memory(Mutex<Vec<Record>>),
+    Queue(mpsc::SyncSender<Record>, AtomicU64),
 }
 
 impl Recorder {
     pub fn new(service: &str) -> Recorder {
         Recorder {
             service: Arc::from(service),
-            records: Arc::new(Mutex::new(Vec::new())),
+            sink: Arc::new(Sink::Memory(Mutex::new(Vec::new()))),
+        }
+    }
+
+    /// Streaming recorders never retain a second in-memory history.
+    pub fn bounded(service: &str, capacity: usize) -> (Self, mpsc::Receiver<Record>) {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        (
+            Self {
+                service: Arc::from(service),
+                sink: Arc::new(Sink::Queue(tx, AtomicU64::new(0))),
+            },
+            rx,
+        )
+    }
+
+    pub fn lost(&self) -> u64 {
+        match self.sink.as_ref() {
+            Sink::Memory(_) => 0,
+            Sink::Queue(_, lost) => lost.load(Ordering::Relaxed),
         }
     }
 
     pub fn records(&self) -> Vec<Record> {
-        self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        let Sink::Memory(records) = self.sink.as_ref() else {
+            return Vec::new();
+        };
+        records.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn start(&self, kind: Kind, parent: Option<&Context>) -> ActiveSpan {
+        self.start_at(kind, parent, Instant::now(), SystemTime::now())
+    }
+
+    pub fn start_at(
+        &self,
+        kind: Kind,
+        parent: Option<&Context>,
+        started_at: Instant,
+        wall: SystemTime,
+    ) -> ActiveSpan {
         let context = Context::child(parent);
         let parent_span_id = parent.map(|p| encode_hex(&p.span_id));
-        let start_unix_ns = SystemTime::now()
+        let start_unix_ns = wall
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
@@ -76,17 +112,24 @@ impl Recorder {
                 kind,
                 name: String::from("HTTP"),
                 start_unix_ns,
-                started_at: Instant::now(),
+                started_at,
                 attributes: Attributes::new(),
             }),
         }
     }
 
     fn push(&self, record: Record) {
-        self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record);
+        match self.sink.as_ref() {
+            Sink::Memory(records) => records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(record),
+            Sink::Queue(tx, lost) => {
+                if tx.try_send(record).is_err() {
+                    lost.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 
@@ -195,6 +238,20 @@ fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_overflow() {
+        let (rec, rx) = Recorder::bounded("test", 1);
+        for _ in 0..2 {
+            drop(rec.start(Kind::Client, None));
+        }
+        assert_eq!(rec.lost(), 1);
+        assert!(rec.records().is_empty());
+        assert_eq!(rx.try_recv().unwrap().outcome, "dropped");
+        drop(rx);
+        drop(rec.start(Kind::Client, None));
+        assert_eq!(rec.lost(), 2);
+    }
 
     #[test]
     fn status_by_role() {

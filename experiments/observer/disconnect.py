@@ -4,6 +4,7 @@ import hashlib
 from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from urllib.parse import urlsplit
 from pathlib import Path
 import selectors
 import subprocess
@@ -48,6 +49,9 @@ def exercise(binary, server):
     env = {"DOWNSTREAM": f"http://127.0.0.1:{server.server_port}",
            "RUST_AGENT_FIXTURE_HTTP": "1",
            "LD_PRELOAD": "/target/release/librust_agent.so"}
+    if len(sys.argv) > 2:
+        env = {"DOWNSTREAM": env["DOWNSTREAM"], "RUST_AGENT_ENABLED": "1",
+               "LD_PRELOAD": sys.argv[2]}
     with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         lines = []
@@ -99,6 +103,12 @@ def exercise(binary, server):
     assert sorted(server.paths) == sorted(
         f"/{branch}/{i}" for i in [1,2,3] for branch in ("stock","price"))
     rows = [json.loads(line) for line in lines]
+    # The shared core emits url.full for clients and omits absent parent IDs.
+    for row in rows:
+        attrs = row["attributes"]
+        if row["kind"] == "CLIENT" and "url.full" in attrs:
+            attrs["url.path"] = urlsplit(attrs["url.full"]).path
+        row.setdefault("parent_span_id", None)
     paths = Counter(row["attributes"]["url.path"] for row in rows)
     print(binary.name, "disconnect outcomes",
           {r["attributes"]["url.path"]: r["outcome"] for r in rows}, flush=True)

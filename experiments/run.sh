@@ -21,6 +21,7 @@ build cp /target/release/service-a /target/dynamic
 build env RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --manifest-path fixture-a/Cargo.toml --target x86_64-unknown-linux-gnu --release --locked
 build cp /target/x86_64-unknown-linux-gnu/release/service-a /target/static
+if [ "${1:-}" = "--fixtures-only" ]; then exit 0; fi
 build cargo test --locked --release --manifest-path trace-context/Cargo.toml
 CHECK_DISPATCH=1 sh context-lab/run.sh
 build cargo test --locked --release --manifest-path connections/Cargo.toml

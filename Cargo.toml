@@ -15,3 +15,8 @@ url = "2"
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false }
 tower = { version = "0.5", features = ["util"] }
+
+[workspace]
+members = ["preload"]
+exclude = ["experiments"]
+resolver = "3"

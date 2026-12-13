@@ -547,6 +547,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-agent-preload"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "httparse",
+ "libc",
+ "rust-agent",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
