@@ -1,4 +1,6 @@
-//! Linux/glibc experiment. Emit only connection lifecycle labels on the fixture's stderr.
+//! Linux/glibc experiment with optional synthetic HTTP status counters.
+mod fixture;
+mod status;
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 compile_error!("requires Linux with glibc");
 
@@ -8,14 +10,20 @@ use std::sync::OnceLock;
 type Accept = unsafe extern "C" fn(c_int, *mut sockaddr, *mut socklen_t, c_int) -> c_int;
 type Connect = unsafe extern "C" fn(c_int, *const sockaddr, socklen_t) -> c_int;
 
-fn report(label: &'static [u8]) {
+fn preserve_errno(f: impl FnOnce()) {
     // The caller must still see EINPROGRESS for a nonblocking connection.
     unsafe {
         let errno = libc::__errno_location();
         let saved = *errno;
-        libc::write(libc::STDERR_FILENO, label.as_ptr().cast(), label.len());
+        f();
         *errno = saved;
     }
+}
+
+fn report(label: &[u8]) {
+    preserve_errno(|| unsafe {
+        libc::write(libc::STDERR_FILENO, label.as_ptr().cast(), label.len());
+    });
 }
 
 /// # Safety
@@ -38,6 +46,7 @@ pub unsafe extern "C" fn accept4(
     };
     let result = unsafe { accept(fd, address, length, flags) };
     if result >= 0 {
+        preserve_errno(|| fixture::register(result, fixture::Role::Server));
         report(b"rust-agent accept4\n");
     }
     result
@@ -57,6 +66,9 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const sockaddr, length: so
         return -1;
     };
     let result = unsafe { connect(fd, address, length) };
+    if result == 0 || unsafe { *libc::__errno_location() } == libc::EINPROGRESS {
+        preserve_errno(|| fixture::register(fd, fixture::Role::Client));
+    }
     report(b"rust-agent connect\n");
     result
 }

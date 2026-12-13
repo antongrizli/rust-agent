@@ -1,5 +1,6 @@
 """Distinguish connections from requests using only the isolated fixture."""
 import hashlib
+from collections import Counter
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,7 +16,13 @@ class Dependency(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.paths.append(self.path)
-        self.send_response(200 if self.path.startswith("/stock/") else 503)
+        code = 200 if self.path.startswith("/stock/") else 503
+        if self.server.split:
+            self.wfile.write(b"HTTP/1.1 " + str(code)[0].encode())
+            time.sleep(0.01)
+            self.wfile.write(str(code)[1:].encode() + b" Test\r\nContent-Length: 0\r\n\r\n")
+            return
+        self.send_response(code)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -26,6 +33,7 @@ class Dependency(BaseHTTPRequestHandler):
 def run(binary, server, count, reuse):
     server.paths = []
     env = {"DOWNSTREAM": f"http://127.0.0.1:{server.server_port}",
+           "RUST_AGENT_FIXTURE_HTTP": "1",
            "LD_PRELOAD": "/target/release/librust_agent.so"}
     with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
@@ -55,7 +63,14 @@ def run(binary, server, count, reuse):
     attempts = events.count("rust-agent connect")
     print(binary.name, count, "reuse" if reuse else "fresh",
           "accept4", accepted, "connect", attempts, "downstream", len(server.paths), flush=True)
-    assert len(events) == accepted + attempts, events
+    status_events = Counter(line for line in events if line.startswith("http "))
+    assert status_events == Counter({
+        "http SERVER 200": count,
+        "http CLIENT 200": count,
+        "http CLIENT 503": count,
+    }), status_events
+    print("verified", dict(status_events), flush=True)
+    assert len(events) == accepted + attempts + sum(status_events.values()), events
     assert accepted == (min(count, 1) if reuse else count)
     if count == 5:
         assert 1 <= attempts < 2 * count, "expected connection reuse by Reqwest"
@@ -70,8 +85,12 @@ digest = hashlib.sha256(binary.read_bytes()).digest()
 with ThreadingHTTPServer(("127.0.0.1", 0), Dependency) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
+        server.split = False
         for count, reuse in [(0, True), (1, True), (5, True), (5, False)]:
             run(binary, server, count, reuse)
+        server.split = True
+        print("split status line", flush=True)
+        run(binary, server, 5, True)
     finally:
         server.shutdown()
 assert hashlib.sha256(binary.read_bytes()).digest() == digest

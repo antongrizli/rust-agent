@@ -13,6 +13,7 @@ build cp /target/release/service-a /target/ordinary
 build strip -o /target/stripped /target/ordinary
 build cargo rustc --manifest-path fixture-a/Cargo.toml --release --locked -- -C prefer-dynamic -C rpath
 build cp /target/release/service-a /target/dynamic
+build cargo test --locked --release --manifest-path connections/Cargo.toml
 build cargo build --locked --release --manifest-path connections/Cargo.toml
 for variant in ordinary stripped dynamic; do
     echo "$variant"
