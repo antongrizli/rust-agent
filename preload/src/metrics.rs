@@ -113,6 +113,8 @@ impl Stats {
         }
     }
     pub fn snapshot(&self, service: &str, capacity: usize, final_report: bool) -> Value {
+        #[cfg(feature = "alloc-profile")]
+        let alloc = crate::alloc_profile::snapshot();
         let snapshot = json!({"type":"metrics","final":final_report,"service.name":service,
         "unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "bounds_ns":NS,"bounds_bytes":BYTES,
@@ -141,6 +143,12 @@ impl Stats {
         let snapshot = {
             let mut value = snapshot;
             value["agent"]["io_profile"] = crate::hooks_profile::snapshot();
+            value
+        };
+        #[cfg(feature = "alloc-profile")]
+        let snapshot = {
+            let mut value = snapshot;
+            value["agent"]["alloc_profile"] = alloc;
             value
         };
         snapshot

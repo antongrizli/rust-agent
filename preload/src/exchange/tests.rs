@@ -289,3 +289,23 @@ fn lazy_addresses_cover_mixed_pipeline() {
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|e| e.endpoints.peer == peer));
 }
+
+#[test]
+fn keep_alive_reuses_pending_storage_and_pipeline_grows() {
+    let mut x = Exchange::new(Kind::Server);
+    let s = Sensor::default();
+    let mut events = Vec::new();
+    assert_eq!(x.pending.capacity(), 0);
+    send(&mut x, true, GET, &s, &mut events);
+    let capacity = x.pending.capacity();
+    let first = x.pending.as_slices().0.as_ptr();
+    send(&mut x, false, EMPTY, &s, &mut events);
+    send(&mut x, true, GET, &s, &mut events);
+    assert_eq!(x.pending.capacity(), capacity);
+    assert_eq!(x.pending.as_slices().0.as_ptr(), first);
+    send(&mut x, true, GET, &s, &mut events);
+    assert_eq!(x.pending.len(), 2);
+    send(&mut x, false, &[EMPTY, EMPTY].concat(), &s, &mut events);
+    assert_eq!(events.len(), 3);
+    assert!(!x.active());
+}

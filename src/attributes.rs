@@ -109,11 +109,18 @@ pub fn client(
     let mut attrs = Attributes::new();
     let name_method = add_method(&mut attrs, method);
 
-    let mut clean = url.clone();
-    let _ = clean.set_username("");
-    let _ = clean.set_password(None);
-    clean.set_query(None);
-    clean.set_fragment(None);
+    let mut clean = Cow::Borrowed(url);
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        let sanitized = clean.to_mut();
+        let _ = sanitized.set_username("");
+        let _ = sanitized.set_password(None);
+        sanitized.set_query(None);
+        sanitized.set_fragment(None);
+    }
     attrs.insert("url.full".to_owned(), serde_json::json!(clean.as_str()));
 
     if let Some(host) = clean.host_str() {
@@ -140,16 +147,26 @@ pub fn client(
 
 pub fn response(version: Option<Version>, headers: &HeaderMap, policy: &Policy) -> Attributes {
     let mut attrs = Attributes::new();
+    extend_response(&mut attrs, version, headers, policy);
+    attrs
+}
+
+/// Append response fields directly when the request map is already available.
+pub fn extend_response(
+    attrs: &mut Attributes,
+    version: Option<Version>,
+    headers: &HeaderMap,
+    policy: &Policy,
+) {
     if let Some(v) = version.and_then(format_version) {
         attrs.insert("network.protocol.version".to_owned(), serde_json::json!(v));
     }
     collect_headers(
-        &mut attrs,
+        attrs,
         "http.response.header.",
         headers,
         &policy.response_headers,
     );
-    attrs
 }
 
 pub fn add_peer(attrs: &mut Attributes, peer: SocketAddr) {
@@ -236,12 +253,18 @@ fn collect_headers(attrs: &mut Attributes, prefix: &str, headers: &HeaderMap, al
                 continue;
             }
             if let Ok(text) = hv.to_str() {
+                if values.is_empty() {
+                    values.reserve_exact(1);
+                }
                 values.push(serde_json::Value::String(text.to_owned()));
             }
         }
 
         if !values.is_empty() {
-            attrs.insert(format!("{prefix}{lower}"), serde_json::Value::Array(values));
+            let mut key = String::with_capacity(prefix.len() + lower.len());
+            key.push_str(prefix);
+            key.push_str(&lower);
+            attrs.insert(key, serde_json::Value::Array(values));
             seen[recorded_names] = Some(lower);
             recorded_names += 1;
         }

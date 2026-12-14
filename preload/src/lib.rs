@@ -1,5 +1,7 @@
 //! Linux/glibc preload adapter. The core stays portable.
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(feature = "alloc-profile")]
+mod alloc_profile;
 mod config;
 mod exchange;
 mod framing;
@@ -29,6 +31,8 @@ fn preserve_errno(f: impl FnOnce()) {
         // The exporter and runtime can themselves call libc during initialization.
         let _ = OBSERVING.try_with(|active| {
             if !active.replace(true) {
+                #[cfg(feature = "alloc-profile")]
+                let _scope = alloc_profile::Scope::enter(alloc_profile::Phase::Hook);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
                 active.set(false);
             }

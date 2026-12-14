@@ -24,7 +24,7 @@ def usage(pid):
 
 
 async def run(variant, preload, size, high=False, bench=False, pressure=False,
-              profile=None, config=None, overrides=None, check_logs=False, reader_delay=0, export_stats=None, library=LIB):
+              profile=None, config=None, overrides=None, check_logs=False, reader_delay=0, export_stats=None, library=LIB, soak=False):
     calls, lines, diagnostics = [], [], []
     cfg = json.loads(Path(__file__).with_name("agent.json").read_text())
     if config:
@@ -134,8 +134,37 @@ os.execv(sys.argv[1],sys.argv[1:])
             cpu0, _ = usage(proc.pid)
             times = []
             batch = 10 if bench or pressure else size
+            checkpoint = 0
             for offset in range(warm, count, batch):
                 times.extend(await aio.gather(*(get(i) for i in range(offset, offset + batch))))
+                done = offset + batch
+                if soak and (done - warm) % 10000 == 0:
+                    # Sample only after the exporter has drained. Bound the reader's memory.
+                    for _ in range(250):
+                        if snapshots:
+                            agent = snapshots[-1]["agent"]
+                            if agent["exported"] == 3 * done and len(lines) == 3 * (done - checkpoint):
+                                break
+                        await aio.sleep(.02)
+                    else:
+                        raise TimeoutError(f"export stalled at {done}")
+                    assert agent["created"] == agent["exported"]
+                    assert not any(agent[k] for k in ("queue_lost", "queue_size", "field_bytes",
+                                                       "export_failed", "parse_stops"))
+                    assert not any(b"SECRET" in line for line in lines)
+                    assert len(calls) == 2 * (done - checkpoint)
+                    status = Path(f"/proc/{proc.pid}/status").read_text()
+                    rss_now = int(status.split("VmRSS:")[1].split()[0])
+                    print(json.dumps(dict(requests=done, rss_kib=rss_now, tracked=agent["tracked"],
+                                          live_bytes=agent["alloc_profile"]["live"],
+                                          exported=agent["exported"])), flush=True)
+                    checkpoint = done
+                    lines.clear()
+                    calls.clear()
+                    snapshots.clear()
+            if soak:
+                assert checkpoint == count and not diagnostics
+                return
             release.set()
             if expected and units and not partial:
                 await aio.wait_for(recorded.wait(), 5)
@@ -229,13 +258,19 @@ os.execv(sys.argv[1],sys.argv[1:])
 
 
 async def main():
-    if sys.argv[1:] == ["--io-profile"]:
+    if sys.argv[1:] == ["--soak"]:
+        await run("ordinary", True, 600000, bench=True, soak=True,
+                  library="/target/alloc-profile/release/librust_agent_preload.so",
+                  config={"runtime": {"metrics_interval_ms": 100}})
+        return
+    if sys.argv[1:] in (["--io-profile"], ["--alloc-profile"]):
+        feature = sys.argv[1][2:]
         for rate in (1, .1, 0):
             stats = {}
             await run("ordinary", True, 6000, bench=True, export_stats=stats,
-                      library="/target/io-profile/release/librust_agent_preload.so",
+                      library=f"/target/{feature}/release/librust_agent_preload.so",
                       config={"sample_rate": rate, "runtime": {"metrics_interval_ms": 100}})
-            print(json.dumps(dict(rate=rate, **stats["io_profile"])))
+            print(json.dumps(dict(rate=rate, **stats[feature.replace("-", "_")])))
         return
     if len(sys.argv) == 3 and sys.argv[1] in ("--compare", "--compare-sample10"):
         cfg = {"sample_rate": .1} if sys.argv[1] == "--compare-sample10" else None

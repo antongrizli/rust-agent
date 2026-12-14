@@ -313,14 +313,14 @@ impl Event {
             None
         };
         let mut span = recorder.start_at(self.kind, parent.as_ref(), self.start, self.wall);
+        if matches!(self.outcome, Outcome::Response(_)) {
+            // SERVER already carries the request protocol version.
+            let version = (self.kind == Kind::Client).then_some(Version::HTTP_11);
+            attributes::extend_response(&mut attrs, version, response, policy);
+        }
         span.set_request(name, attrs);
-        let response_attrs = if matches!(self.outcome, Outcome::Response(_)) {
-            attributes::response(Some(Version::HTTP_11), response, policy)
-        } else {
-            Default::default()
-        };
         Some(
-            span.into_record(self.outcome, response_attrs, self.elapsed)?
+            span.into_record(self.outcome, Attributes::new(), self.elapsed)?
                 .map_attributes(|base| WireAttrs {
                     base,
                     kind: self.kind,
@@ -395,14 +395,23 @@ pub fn export(
             stats.queued.fetch_sub(1, Relaxed);
             let kind = event.kind;
             let builder = &mut builders[usize::from(kind == Kind::Client)];
-            let result = event.record(&recorder, builder, sensors.get(kind));
+            let result = {
+                #[cfg(feature = "alloc-profile")]
+                let _scope = crate::alloc_profile::Scope::enter(crate::alloc_profile::Phase::Build);
+                event.record(&recorder, builder, sensors.get(kind))
+            };
             let Some(record) = result else {
                 stats.failed.fetch_add(1, Relaxed);
                 continue;
             };
             phase(&mut clock, &stats.build_cpu);
             let offset = line.len();
-            if serde_json::to_writer(&mut line, &record).is_ok() {
+            let encoded = {
+                #[cfg(feature = "alloc-profile")]
+                let _scope = crate::alloc_profile::Scope::enter(crate::alloc_profile::Phase::Json);
+                serde_json::to_writer(&mut line, &record)
+            };
+            if encoded.is_ok() {
                 line.push(b'\n');
                 batch += 1
             } else {
@@ -704,6 +713,11 @@ impl Exchange {
                 {
                     event = None;
                     log("field_limit");
+                }
+                // Most connections have just one outstanding request. Keep
+                // the allocation for keep-alive and grow only for pipelining.
+                if self.pending.capacity() == 0 {
+                    self.pending.reserve_exact(1);
                 }
                 self.pending.push_back(Pending {
                     start,

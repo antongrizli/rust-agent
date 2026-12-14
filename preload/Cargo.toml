@@ -22,3 +22,4 @@ regex = "1"
 [features]
 openssl-metrics = []
 io-profile = []
+alloc-profile = []
