@@ -168,6 +168,27 @@ int main(void) {
   (void)wrapped_val;
   (void)wrapped_ref;
 
+  /* 8. Rayon work-stealing job context propagation on non-Tokio worker thread */
+  word rayon_job[4] = {0};
+  record_spawn_hint((word)rayon_job, &parent);
+  current.task = 0;
+  current.ctx.valid = 0;
+  assert(rust_agent_rayon_enter_job(rayon_job) == 1);
+  assert(stub_active == 1);
+  assert(strcmp(stub_tid, "22222222222222222222222222222222") == 0);
+  assert(strcmp(stub_sid, "bbbbbbbbbbbbbbbb") == 0);
+  {
+    char rt[33], rs[17];
+    uint8_t rf = 0;
+    assert(rust_agent_resolve_outgoing_context(rt, rs, &rf) == 1);
+    assert(strcmp(rt, "22222222222222222222222222222222") == 0);
+    assert(strcmp(rs, "bbbbbbbbbbbbbbbb") == 0);
+    assert(rf == 1);
+  }
+  rust_agent_rayon_exit_job();
+  assert(stub_active == 0);
+  assert(rust_agent_resolve_outgoing_context(NULL, NULL, NULL) == 0);
+
   printf("tokio_corr unit tests: ok\n");
   return 0;
 }

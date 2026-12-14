@@ -73,6 +73,8 @@ static inline uint32_t hint_idx(word p) {
   return (uint32_t)(((p >> 4) * 11400714819323198485ull) >> (64 - SPAWN_HINT_BITS));
 }
 
+static __thread struct task_ctx rayon_ctx;
+
 __attribute__((unused)) static void record_spawn_hint(word p, const struct task_ctx *ctx) {
   uint32_t idx = hint_idx(p);
   pthread_mutex_lock(&hint_stripes[idx & 63]);
@@ -261,7 +263,7 @@ int posix_memalign(void **out, size_t align, size_t size) {
       if (inherited.valid != 1)
         inherited.valid = 0;
       put_task((word)*out, &inherited);
-    } else if (__builtin_expect(current.ctx.valid == 1 && size >= 64 && size <= 16384, 0)) {
+    } else if (__builtin_expect(current.ctx.valid == 1 && size >= 16 && size <= 16384, 0)) {
       record_spawn_hint((word)*out, &current.ctx);
     }
   }
@@ -275,7 +277,7 @@ void *malloc(size_t size) {
     return NULL;
   void *p = real_malloc(size);
   if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
-                       size >= 64 && size <= 16384, 0)) {
+                       size >= 16 && size <= 16384, 0)) {
     record_spawn_hint((word)p, &current.ctx);
   }
   return p;
@@ -321,19 +323,42 @@ rust_agent_bind_task_context(const char *trace_id_hex, const char *span_id_hex,
 }
 
 __attribute__((visibility("default"))) int
+rust_agent_rayon_enter_job(void *job_ptr) {
+  if (!active_mask || !job_ptr)
+    return 0;
+  struct task_ctx inherited = {.valid = 0};
+  if (!take_spawn_hint((word)job_ptr, &inherited) || inherited.valid != 1)
+    return 0;
+  rayon_ctx = inherited;
+  apply_tls_ctx(&rayon_ctx);
+  return 1;
+}
+
+__attribute__((visibility("default"))) void
+rust_agent_rayon_exit_job(void) {
+  if (rayon_ctx.valid) {
+    rayon_ctx.valid = 0;
+    apply_tls_ctx(NULL);
+  }
+}
+
+__attribute__((visibility("default"))) int
 rust_agent_resolve_outgoing_context(char *trace_id_out, char *span_id_out,
                                     uint8_t *flags_out) {
-  if (!active_mask || !current.task)
+  if (!active_mask)
     return 0;
   struct task_ctx picked = {.valid = 0};
-  if (current.ctx.valid == 1) {
+  if (current.task && current.ctx.valid == 1) {
     picked = current.ctx;
-  } else if (current.dispatched.valid == 1) {
+  } else if (current.task && current.dispatched.valid == 1) {
     /* One-shot consumption for Hyper pool driver wake hint. */
     picked = current.dispatched;
     current.dispatched.valid = 0;
+  } else if (rayon_ctx.valid == 1) {
+    picked = rayon_ctx;
   } else {
-    current.dispatched.valid = 0;
+    if (current.task)
+      current.dispatched.valid = 0;
     return 0;
   }
   if (trace_id_out)
