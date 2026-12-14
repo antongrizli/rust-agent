@@ -145,5 +145,77 @@ httpd.shutdown()
 emit(kind="unprivileged_axum_otlp", strategies=ma["strategies"], mid_run_batches=mid_batches,
      mid_run_spans=mid_spans, export_stats=ma["export_stats"])
 
+# 4. Unprivileged silent stripped Axum/Hyper/h2/rustls HTTP/2 (13/13 SERVER + 13/13 CLIENT + 13/13 W3C pairs, NO eBPF!).
+s_h2, sm_h2 = Path("/tmp/up-axum-h2-s.jsonl"), Path("/tmp/up-axum-h2-s.meta")
+c_h2, cm_h2 = Path("/tmp/up-axum-h2-c.jsonl"), Path("/tmp/up-axum-h2-c.meta")
+for f in (s_h2, sm_h2, c_h2, cm_h2):
+    f.unlink(missing_ok=True)
+srv2 = subprocess.Popen(
+    [RUNNER, "--role", "server", "--service", "unpriv-orders", "--spans-out", str(s_h2),
+     "--meta-out", str(sm_h2), "--mode", "auto", "--", str(RRP_STRIPPED), "silent", "server"],
+    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV,
+)
+port2 = srv2.stdout.readline().strip().decode()
+assert port2.isdigit(), port2
+cli2 = subprocess.run(
+    [RUNNER, "--role", "client", "--service", "unpriv-inv", "--spans-out", str(c_h2),
+     "--meta-out", str(cm_h2), "--mode", "auto", "--", str(RRP_STRIPPED), "silent", port2, "h2"],
+    capture_output=True, timeout=30, env=ENV,
+)
+assert cli2.returncode == 0, cli2.stderr[-300:]
+assert sorted(map(int, cli2.stdout.splitlines())) == list(range(13))
+time.sleep(0.35)
+subprocess.run(["pkill", "-TERM", "-f", f"^{RRP_STRIPPED} silent server$"], check=True)
+srv2.wait(timeout=15)
+ssp, csp = spans_of(s_h2), spans_of(c_h2)
+assert len(ssp) == 13 and len(csp) == 13, (len(ssp), len(csp))
+assert "SECRET" not in json.dumps(ssp) and "SECRET" not in json.dumps(csp)
+s_by_path = {s["attributes"]["url.path"]: s for s in ssp}
+c_by_path = {s["attributes"]["url.path"]: s for s in csp}
+linked = 0
+for path, ss in s_by_path.items():
+    idx = int(path.rsplit("/", 1)[1])
+    assert ss["attributes"]["network.protocol.version"] == "2"
+    assert ss["attributes"]["http.response.status_code"] == (503 if idx % 3 == 0 else 200)
+    cs = c_by_path[path]
+    if ss["trace_id"] == cs["trace_id"] and ss.get("parent_span_id") == cs["span_id"]:
+        linked += 1
+assert linked == 13, linked
+emit(kind="unprivileged_axum_rustls_h2", server_spans=len(ssp), client_spans=len(csp),
+     linked_w3c_pairs=linked, strategies=json.loads(sm_h2.read_text())["strategies"])
+
+# 5. Active outgoing W3C traceparent injection on unprivileged OpenSSL client (app sends NO traceparent!).
+req_no_tp = b"GET /no-tp HTTP/1.1\r\nHost: localhost\r\n\r\n"
+res_ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+with open("exchange.bin", "wb") as script:
+    for msg in (req_no_tp, res_ok):
+        script.write(len(msg).to_bytes(2, "big") + msg)
+inj_ev = Path("/tmp/up-inject.ev")
+inj_ev.unlink(missing_ok=True)
+ctx_s = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx_s.load_cert_chain("cert.pem", "key.pem")
+received_hdrs = ""
+with socket.socket() as ls:
+    ls.bind(("127.0.0.1", 0))
+    ls.listen()
+    ls.settimeout(10)
+    env_inj = dict(ENV, LD_PRELOAD=str(TOOLS / "libtls_preload.so"),
+                   RUST_AGENT_TLS_EVENTS=str(inj_ev), RUST_AGENT_INJECT_W3C="1", CASE="single")
+    cp = subprocess.Popen([str(BINS["openssl"]), str(ls.getsockname()[1])],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_inj)
+    tcp = ls.accept()[0]
+    with ctx_s.wrap_socket(tcp, server_side=True) as conn:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += conn.recv(4096)
+        received_hdrs = data.decode()
+        conn.sendall(res_ok)
+    cp.wait(10)
+    assert cp.returncode == 0, cp.stderr.read()
+assert "traceparent: 00-" in received_hdrs, received_hdrs
+tp_line = next(l for l in received_hdrs.splitlines() if l.startswith("traceparent: "))
+assert tp_line in inj_ev.read_text(), (tp_line, inj_ev.read_text())
+emit(kind="unprivileged_active_w3c_injection", injected_header_len=len(tp_line), matched_in_client_capture=True)
+
 assert BEFORE == [sha(b) for b in BINS.values()]
 emit(kind="sha256_unchanged", builds=len(BINS))

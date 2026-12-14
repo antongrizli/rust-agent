@@ -45,15 +45,15 @@ sh experiments/launch-preload/run.sh > experiments/launch-preload/results.jsonl
 | `https-rustls-stripped` (`ring`) | HTTPS / HTTP/1.1 | `ld_preload`, `ld_preload_tls` | 2 / 2 | JSONL, 0 потерь |
 | `aws-lc-fixture-stripped` (`aws-lc-rs`, LTO) | HTTPS / HTTP/1.1 | `ld_preload`, `ld_preload_tls` | 2 / 2 | JSONL, 0 потерь |
 | Axum/Hyper/rustls (`stripped`, 13 запросов) | HTTPS / HTTP/1.1 | `ld_preload`, `ld_preload_tls`, `tower_events` | **13 / 13** | **OTLP `/v1/traces`: 4 батча ДО остановки сервера** |
+| Axum/Hyper/h2/rustls (`stripped`, 13 запросов) | HTTPS / **HTTP/2** | `ld_preload`, `ld_preload_tls`, `tower_events` | **13S / 13C** | **13/13 W3C-связей при out-of-order ответах** |
+| `https-openssl-stripped` (`RUST_AGENT_INJECT_W3C=1`) | HTTPS / HTTP/1.1 | `ld_preload_tls` | активная инъекция | сервер получил инжектированный `traceparent` (68 Б) |
 
 ## Ограничения
 
 * Для `static-crt` (нет `PT_INTERP`) `LD_PRELOAD` не загружается — здесь
   по-прежнему нужен `ring-uprobe` (eBPF).
 * На системах со строгим SELinux `execmod` / W^X `mprotect(..., RWX)` для
-  трамплина `rustls` может быть запрещён (для OpenSSL `dlsym` `mprotect` не нужен).
-* В `libtls_preload.so` для `rustls` сейчас перехватываются `enc`/`dec` без
-  `gcm_gmult_clmul`, поэтому для HTTP/2 `rustls` с хвостовым блоком `< 16` байт
-  нужно добавить аналогичный трамплин на `gcm_gmult_clmul` (или использовать eBPF).
+  трамплинов `rustls` может быть запрещён (для OpenSSL `dlsym` `mprotect` не нужен).
 * Связь `SERVER → CLIENT` внутри async Tokio по-прежнему не решается на уровне
   перехвата транспорта без переноса контекста в приложении.
+* Полная зафиксированная архитектура: [docs/architecture.md](../../docs/architecture.md).

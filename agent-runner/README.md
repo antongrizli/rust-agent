@@ -7,13 +7,15 @@
 rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
     [--meta-out FILE] [--mode auto|preload|tower|ebpf] \
     [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL] \
-    [--batch-size N] [--flush-ms MS] [--attach-pid PID] [-- <binary> [args...]]
+    [--batch-size N] [--flush-ms MS] [--inject-w3c] -- <binary> [args...]
 ```
 
-Выгрузка спанов выполняется непрерывно порциями через общую библиотеку
-[span-export](../span-export/README.md) (`BatchProcessor` + `SpanExporter`:
-`jsonl`, `otlp` HTTP `/v1/traces`, `oneagent` SDK адаптер). Режим `--attach-pid`
-подключается к уже работающему процессу без перезапуска.
+Внедрение выполняется при перезапуске приложения через `LD_PRELOAD` (без
+привилегий ядра и без live attach по PID). Выгрузка спанов идёт непрерывно
+порциями через [span-export](../span-export/README.md) (`jsonl`, `otlp` HTTP
+`/v1/traces`, `oneagent` SDK адаптер). Флаг `--inject-w3c` включает активную
+инъекцию исходящего W3C `traceparent` на `SSL_write`/`SSL_write_ex`.
+Зафиксированная архитектура: [docs/architecture.md](../docs/architecture.md).
 
 Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
 `libagent_openssl.so`, а для `rustls` — `ring-uprobe` и `ring_uprobe.bpf.o`

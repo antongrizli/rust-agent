@@ -3,4 +3,6 @@
 {"backend": "aws-lc-rs", "export_stats": {"batches": 1, "dropped": 0, "enqueued": 2, "errors": 0, "exported": 2}, "kind": "unprivileged_h1", "spans": 2, "strategies": ["ld_preload", "ld_preload_tls"]}
 {"kind": "unprivileged_openssl_h2", "spans": 2, "status_order": [503, 200], "strategies": ["ld_preload", "ld_preload_tls"]}
 {"export_stats": {"batches": 4, "dropped": 0, "enqueued": 13, "errors": 0, "exported": 13}, "kind": "unprivileged_axum_otlp", "mid_run_batches": 4, "mid_run_spans": 13, "strategies": ["ld_preload", "ld_preload_tls", "tower_events"]}
+{"client_spans": 13, "kind": "unprivileged_axum_rustls_h2", "linked_w3c_pairs": 13, "server_spans": 13, "strategies": ["ld_preload", "ld_preload_tls", "tower_events"]}
+{"injected_header_len": 68, "kind": "unprivileged_active_w3c_injection", "matched_in_client_capture": true}
 {"builds": 4, "kind": "sha256_unchanged"}

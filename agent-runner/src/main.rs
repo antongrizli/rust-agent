@@ -37,7 +37,7 @@ struct Opts {
     otlp_endpoint: String,
     batch_size: usize,
     flush_ms: u64,
-    attach_pid: Option<u32>,
+    inject_w3c: bool,
     cmd: Vec<String>,
 }
 
@@ -45,7 +45,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
-         \x20      [--batch-size N] [--flush-ms MS] [--attach-pid PID] [-- <binary> [args...]]"
+         \x20      [--batch-size N] [--flush-ms MS] [--inject-w3c] -- <binary> [args...]"
     );
     ExitCode::from(2)
 }
@@ -61,7 +61,7 @@ fn parse() -> Option<Opts> {
         otlp_endpoint: "http://127.0.0.1:4318/v1/traces".into(),
         batch_size: 32,
         flush_ms: 200,
-        attach_pid: None,
+        inject_w3c: false,
         cmd: vec![],
     };
     let mut a = env::args().skip(1);
@@ -80,12 +80,12 @@ fn parse() -> Option<Opts> {
             "--otlp-endpoint" => o.otlp_endpoint = a.next()?,
             "--batch-size" => o.batch_size = a.next()?.parse().ok()?,
             "--flush-ms" => o.flush_ms = a.next()?.parse().ok()?,
-            "--attach-pid" => o.attach_pid = Some(a.next()?.parse().ok()?),
+            "--inject-w3c" => o.inject_w3c = true,
             "--" => { o.cmd = a.collect(); break; }
             _ => return None,
         }
     }
-    (o.attach_pid.is_some() || !o.cmd.is_empty()).then_some(o)
+    (!o.cmd.is_empty()).then_some(o)
 }
 
 fn now_ns() -> u128 {
@@ -222,14 +222,7 @@ fn main() -> ExitCode {
     let openssl_lib = env::var_os("RUST_AGENT_OPENSSL_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libagent_openssl.so"));
     let tls_preload_lib = env::var_os("RUST_AGENT_TLS_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libtls_preload.so"));
 
-    let target = if let Some(pid) = o.attach_pid {
-        match fs::read_link(format!("/proc/{pid}/exe")) {
-            Ok(p) => p.display().to_string(),
-            Err(e) => { eprintln!("rust-agent-run: /proc/{pid}/exe: {e}"); return ExitCode::from(1); }
-        }
-    } else {
-        o.cmd[0].clone()
-    };
+    let target = o.cmd[0].clone();
 
     let report = Command::new(tool("sensor-probe")).arg(&target).args(["--format", "json"]).output();
     let Some(report) = report.ok().filter(|r| r.status.success()).and_then(|r| serde_json::from_slice::<Value>(&r.stdout).ok()) else {
@@ -253,13 +246,13 @@ fn main() -> ExitCode {
         rustls_ring: enc_off.is_some() && dec_off.is_some() && gmult_off.is_some(),
         tower_markers: marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
-        preload_lib: o.attach_pid.is_none() && preload_lib.exists(),
-        tls_preload_lib: o.attach_pid.is_none() && tls_preload_lib.exists(),
-        tower_bin: o.attach_pid.is_none() && tool("tower-events").exists(),
+        preload_lib: preload_lib.exists(),
+        tls_preload_lib: tls_preload_lib.exists(),
+        tower_bin: tool("tower-events").exists(),
         bpftrace: in_path("bpftrace"),
         ring_uprobe: ring_bin.exists() && ring_obj.exists(),
     };
-    let strategies = select(&facts, if o.attach_pid.is_some() { Mode::Ebpf } else { o.mode });
+    let strategies = select(&facts, o.mode);
     let exporter = match build_exporter(&o) {
         Ok(e) => e,
         Err(e) => { eprintln!("rust-agent-run: exporter: {e}"); return ExitCode::from(1); }
@@ -279,30 +272,26 @@ fn main() -> ExitCode {
     let ebpf = has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) || has(Strategy::EbpfTcp);
     let mut notes: Vec<String> = vec![];
 
-    let mut child_opt: Option<Child> = None;
-    let mut tower = None;
-    let mut tower_reader = None;
-    let mut tee = None;
     let mut tls_tail: Option<(Arc<AtomicBool>, thread::JoinHandle<usize>)> = None;
 
-    let pid = if let Some(attach_pid) = o.attach_pid {
-        attach_pid
+    let mut cmd = if ebpf {
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -STOP $$; exec \"$@\"", "sh"]).args(&o.cmd);
+        c
     } else {
-        let mut cmd = if ebpf {
-            let mut c = Command::new("sh");
-            c.args(["-c", "kill -STOP $$; exec \"$@\"", "sh"]).args(&o.cmd);
-            c
-        } else {
-            let mut c = Command::new(&target);
-            c.args(&o.cmd[1..]);
-            c
-        };
-        let mut preload_libs: Vec<String> = vec![];
-        if has(Strategy::PreloadTls) {
-            let ev_file = tmp.join("tls-events.log");
-            let _ = fs::write(&ev_file, "");
-            preload_libs.push(tls_preload_lib.display().to_string());
-            cmd.env("RUST_AGENT_TLS_EVENTS", &ev_file);
+        let mut c = Command::new(&target);
+        c.args(&o.cmd[1..]);
+        c
+    };
+    let mut preload_libs: Vec<String> = vec![];
+    if has(Strategy::PreloadTls) {
+        let ev_file = tmp.join("tls-events.log");
+        let _ = fs::write(&ev_file, "");
+        preload_libs.push(tls_preload_lib.display().to_string());
+        cmd.env("RUST_AGENT_TLS_EVENTS", &ev_file);
+        if o.inject_w3c {
+            cmd.env("RUST_AGENT_INJECT_W3C", "1");
+        }
             let done = Arc::new(AtomicBool::new(false));
             let d2 = done.clone();
             let b_tls = batcher.clone();
@@ -369,6 +358,7 @@ fn main() -> ExitCode {
         };
         let pid = child.id();
 
+        let mut tower = None;
         if has(Strategy::Tower) {
             let role = if o.server { "https-server" } else { "https-client" };
             tower = Command::new(tool("tower-events")).args([role, &o.service])
@@ -377,7 +367,7 @@ fn main() -> ExitCode {
         let mut tower_in = tower.as_mut().and_then(|t| t.stdin.take());
         let tower_out = tower.as_mut().and_then(|t| t.stdout.take());
         let b_tower = batcher.clone();
-        tower_reader = tower_out.map(|out| thread::spawn(move || {
+        let tower_reader = tower_out.map(|out| thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 if let Some(rec) = SpanRecord::from_json_line(&line) {
                     b_tower.enqueue(rec);
@@ -386,7 +376,7 @@ fn main() -> ExitCode {
         }));
         let b_tee = batcher.clone();
         let err = child.stderr.take().unwrap();
-        tee = Some(thread::spawn(move || {
+        let tee = thread::spawn(move || {
             let mut r = BufReader::new(err);
             let mut buf = vec![];
             let mut stderr = std::io::stderr();
@@ -405,16 +395,12 @@ fn main() -> ExitCode {
                     if t.write_all(&buf).is_err() { tower_in = None; }
                 }
             }
-        }));
-        child_opt = Some(child);
-        pid
-    };
+        });
 
-    // Attach eBPF probe (streaming spans continuously into BatchProcessor).
+    // Attach eBPF probe (fallback for static-crt binaries without PT_INTERP).
     let mut probe = None;
     if ebpf {
-        let ready_to_attach = o.attach_pid.is_some() || wait_stopped(pid);
-        if !ready_to_attach {
+        if !wait_stopped(pid) {
             notes.push("child_not_stopped_before_attach".into());
         } else if has(Strategy::EbpfOpenssl) {
             let lib = libssl_name.as_deref().and_then(find_lib);
@@ -475,24 +461,11 @@ fn main() -> ExitCode {
             }
         }
         if probe.is_none() { notes.push("ebpf_attach_failed".into()); }
-        if o.attach_pid.is_none() {
-            signal("CONT", pid);
-        } else {
-            println!("ATTACHED {pid}");
-        }
+        signal("CONT", pid);
     }
 
-    let code = if let Some(mut child) = child_opt {
-        child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
-    } else {
-        // In --attach-pid mode, wait until target process exits.
-        while Path::new(&format!("/proc/{pid}")).exists() {
-            thread::sleep(Duration::from_millis(50));
-        }
-        0
-    };
-
-    if let Some(t) = tee { let _ = t.join(); }
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    let _ = tee.join();
     if let Some((done, h)) = tls_tail {
         done.store(true, Ordering::SeqCst);
         let n = h.join().unwrap_or(0);
