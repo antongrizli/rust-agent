@@ -1,0 +1,58 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rust agent · CPU</title>
+<style>
+body{margin:2%;font:15px system-ui;color:#162d40;background:#f6f8fb}
+header{position:sticky;top:0;background:#f6f8fb;z-index:2;padding:10px 0}
+h1{font-size:23px;margin:0 0 12px}
+button,input,select{border:1px solid #aac1ce;background:white;border-radius:6px;padding:8px;font:inherit}
+#info{height:60px;overflow:auto;overflow-wrap:anywhere;margin:10px 0;font:13px monospace}
+#plot{position:relative}
+.frame{position:absolute;height:20px;line-height:20px;overflow:hidden;white-space:nowrap;
+font:12px/20px monospace;cursor:pointer;box-shadow:inset 0 0 0 .5px white}
+.frame:hover{outline:2px solid #163247;z-index:1}
+</style>
+<header><h1>Rust agent · CPU в пользовательском режиме</h1>
+<select id="mode" aria-label="Режим"></select>
+<button id="reset">Весь профиль</button>
+<input id="query" placeholder="Поиск функции" aria-label="Поиск функции">
+<p>Ширина блока показывает долю сэмплов. Нажмите на блок для увеличения. Корень внизу.</p>
+<div id="info"></div></header>
+<div id="plot"></div>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id), mode=el('mode'), plot=el('plot'), info=el('info');
+for (const name in data) mode.add(new Option(name,name));
+mode.value='full';
+let focusNode,focusName;
+function draw(node,name){
+ focusNode=node;focusName=name;plot.replaceChildren();
+ const width=plot.clientWidth, total=data[mode.value][0], find=el('query').value.toLowerCase();
+ let depth=0;
+ function add(n,label,left,level){
+  const w=n[0]*width/node[0];
+  if(w<.6)return;
+  depth=Math.max(depth,level);
+  const bar=document.createElement('div');
+  bar.className='frame';
+  const hit=label.toLowerCase().includes(find);
+  const hue=label.startsWith('librust_agent')?32:label.startsWith('ordinary')?174:205;
+  Object.assign(bar.style,{left:left+'px',width:w+'px',bottom:level*21+'px',
+   background:find&&hit?'#f8da43':'hsl('+hue+',65%,'+(68+label.length%17)+'%)',
+   opacity:hit?1:.35});
+  const show=()=>info.textContent=n[0]+' / '+total+' · '+(100*n[0]/total).toFixed(2)+'% профиля · '+label;
+  bar.onmouseenter=show;
+  if(!level)show();
+  bar.onclick=()=>draw(n,label);
+  if(w>12)bar.textContent=' '+label.split(' · ').pop();
+  plot.append(bar);
+  for(const [key,c] of Object.entries(n[1]).sort((a,b)=>b[1][0]-a[1][0])){
+   add(c,key,left,level+1);left+=width*c[0]/node[0];
+  }
+ }
+ add(node,name,0,0);plot.style.height=(depth+1)*21+'px';
+}
+mode.onchange=el('reset').onclick=()=>draw(data[mode.value],mode.value);
+window.onresize=el('query').oninput=()=>draw(focusNode,focusName);
+mode.onchange();
+</script></html>

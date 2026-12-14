@@ -254,7 +254,8 @@ async def main():
                        "runtime": {"metrics_interval_ms": 250}}
             if mode == "export_profile":
                 cfg = {"runtime": {"metrics_interval_ms": 250, "profile_export": True}}
-            print(mode, await run("ordinary", mode != "control", 6000, bench=True,
+            print(mode, await run("ordinary", mode != "control",
+                                  int(os.getenv("PROFILE_REQUESTS", "6000")), bench=True,
                                   profile=Path(sys.argv[1]) / mode,
                                   config=cfg))
         return

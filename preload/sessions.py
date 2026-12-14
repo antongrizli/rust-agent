@@ -1,6 +1,7 @@
 """Profile only the fixture child. No changes to the host's perf policy."""
 import asyncio as aio
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -28,7 +29,7 @@ class Session:
         if shutil.which("perf"):
             with (self.path / "perf.log").open("w") as log:
                 self.proc = await aio.create_subprocess_exec(
-                    "perf", "record", "-e", "cpu-clock:u", "-F", "99",
+                    "perf", "record", "-e", "cpu-clock:u", "-F", os.getenv("PROFILE_HZ", "99"),
                     "--call-graph", "dwarf,4096", "-p", str(self.pid),
                     "-o", str(self.path / "perf.data"), stderr=log)
             await aio.sleep(.25)
