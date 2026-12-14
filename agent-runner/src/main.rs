@@ -135,6 +135,42 @@ fn start_bpf(script: &str, pid: u32, lib: &str, dir: &Path) -> Option<Bpf> {
     None
 }
 
+fn start_openssl_uprobe(bin: &Path, bpf_obj: &Path, pid: u32, lib: &str) -> Option<Bpf> {
+    let mut child = Command::new(bin)
+        .arg("--openssl")
+        .arg(bpf_obj)
+        .arg(pid.to_string())
+        .arg(lib)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .ok()?;
+    let out = child.stdout.take()?;
+    let lines: Captured = Arc::default();
+    let ready = Arc::new(AtomicBool::new(false));
+    let (l2, r2) = (lines.clone(), ready.clone());
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if line == "READY" {
+                r2.store(true, Ordering::SeqCst);
+            } else if !line.is_empty() {
+                l2.lock().unwrap().push((now_ns(), line));
+            }
+        }
+    });
+    for _ in 0..400 {
+        if ready.load(Ordering::SeqCst) {
+            return Some(Bpf { child, lines, reader });
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    None
+}
+
 fn start_ring_uprobe(bin: &Path, bpf_obj: &Path, pid: u32, target: &str, enc: u64, dec: u64, gmult: u64) -> Option<Bpf> {
     let mut child = Command::new(bin)
         .arg(bpf_obj)
@@ -308,18 +344,24 @@ fn main() -> ExitCode {
 
     // eBPF helpers attach while the child is still stopped.
     let mut bpf = None;
+    let mut native_bpf = false;
     if ebpf {
         if !wait_stopped(pid) {
             notes.push("child_not_stopped_before_attach".into());
         } else if has(Strategy::EbpfOpenssl) {
             let lib = libssl_name.as_deref().and_then(find_lib);
             match lib {
+                Some(l) if facts.ring_uprobe => {
+                    bpf = start_openssl_uprobe(&ring_bin, &ring_obj, pid, &l.display().to_string());
+                    native_bpf = true;
+                }
                 Some(l) => bpf = start_bpf(include_str!("../bpf/ssl_http.bt"), pid, &l.display().to_string(), &tmp),
                 None => notes.push("libssl_not_found".into()),
             }
         } else if has(Strategy::EbpfRustls) {
             if let (Some(e), Some(d), Some(g)) = (enc_off, dec_off, gmult_off) {
                 bpf = start_ring_uprobe(&ring_bin, &ring_obj, pid, target, e, d, g);
+                native_bpf = true;
             }
         } else {
             bpf = start_bpf(include_str!("../bpf/tcp_kprobe.bt"), pid, "", &tmp);
@@ -333,7 +375,7 @@ fn main() -> ExitCode {
     let mut tcp = Value::Null;
     let mut written = 0;
     if let Some(b) = bpf {
-        let lines = if has(Strategy::EbpfRustls) { stop_ring_uprobe(b) } else { stop_bpf(b) };
+        let lines = if native_bpf { stop_ring_uprobe(b) } else { stop_bpf(b) };
         if has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) {
             let parsed: Vec<_> = lines.iter().filter_map(|(w, l)| http1::parse_line(l, *w)).collect();
             let deduped: Vec<_> = http2::dedup_ring_reads(&parsed)

@@ -45,6 +45,7 @@ pub struct Facts {
 pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let preload = f.pt_interp && f.libc_io && f.preload_lib;
     let tower = f.tower_markers && f.tower_bin;
+    let openssl_ok = f.bpf_ok && f.libssl && (f.ring_uprobe || f.bpftrace);
     let rustls_ok = f.bpf_ok && f.rustls_ring && f.ring_uprobe;
     let bpftrace_ok = f.bpf_ok && f.bpftrace;
     let mut out = vec![];
@@ -56,7 +57,7 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     }
     match mode {
         Mode::Ebpf => {
-            if f.libssl && bpftrace_ok {
+            if openssl_ok {
                 out.push(Strategy::EbpfOpenssl);
             } else if rustls_ok {
                 out.push(Strategy::EbpfRustls);
@@ -66,7 +67,7 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
         }
         Mode::Auto => {
             // Automatic mode adds eBPF for TLS plaintext, or where preload cannot load.
-            if f.libssl && bpftrace_ok {
+            if openssl_ok {
                 out.push(Strategy::EbpfOpenssl);
             } else if rustls_ok {
                 out.push(Strategy::EbpfRustls);

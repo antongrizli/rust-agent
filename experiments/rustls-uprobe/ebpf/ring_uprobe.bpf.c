@@ -21,6 +21,7 @@ struct event {
 struct saved {
     __u64 out;
     __u64 key;
+    __u64 len_ptr;
     __u32 len;
     __u32 ready;
 };
@@ -101,6 +102,66 @@ int ring_gmult(struct pt_regs *ctx)
         bpf_map_delete_elem(&dec_args, &id);
     }
     return emit('R', v.out, v.len + 15, v.key);
+}
+
+/* OpenSSL / native-tls (libssl.so.3): SSL_write, SSL_write_ex, SSL_read, SSL_read_ex */
+SEC("uprobe")
+int ssl_write(struct pt_regs *ctx)
+{
+    __u32 len = (__u32)ARG(ctx, 2);
+    if (len == 0)
+        return 0;
+    return emit('W', ARG(ctx, 1), len, ARG(ctx, 0));
+}
+
+SEC("uprobe")
+int ssl_read(struct pt_regs *ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct saved s = { .out = ARG(ctx, 1), .key = ARG(ctx, 0), .len_ptr = 0, .len = 0, .ready = 1 };
+    bpf_map_update_elem(&dec_args, &id, &s, BPF_ANY);
+    return 0;
+}
+
+SEC("uretprobe")
+int ssl_read_ret(struct pt_regs *ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct saved *s = bpf_map_lookup_elem(&dec_args, &id);
+    if (!s)
+        return 0;
+    struct saved v = *s;
+    bpf_map_delete_elem(&dec_args, &id);
+    __s64 ret = (__s64)ARG(ctx, 0);
+    if (ret <= 0)
+        return 0;
+    return emit('R', v.out, (__u32)ret, v.key);
+}
+
+SEC("uprobe")
+int ssl_read_ex(struct pt_regs *ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct saved s = { .out = ARG(ctx, 1), .key = ARG(ctx, 0), .len_ptr = ARG(ctx, 3), .len = 0, .ready = 1 };
+    bpf_map_update_elem(&dec_args, &id, &s, BPF_ANY);
+    return 0;
+}
+
+SEC("uretprobe")
+int ssl_read_ex_ret(struct pt_regs *ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct saved *s = bpf_map_lookup_elem(&dec_args, &id);
+    if (!s)
+        return 0;
+    struct saved v = *s;
+    bpf_map_delete_elem(&dec_args, &id);
+    if (ARG(ctx, 0) != 1 || v.len_ptr == 0)
+        return 0;
+    __u64 readbytes = 0;
+    if (bpf_probe_read_user(&readbytes, sizeof(readbytes), (void *)v.len_ptr) < 0 || readbytes == 0)
+        return 0;
+    return emit('R', v.out, (__u32)readbytes, v.key);
 }
 
 char LICENSE[] SEC("license") = "GPL";
