@@ -130,7 +130,35 @@ int main(void) {
   assert(f.dispatched.valid == 2); /* conflict */
   finish_poll((word)driver_task, &f);
 
-  /* 5. Profile marker & negative waker check */
+  /* 5. Task dealloc cleanup (reused heap address must NOT inherit dead task's ctx) */
+  drop_task((word)fake_task_a);
+  struct frame reused = poll_frame((word)fake_task_a, &reused);
+  assert(reused.ctx.valid == 0);
+  finish_poll((word)fake_task_a, &reused);
+
+  /* 6. spawn_blocking hints: inherit on first poll, zero false links after free(p) */
+  word blocking_task[4] = {0, 0, (word)vtable_b, 0};
+  struct task_ctx parent = {.valid = 1, .flags = 1};
+  memcpy(parent.trace_id, "22222222222222222222222222222222", 33);
+  memcpy(parent.span_id, "bbbbbbbbbbbbbbbb", 17);
+  record_spawn_hint((word)blocking_task, &parent);
+  struct frame bf = poll_frame((word)blocking_task, &bf);
+  assert(bf.ctx.valid == 1);
+  assert(strcmp(bf.ctx.trace_id, "22222222222222222222222222222222") == 0);
+  assert(strcmp(bf.ctx.span_id, "bbbbbbbbbbbbbbbb") == 0);
+  finish_poll((word)blocking_task, &bf);
+  drop_task((word)blocking_task);
+
+  /* If a non-task malloc() is freed before address reuse, clear_spawn_hint prevents any false link. */
+  word freed_addr[4] = {0, 0, (word)vtable_b, 0};
+  record_spawn_hint((word)freed_addr, &parent);
+  clear_spawn_hint((word)freed_addr);
+  struct frame nf = poll_frame((word)freed_addr, &nf);
+  assert(nf.ctx.valid == 0);
+  finish_poll((word)freed_addr, &nf);
+  drop_task((word)freed_addr);
+
+  /* 7. Profile marker & negative waker check */
   const char good[] = "tokio-1.43.0/src/runtime/task/harness.rs";
   const char bad[] = "smol-2.0.2/src/lib.rs";
   assert(has_tokio_markers(good, sizeof(good)) == 1);
