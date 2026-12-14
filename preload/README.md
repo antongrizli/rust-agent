@@ -474,3 +474,11 @@ Forwarded и X-Forwarded-Proto сами по себе не меняют схем
 ключи ролей содержат точку). Для TLS 1.3 в специальной сборке с динамической
 libssl смотрите `openssl_alpn` внутри соответствующей роли. Эти данные
 описывают протокол соединения. [Проверки прямого TLS и границы точности](../experiments/tls/README.md).
+
+## События Tower при прямом HTTPS
+
+Если приложение уже выдаёт JSON-события Tower TraceLayer, отдельный
+[адаптер tower-events](../tower-events/README.md) формирует span HTTP/1.1
+и HTTP/2 из этих записей. [Стенд](../experiments/http-events/README.md)
+проверяет режимы с событиями и без них. Сам LD_PRELOAD не добавляет
+TraceLayer в готовое приложение.

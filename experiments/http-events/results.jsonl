@@ -1,0 +1,96 @@
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "subscriber", "preload": "none", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {"hyper_util": 130, "reqwest": 25}, "mode": "subscriber", "preload": "none", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "subscriber", "preload": "registry", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {"hyper_util": 130, "reqwest": 25}, "mode": "subscriber", "preload": "registry", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "subscriber", "preload": "agent", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {"hyper_util": 132, "reqwest": 25}, "mode": "subscriber", "preload": "agent", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"hyper_util": 132, "reqwest": 25, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"hyper_util": 132, "reqwest": 25, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"hyper_util": 124, "reqwest": 25, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"hyper_util": 128, "reqwest": 25, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"hyper_util": 132, "reqwest": 25, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"hyper_util": 124, "reqwest": 25, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {"h2": 706}, "mode": "subscriber", "preload": "none", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {"h2": 582, "hyper_util": 32, "reqwest": 14}, "mode": "subscriber", "preload": "none", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {"h2": 700}, "mode": "subscriber", "preload": "registry", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {"h2": 577, "hyper_util": 32, "reqwest": 14}, "mode": "subscriber", "preload": "registry", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 0, "events": {"h2": 732}, "mode": "subscriber", "preload": "agent", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "http-events", "complete": 0, "events": {"h2": 607, "hyper_util": 32, "reqwest": 14}, "mode": "subscriber", "preload": "agent", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"h2": 730, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"h2": 578, "hyper_util": 32, "reqwest": 14, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"h2": 725, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"h2": 597, "hyper_util": 32, "reqwest": 14, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"h2": 740, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"h2": 612, "hyper_util": 32, "reqwest": 14, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"h2": 763, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"h2": 626, "hyper_util": 32, "reqwest": 14, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"h2": 752, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"h2": 632, "hyper_util": 32, "reqwest": 14, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "http-events", "complete": 13, "events": {"h2": 717, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "http-events", "complete": 13, "events": {"h2": 588, "hyper_util": 32, "reqwest": 14, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {"hyper": 268, "runtime": 65, "tokio": 132}, "mode": "subscriber", "preload": "none", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {"hyper": 250, "hyper_util": 125, "reqwest": 25, "runtime": 171, "tokio": 337}, "mode": "subscriber", "preload": "none", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {"hyper": 268, "runtime": 65, "tokio": 132}, "mode": "subscriber", "preload": "registry", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {"hyper": 252, "hyper_util": 131, "reqwest": 25, "runtime": 169, "tokio": 343}, "mode": "subscriber", "preload": "registry", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {"hyper": 252, "runtime": 65, "tokio": 132}, "mode": "subscriber", "preload": "agent", "protocol": "h1", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {"hyper": 214, "hyper_util": 132, "reqwest": 25, "runtime": 170, "tokio": 343}, "mode": "subscriber", "preload": "agent", "protocol": "h1", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 248, "runtime": 65, "tokio": 132, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 201, "hyper_util": 130, "reqwest": 25, "runtime": 170, "tokio": 341, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 264, "runtime": 65, "tokio": 132, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 243, "hyper_util": 124, "reqwest": 25, "runtime": 170, "tokio": 341, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 268, "runtime": 65, "tokio": 122, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 252, "hyper_util": 131, "reqwest": 25, "runtime": 170, "tokio": 345, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 268, "runtime": 65, "tokio": 132, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 253, "hyper_util": 133, "reqwest": 25, "runtime": 169, "tokio": 343, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 252, "runtime": 65, "tokio": 132, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 212, "hyper_util": 128, "reqwest": 25, "runtime": 169, "tokio": 343, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 250, "runtime": 65, "tokio": 130, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h1", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"hyper": 208, "hyper_util": 128, "reqwest": 25, "runtime": 169, "tokio": 341, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h1", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "none", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "registry", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {}, "mode": "silent", "preload": "agent", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {"h2": 732, "hyper": 23, "runtime": 65, "tokio": 150}, "mode": "subscriber", "preload": "none", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {"h2": 578, "hyper": 2, "hyper_util": 33, "reqwest": 14, "runtime": 98, "tokio": 155}, "mode": "subscriber", "preload": "none", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {"h2": 746, "hyper": 23, "runtime": 65, "tokio": 150}, "mode": "subscriber", "preload": "registry", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {"h2": 588, "hyper": 3, "hyper_util": 33, "reqwest": 14, "runtime": 98, "tokio": 159}, "mode": "subscriber", "preload": "registry", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 0, "events": {"h2": 734, "hyper": 23, "runtime": 65, "tokio": 142}, "mode": "subscriber", "preload": "agent", "protocol": "h2", "records": 0, "role": "server"}
+{"build": "runtime-trace", "complete": 0, "events": {"h2": 582, "hyper": 2, "hyper_util": 32, "reqwest": 14, "runtime": 98, "tokio": 151}, "mode": "subscriber", "preload": "agent", "protocol": "h2", "records": 0, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 718, "hyper": 23, "runtime": 65, "tokio": 144, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 587, "hyper": 2, "hyper_util": 33, "reqwest": 14, "runtime": 98, "tokio": 165, "tower_http": 31}, "mode": "tower", "preload": "none", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 734, "hyper": 23, "runtime": 65, "tokio": 148, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 589, "hyper": 2, "hyper_util": 32, "reqwest": 14, "runtime": 98, "tokio": 155, "tower_http": 31}, "mode": "tower", "preload": "registry", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 730, "hyper": 21, "runtime": 65, "tokio": 144, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 572, "hyper": 2, "hyper_util": 32, "reqwest": 14, "runtime": 98, "tokio": 157, "tower_http": 31}, "mode": "tower", "preload": "agent", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 742, "hyper": 23, "runtime": 65, "tokio": 152, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 577, "hyper": 2, "hyper_util": 33, "reqwest": 14, "runtime": 98, "tokio": 159, "tower_http": 31}, "mode": "w3c", "preload": "none", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 763, "hyper": 23, "runtime": 65, "tokio": 158, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 599, "hyper": 2, "hyper_util": 32, "reqwest": 14, "runtime": 98, "tokio": 177, "tower_http": 31}, "mode": "w3c", "preload": "registry", "protocol": "h2", "records": 13, "role": "client"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 740, "hyper": 21, "runtime": 65, "tokio": 144, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h2", "records": 13, "role": "server"}
+{"build": "runtime-trace", "complete": 13, "events": {"h2": 588, "hyper": 2, "hyper_util": 32, "reqwest": 14, "runtime": 98, "tokio": 161, "tower_http": 31}, "mode": "w3c", "preload": "agent", "protocol": "h2", "records": 13, "role": "client"}

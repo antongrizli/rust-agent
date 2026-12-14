@@ -1,0 +1,21 @@
+[package]
+name = "http-events-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = "=0.8.9"
+hyper = { version = "=1.13.1", features = ["server","http1","http2"] }
+hyper-util = { version = "=0.1.22", features = ["server-auto","tokio","service"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider","http2"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring","std","tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
+tokio = { version = "=1.54.2", features = ["macros","rt-multi-thread","net","time"] }
+tower = { version = "=0.5.3", features = ["util"] }
+tower-http = { version = "=0.6.11", features = ["trace"] }
+tracing = {version = "0.1", default-features = false, features = ["std"]}
+tracing-subscriber = { version = "0.3", features = ["json"] }
+
+[features]
+runtime-trace = ["hyper/tracing", "tokio/tracing"]
