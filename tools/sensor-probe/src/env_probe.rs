@@ -143,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux /proc/<pid>/maps")]
     fn own_process_is_readable() {
         let p = process(std::process::id());
         assert!(!p.maps_libs.is_empty());

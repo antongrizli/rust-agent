@@ -1,9 +1,11 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
-use crate::{http1, http2, mysql, nats, postgres, redis};
+use crate::decoders::tokio_events::{self, TokioCorrelator};
+use crate::{amqp, http1, http2, kafka, mysql, nats, postgres, redis};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 const MAX_PENDING: usize = 4096;
 const MAX_CONNS: usize = 1024;
@@ -17,8 +19,10 @@ struct Pending {
     method: String,
     path: String,
     proto: &'static str,
+    conn_fd: Option<i32>,
     ctx: Option<(String, String, u8)>,
     parent_ctx: Option<(String, String, u8)>,
+    assigned_server_ctx: Option<(String, String, Option<String>, u8)>,
 }
 
 fn grpc_status_name(code: u16) -> &'static str {
@@ -68,6 +72,10 @@ pub struct LiveDecoder {
     mysql: mysql::MysqlDecoder,
     nats_enabled: bool,
     nats: nats::NatsDecoder,
+    kafka_enabled: bool,
+    kafka: kafka::KafkaDecoder,
+    rabbitmq_enabled: bool,
+    amqp: amqp::AmqpDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_by_conn: HashMap<(bool, String), Pending>,
@@ -80,6 +88,7 @@ pub struct LiveDecoder {
     last_ts: u64,
     crash_signal: Option<i32>,
     rnd_seq: u64,
+    tokio_corr: Option<Arc<Mutex<TokioCorrelator>>>,
 }
 
 impl LiveDecoder {
@@ -89,6 +98,8 @@ impl LiveDecoder {
         let redis = redis::RedisDecoder::new(service.clone(), source.clone());
         let mysql = mysql::MysqlDecoder::new(service.clone(), source.clone());
         let nats = nats::NatsDecoder::new(service.clone(), source.clone());
+        let kafka = kafka::KafkaDecoder::new(service.clone(), source.clone());
+        let amqp = amqp::AmqpDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -104,6 +115,10 @@ impl LiveDecoder {
             mysql,
             nats_enabled: true,
             nats,
+            kafka_enabled: true,
+            kafka,
+            rabbitmq_enabled: true,
+            amqp,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_by_conn: HashMap::new(),
@@ -116,6 +131,7 @@ impl LiveDecoder {
             last_ts: 0,
             crash_signal: None,
             rnd_seq: 0,
+            tokio_corr: None,
         }
     }
 
@@ -151,6 +167,22 @@ impl LiveDecoder {
         self
     }
 
+    pub fn with_kafka(mut self, enabled: bool) -> Self {
+        self.kafka_enabled = enabled;
+        self
+    }
+
+    pub fn with_rabbitmq(mut self, enabled: bool) -> Self {
+        self.rabbitmq_enabled = enabled;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_tokio_correlator(mut self, corr: Arc<Mutex<TokioCorrelator>>) -> Self {
+        self.tokio_corr = Some(corr);
+        self
+    }
+
     pub fn crash_signal(&self) -> Option<i32> {
         self.crash_signal
     }
@@ -182,14 +214,25 @@ impl LiveDecoder {
         crash_sig: Option<&str>,
     ) -> SpanRecord {
         let ctx = if self.traceparent_extract { &p.ctx } else { &None };
-        let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, &p.parent_ctx, p.is_server) {
-            (Some((t, s, f)), _, true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
-            (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => {
-                (t.clone(), s.clone(), Some(ps.clone()), *f)
+        let resolved_parent = if p.is_server || p.parent_ctx.is_some() {
+            p.parent_ctx.clone()
+        } else if let (Some(corr), Some(fd)) = (&self.tokio_corr, p.conn_fd) {
+            corr.lock().ok().and_then(|mut c| c.resolve_client(fd, &p.path))
+        } else {
+            None
+        };
+        let (trace_id, span_id, parent_span_id, trace_flags) = if let Some(pre) = p.assigned_server_ctx {
+            pre
+        } else {
+            match (ctx, &resolved_parent, p.is_server) {
+                (Some((t, s, f)), _, true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
+                (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => {
+                    (t.clone(), s.clone(), Some(ps.clone()), *f)
+                }
+                (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
+                (None, Some((pt, ps, pf)), false) => (pt.clone(), self.next_id(8), Some(ps.clone()), *pf),
+                (None, _, _) => (self.next_id(16), self.next_id(8), None, 1),
             }
-            (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
-            (None, Some((pt, ps, pf)), false) => (pt.clone(), self.next_id(8), Some(ps.clone()), *pf),
-            (None, _, _) => (self.next_id(16), self.next_id(8), None, 1),
         };
         let mut attributes = BTreeMap::new();
         attributes.insert("agent.https.source".into(), json!(self.source));
@@ -264,6 +307,46 @@ impl LiveDecoder {
             if (is_server && !self.http_server) || (!is_server && !self.http_client) {
                 return;
             }
+            let conn_fd = tokio_events::parse_conn_fd(&l.conn);
+            let ctx = http1::traceparent(&l.payload);
+            let mut parent_ctx = if is_server { None } else { l.parent_ctx.clone() };
+            let mut assigned_server_ctx = if is_server
+                && let Some((in_t, in_s, in_f)) = &l.parent_ctx
+            {
+                if self.traceparent_extract
+                    && let Some((wt, ws, wf)) = &ctx
+                {
+                    Some((wt.clone(), in_s.clone(), Some(ws.clone()), *wf))
+                } else {
+                    Some((in_t.clone(), in_s.clone(), None, *in_f))
+                }
+            } else {
+                None
+            };
+            if let Some(corr) = self.tokio_corr.clone() {
+                if is_server {
+                    let pre = assigned_server_ctx.clone().unwrap_or_else(|| {
+                        if self.traceparent_extract
+                            && let Some((t, s, f)) = &ctx
+                        {
+                            (t.clone(), self.next_id(8), Some(s.clone()), *f)
+                        } else {
+                            (self.next_id(16), self.next_id(8), None, 1)
+                        }
+                    });
+                    if let Some(fd) = conn_fd
+                        && let Ok(mut c) = corr.lock()
+                    {
+                        c.register_server(fd, &path, (pre.0.clone(), pre.1.clone(), pre.3));
+                    }
+                    assigned_server_ctx = Some(pre);
+                } else if parent_ctx.is_none()
+                    && let Some(fd) = conn_fd
+                    && let Ok(mut c) = corr.lock()
+                {
+                    parent_ctx = c.resolve_client(fd, &path);
+                }
+            }
             let item = Pending {
                 is_server,
                 is_grpc: false,
@@ -273,8 +356,10 @@ impl LiveDecoder {
                 method,
                 path,
                 proto: "1.1",
-                ctx: http1::traceparent(&l.payload),
-                parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
+                conn_fd,
+                ctx,
+                parent_ctx,
+                assigned_server_ctx,
             };
             if self.fifo_h1 {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
@@ -287,6 +372,23 @@ impl LiveDecoder {
                     self.h1_by_conn.clear();
                 }
                 self.h1_by_conn.insert((is_server, l.conn.clone()), item);
+            }
+        } else if l.dir == 'R'
+            && let Some((wt, ws, wf)) = http1::traceparent(&l.payload)
+        {
+            // Continuation read of split HTTP/1.1 request headers (e.g. hyper auto::Builder 24B peek).
+            let target = if self.fifo_h1 {
+                self.h1_fifo_srv.back_mut()
+            } else {
+                self.h1_by_conn.get_mut(&(true, l.conn.clone()))
+            };
+            if let Some(p) = target
+                && p.ctx.is_none()
+            {
+                p.ctx = Some((wt.clone(), ws.clone(), wf));
+                if let Some((_, in_s, _, _)) = &p.assigned_server_ctx {
+                    p.assigned_server_ctx = Some((wt, in_s.clone(), Some(ws), wf));
+                }
             }
         } else if let Some(code) = http1::status(&l.payload) {
             let is_server = l.dir == 'W';
@@ -371,6 +473,19 @@ impl LiveDecoder {
                     if self.h2_pending.len() >= MAX_PENDING {
                         self.h2_pending.clear();
                     }
+                    let assigned_server_ctx = if is_server
+                        && let Some((in_t, in_s, in_f)) = &l.parent_ctx
+                    {
+                        if self.traceparent_extract
+                            && let Some((wt, ws, wf)) = &ctx
+                        {
+                            Some((wt.clone(), in_s.clone(), Some(ws.clone()), *wf))
+                        } else {
+                            Some((in_t.clone(), in_s.clone(), None, *in_f))
+                        }
+                    } else {
+                        None
+                    };
                     self.h2_pending.insert(
                         (is_server, stream_id),
                         Pending {
@@ -382,8 +497,10 @@ impl LiveDecoder {
                             method,
                             path,
                             proto: "2",
+                            conn_fd: tokio_events::parse_conn_fd(&l.conn),
                             ctx,
                             parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
+                            assigned_server_ctx,
                         },
                     );
                 }
@@ -426,7 +543,13 @@ impl LiveDecoder {
             self.process_h1(&line, out);
             self.process_h2(&line, out);
         }
-        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.nats_enabled {
+        if self.postgres_enabled
+            || self.redis_enabled
+            || self.mysql_enabled
+            || self.nats_enabled
+            || self.kafka_enabled
+            || self.rabbitmq_enabled
+        {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
                 rnd_seq = rnd_seq.wrapping_add(1);
@@ -451,6 +574,12 @@ impl LiveDecoder {
             }
             if self.nats_enabled {
                 self.nats.process(&line, out, &mut next_id);
+            }
+            if self.kafka_enabled {
+                self.kafka.process(&line, out, &mut next_id);
+            }
+            if self.rabbitmq_enabled {
+                self.amqp.process(&line, out, &mut next_id);
             }
             self.rnd_seq = rnd_seq;
         }
@@ -787,5 +916,102 @@ mod tests {
         assert_eq!(err.attributes["error.type"], "UNAVAILABLE");
         assert_eq!(err.parent_span_id.as_deref(), Some(srv_span));
         assert_eq!(dec.pending_count(), 0);
+    }
+
+    #[test]
+    fn correlates_http1_client_to_server_via_tke1_binary_stream() {
+        let corr = Arc::new(Mutex::new(TokioCorrelator::new()));
+        let mut dec = LiveDecoder::new_auto("svc-a".into(), "preload_plain".into(), false)
+            .with_tokio_correlator(corr.clone());
+
+        // 1. Server receives GET /a/42 on fd:7 BEFORE TKE1 in arrives (out-of-order).
+        let mut spans = vec![];
+        spans.extend(dec.push_line(10, "R 10 1 fd:7 30 GET /a/42 HTTP/1.1\\r\\n\\r\\n"));
+
+        // 2. Client sends GET /b/42 on fd:9 BEFORE TKE1 out arrives (out-of-order).
+        spans.extend(dec.push_line(20, "W 20 2 fd:9 30 GET /b/42 HTTP/1.1\\r\\n\\r\\n"));
+
+        // 3. Binary TKE1 stream delivers `in` (root=77) and `out` (parent=77), plus unlinked `out` (parent=0).
+        let wire = [
+            tokio_events::tests::encode_tke1(true, 77, 0, 0x100, 7, 0, "/a/42", "server"),
+            tokio_events::tests::encode_tke1(false, 0, 77, 0x200, 9, 0, "/b/42", "wake"),
+            tokio_events::tests::encode_tke1(false, 0, 0, 0x300, 11, 0, "/b/99", "none"),
+        ]
+        .concat();
+        let mut slice = wire.as_slice();
+        while let Some(ev) = tokio_events::read_event(&mut slice).unwrap() {
+            corr.lock().unwrap().push_event(&ev);
+        }
+
+        // 4. Client /b/42 finishes BEFORE server /a/42 finishes (normal gateway A -> B flow).
+        spans.extend(dec.push_line(30, "R 30 2 fd:9 17 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+        spans.extend(dec.push_line(40, "W 40 1 fd:7 17 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+
+        // 5. Independent background client /b/99 on fd:11 must stay unlinked.
+        spans.extend(dec.push_line(50, "W 50 3 fd:11 30 GET /b/99 HTTP/1.1\\r\\n\\r\\n"));
+        spans.extend(dec.push_line(60, "R 60 3 fd:11 17 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 3);
+        let srv = spans.iter().find(|s| s.kind == "SERVER").unwrap();
+        let linked = spans
+            .iter()
+            .find(|s| s.kind == "CLIENT" && s.attributes["url.path"] == "/b/42")
+            .unwrap();
+        let bg = spans
+            .iter()
+            .find(|s| s.kind == "CLIENT" && s.attributes["url.path"] == "/b/99")
+            .unwrap();
+
+        assert_eq!(linked.trace_id, srv.trace_id);
+        assert_eq!(linked.parent_span_id.as_deref(), Some(srv.span_id.as_str()));
+        assert_eq!(bg.parent_span_id, None);
+        assert_ne!(bg.trace_id, srv.trace_id);
+    }
+
+    #[test]
+    fn server_adopts_in_process_span_id_and_links_db_and_broker_children() {
+        let mut dec = LiveDecoder::new_auto("orders-api".into(), "preload_plain".into(), false);
+        let trace1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let srv1 = "1111111111111111";
+        let tag1 = format!("7@{trace1}-{srv1}-01");
+
+        // 1. Incoming SERVER without remote traceparent, stamped in-process by libtls_preload + libtokio_corr.
+        let mut spans = vec![];
+        spans.extend(dec.push_line(10, &format!("R 10 {tag1} 0x100000004 32 GET /orders HTTP/1.1\\r\\n\\r\\n")));
+        // Outgoing Redis GET inside the same Tokio task carries the exact same tag1.
+        spans.extend(dec.push_line(15, &format!("W 15 {tag1} 0x100000005 23 *2\\r\\n$3\\r\\nGET\\r\\n$3\\r\\nfoo\\r\\n")));
+        spans.extend(dec.push_line(20, "R 20 7 0x100000005 8 $2\\r\\nok\\r\\n"));
+        // Outgoing NATS PUB inside the same Tokio task carries tag1.
+        spans.extend(dec.push_line(25, &format!("W 25 {tag1} 0x100000006 20 PUB orders 2\\r\\nok\\r\\n")));
+        spans.extend(dec.push_line(30, "W 30 7 0x100000004 17 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+
+        // 2. Incoming SERVER WITH remote traceparent AND in-process server_span_id.
+        let trace2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let remote_parent = "2222222222222222";
+        let srv2 = "3333333333333333";
+        let tag2 = format!("8@{trace2}-{srv2}-01");
+        let req2 = format!(
+            "GET /checkout HTTP/1.1\\r\\ntraceparent: 00-{trace2}-{remote_parent}-01\\r\\n\\r\\n"
+        );
+        spans.extend(dec.push_line(40, &format!("R 40 {tag2} 0x100000007 {} {req2}", req2.len())));
+        spans.extend(dec.push_line(50, "W 50 8 0x100000007 17 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+        spans.extend(dec.finish());
+
+        let s1 = spans.iter().find(|s| s.kind == "SERVER" && s.attributes["url.path"] == "/orders").unwrap();
+        let redis = spans.iter().find(|s| s.attributes.get("db.system").and_then(|v| v.as_str()) == Some("redis")).unwrap();
+        let nats = spans.iter().find(|s| s.attributes.get("messaging.system").and_then(|v| v.as_str()) == Some("nats")).unwrap();
+        assert_eq!(s1.trace_id, trace1);
+        assert_eq!(s1.span_id, srv1);
+        assert_eq!(s1.parent_span_id, None);
+        assert_eq!(redis.trace_id, trace1);
+        assert_eq!(redis.parent_span_id.as_deref(), Some(srv1));
+        assert_eq!(nats.trace_id, trace1);
+        assert_eq!(nats.parent_span_id.as_deref(), Some(srv1));
+
+        let s2 = spans.iter().find(|s| s.kind == "SERVER" && s.attributes["url.path"] == "/checkout").unwrap();
+        assert_eq!(s2.trace_id, trace2);
+        assert_eq!(s2.span_id, srv2);
+        assert_eq!(s2.parent_span_id.as_deref(), Some(remote_parent));
     }
 }

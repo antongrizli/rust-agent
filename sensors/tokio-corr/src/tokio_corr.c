@@ -1,0 +1,319 @@
+/*
+ * libtokio_corr.so — Zero-code Tokio async task correlation sensor (Approach C).
+ *
+ * Patches validated Tokio Vtable::poll (Stage 1) and optional Hyper RawWakerVTable
+ * (Stage 2) in PT_GNU_RELRO, then pushes active W3C trace context into
+ * libtls_preload.so via its C ABI (rust_agent_set_context / rust_agent_clear_context).
+ *
+ * Fail-safe: if Tokio markers or poll instruction signatures do not match,
+ * zero pages are modified and active_mask stays 0.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "profile.h"
+
+struct task_ctx {
+  uint8_t valid; /* 0 = empty, 1 = valid, 2 = conflict */
+  uint8_t flags;
+  char trace_id[33];
+  char span_id[17];
+};
+
+typedef void (*poll_fn)(word *);
+static struct {
+  word *table;
+  poll_fn poll;
+} hooks[256];
+static unsigned hook_count;
+static int active_mask; /* 0 = off, 1 = Vtable, 3 = Vtable + Hyper Waker */
+
+static __thread struct frame {
+  word task;
+  struct task_ctx ctx;
+  struct task_ctx dispatched;
+} current;
+
+static pthread_mutex_t stripes[256] = {[0 ... 255] = PTHREAD_MUTEX_INITIALIZER};
+static pthread_mutex_t *stripe(word p) {
+  return &stripes[((p >> 7) * 11400714819323198485ull) >> 56];
+}
+
+static struct entry {
+  word key;
+  struct task_ctx ctx;
+  struct task_ctx source;
+  int notified;
+  const void *poll_owner;
+} tasks[16384][4];
+
+static struct entry *slot(word p) {
+  struct entry *bucket = tasks[((p >> 7) * 11400714819323198485ull) >> 50];
+  for (int i = 0; i < 4; i++)
+    if (bucket[i].key == p || !bucket[i].key)
+      return &bucket[i];
+  return bucket;
+}
+
+static void put_task(word p, const struct task_ctx *ctx) {
+  pthread_mutex_lock(stripe(p));
+  struct entry *e = slot(p);
+  *e = (struct entry){.key = p, .ctx = *ctx};
+  pthread_mutex_unlock(stripe(p));
+}
+
+/* Lazy C ABI bridge to libtls_preload.so (independent of .init_array order). */
+typedef void (*set_ctx_fn)(const char *, const char *, uint8_t);
+typedef void (*clear_ctx_fn)(void);
+typedef int (*get_ctx_fn)(char *, char *, uint8_t *);
+
+static set_ctx_fn tls_set_ctx;
+static clear_ctx_fn tls_clear_ctx;
+static get_ctx_fn tls_get_ctx;
+static pthread_once_t bridge_once = PTHREAD_ONCE_INIT;
+
+static void resolve_bridge(void) {
+  tls_set_ctx = (set_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_set_context");
+  tls_clear_ctx = (clear_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_clear_context");
+  tls_get_ctx = (get_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_get_context");
+}
+
+static inline void apply_tls_ctx(const struct task_ctx *c) {
+  pthread_once(&bridge_once, resolve_bridge);
+  if (c && c->valid == 1) {
+    if (tls_set_ctx)
+      tls_set_ctx(c->trace_id, c->span_id, c->flags);
+  } else {
+    if (tls_clear_ctx)
+      tls_clear_ctx();
+  }
+}
+
+#include "waker.h"
+
+static struct frame poll_frame(word p, const void *owner_token) {
+  pthread_mutex_lock(stripe(p));
+  struct entry *e = slot(p);
+  struct frame result = {.task = p};
+  if (e->key == p) {
+    e->poll_owner = owner_token;
+    result.ctx = e->ctx;
+    result.dispatched = e->source;
+    e->source.valid = 0;
+    e->notified = 0;
+  } else {
+    /* Lazy registration for tasks allocated via non-glibc allocators (jemalloc/mimalloc). */
+    *e = (struct entry){.key = p, .poll_owner = owner_token};
+  }
+  pthread_mutex_unlock(stripe(p));
+  return result;
+}
+
+static void finish_poll(word p, const void *owner_token) {
+  pthread_mutex_lock(stripe(p));
+  struct entry *e = slot(p);
+  if (e->key == p && e->poll_owner == owner_token)
+    e->poll_owner = NULL;
+  pthread_mutex_unlock(stripe(p));
+}
+
+static void observed_poll(word *task) {
+  struct frame saved = current;
+  struct task_ctx prev_tls = {.valid = 0};
+  pthread_once(&bridge_once, resolve_bridge);
+  if (tls_get_ctx &&
+      tls_get_ctx(prev_tls.trace_id, prev_tls.span_id, &prev_tls.flags))
+    prev_tls.valid = 1;
+
+  word *v = (word *)task[2];
+  current = poll_frame((word)task, &saved);
+  apply_tls_ctx(&current.ctx);
+
+  for (unsigned i = 0; i < hook_count; i++) {
+    if (hooks[i].table == v) {
+      hooks[i].poll(task);
+      finish_poll(current.task, &saved);
+      current = saved;
+      apply_tls_ctx(&prev_tls);
+      return;
+    }
+  }
+  __builtin_trap();
+}
+
+/* Inherit active task context across tokio::spawn (glibc system allocator). */
+static int (*real_align)(void **, size_t, size_t);
+static pthread_once_t alloc_once = PTHREAD_ONCE_INIT;
+
+static void resolve_alloc(void) {
+  real_align = dlsym(RTLD_NEXT, "posix_memalign");
+}
+
+int posix_memalign(void **out, size_t align, size_t size) {
+  pthread_once(&alloc_once, resolve_alloc);
+  if (!real_align)
+    return ENOMEM;
+  int rc = real_align(out, align, size);
+  if (!rc && align == 128 && active_mask) {
+    struct task_ctx inherited = current.ctx;
+    if (inherited.valid != 1)
+      inherited.valid = 0;
+    put_task((word)*out, &inherited);
+  }
+  return rc;
+}
+
+/* ---------- Exported C ABI for libtls_preload.so ---------- */
+
+__attribute__((visibility("default"))) int
+rust_agent_tokio_corr_active(void) {
+  return active_mask;
+}
+
+__attribute__((visibility("default"))) int
+rust_agent_bind_task_context(const char *trace_id_hex, const char *span_id_hex,
+                             uint8_t flags) {
+  if (!active_mask || !current.task || !trace_id_hex || !span_id_hex)
+    return 0;
+  struct task_ctx c = {.valid = 1, .flags = flags & 0x01};
+  memcpy(c.trace_id, trace_id_hex, 32);
+  c.trace_id[32] = '\0';
+  memcpy(c.span_id, span_id_hex, 16);
+  c.span_id[16] = '\0';
+  current.ctx = c;
+  pthread_mutex_lock(stripe(current.task));
+  struct entry *e = slot(current.task);
+  if (e->key != current.task)
+    *e = (struct entry){.key = current.task, .ctx = c};
+  else
+    e->ctx = c;
+  pthread_mutex_unlock(stripe(current.task));
+  return 1;
+}
+
+__attribute__((visibility("default"))) int
+rust_agent_resolve_outgoing_context(char *trace_id_out, char *span_id_out,
+                                    uint8_t *flags_out) {
+  if (!active_mask || !current.task)
+    return 0;
+  struct task_ctx picked = {.valid = 0};
+  if (current.ctx.valid == 1) {
+    picked = current.ctx;
+  } else if (current.dispatched.valid == 1) {
+    /* One-shot consumption for Hyper pool driver wake hint. */
+    picked = current.dispatched;
+    current.dispatched.valid = 0;
+  } else {
+    current.dispatched.valid = 0;
+    return 0;
+  }
+  if (trace_id_out)
+    memcpy(trace_id_out, picked.trace_id, 33);
+  if (span_id_out)
+    memcpy(span_id_out, picked.span_id, 17);
+  if (flags_out)
+    *flags_out = picked.flags;
+  return 1;
+}
+
+#ifndef TOKIO_CORR_UNIT_TEST
+/* ---------- ELF PT_GNU_RELRO 2-stage validator & patcher ---------- */
+
+static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
+  (void)size;
+  (void)arg;
+  if (info->dlpi_name[0])
+    return 0;
+#if (!defined(__aarch64__) && !defined(__x86_64__)) || !defined(__linux__)
+  return 1;
+#endif
+  int has_tokio = 0;
+  enum tokio_shape shape = SHAPE_UNKNOWN;
+  word start = 0, end = 0, lo = 0, hi = 0;
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *ph = info->dlpi_phdr + i;
+    word base = info->dlpi_addr + ph->p_vaddr;
+    if (ph->p_type == PT_LOAD && (ph->p_flags & (PF_R | PF_W)) == PF_R) {
+      if (has_tokio_markers((const void *)base, ph->p_filesz))
+        has_tokio = 1;
+    }
+    if (ph->p_type == PT_LOAD && ph->p_flags == (PF_R | PF_X)) {
+      lo = base;
+      hi = base + ph->p_memsz;
+    }
+    if (ph->p_type == PT_GNU_RELRO) {
+      start = base;
+      end = base + ph->p_memsz;
+    }
+  }
+  if (!has_tokio || !start || !lo || start % sizeof(word))
+    return 1;
+
+  for (word *v = (word *)start; (word)(v + 10) <= end; v++) {
+    if (v[7] < 48 || v[7] > 1048576 || v[7] % 8 || v[8] != 32 || v[9] != 40)
+      continue;
+    int n = 0;
+    while (n < 7 && v[n] >= lo && v[n] < hi)
+      n++;
+    if (n != 7)
+      continue;
+    enum tokio_shape candidate = poll_shape(v[0], lo, hi);
+    if (!candidate || (shape && shape != candidate) || hook_count == 256) {
+      hook_count = 0;
+      return 1;
+    }
+    shape = candidate;
+    hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0]};
+  }
+  if (hook_count == 0)
+    return 1;
+
+  word relro_lo = start, relro_hi = end;
+  word page = (word)sysconf(_SC_PAGESIZE);
+  start &= ~(page - 1);
+  end &= ~(page - 1);
+  if (end <= start || (word)hooks[hook_count - 1].table >= end) {
+    hook_count = 0;
+    return 1;
+  }
+
+  /* Stage 2 (optional): Hyper / Tokio RawWakerVTable. */
+  text_lo = lo;
+  text_hi = hi;
+  word *waker = find_waker(relro_lo, relro_hi, lo, hi);
+  if (waker && (word)(waker + 4) > end)
+    waker = NULL;
+
+  if (mprotect((void *)start, end - start, PROT_READ | PROT_WRITE)) {
+    hook_count = 0;
+    return 1;
+  }
+  for (unsigned i = 0; i < hook_count; i++)
+    hooks[i].table[0] = (word)observed_poll;
+  active_mask = 1;
+  if (waker) {
+    wake_val = (void (*)(word *))waker[1];
+    waker[1] = (word)wrapped_val;
+    active_mask |= 2;
+  }
+  if (mprotect((void *)start, end - start, PROT_READ))
+    _exit(125);
+  return 1;
+}
+
+__attribute__((constructor)) static void tokio_corr_init(void) {
+  const char *disable = getenv("RUST_AGENT_DISABLE_TOKIO_CORR");
+  if (disable && disable[0] == '1')
+    return;
+  dl_iterate_phdr(scan, NULL);
+}
+#endif

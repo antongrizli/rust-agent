@@ -1,13 +1,10 @@
 mod config;
-mod http1;
-mod http2;
-mod mysql;
-mod nats;
-mod postgres;
-mod redis;
+mod decoders;
 mod sampler;
 mod strategy;
 mod stream;
+
+pub(crate) use decoders::{amqp, http1, http2, kafka, mysql, nats, postgres, redis};
 
 use config::{AgentConfig, ExporterKind};
 use serde_json::{Value, json};
@@ -59,7 +56,7 @@ fn usage() -> ExitCode {
         "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
          \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS]\n\
-         \x20      [--sampler KIND] [--sampler-arg RATIO] [--inject-w3c] -- <binary> [args...]"
+         \x20      [--sampler KIND] [--sampler-arg RATIO] [--inject-w3c] [--tokio-corr auto|on|off] -- <binary> [args...]"
     );
     ExitCode::from(2)
 }
@@ -80,6 +77,7 @@ fn parse() -> Result<Opts, String> {
     let mut cli_sampler: Option<SamplerKind> = None;
     let mut cli_sampler_arg: Option<f64> = None;
     let mut cli_inject_w3c = false;
+    let mut cli_tokio_corr: Option<String> = None;
     let mut cmd = vec![];
 
     let mut a = env::args().skip(1);
@@ -112,6 +110,13 @@ fn parse() -> Result<Opts, String> {
             }
             "--sampler-arg" => cli_sampler_arg = Some(a.next().ok_or("missing --sampler-arg")?.parse().map_err(|_| "invalid --sampler-arg")?),
             "--inject-w3c" => cli_inject_w3c = true,
+            "--tokio-corr" => {
+                let v = a.next().ok_or("missing --tokio-corr value")?;
+                if !matches!(v.as_str(), "auto" | "on" | "off") {
+                    return Err(format!("invalid --tokio-corr: {v}"));
+                }
+                cli_tokio_corr = Some(v);
+            }
             "--" => { cmd = a.collect(); break; }
             other => return Err(format!("unknown option: {other}")),
         }
@@ -138,6 +143,7 @@ fn parse() -> Result<Opts, String> {
     if let Some(v) = cli_sampler { cfg.sampler.kind = v; }
     if let Some(v) = cli_sampler_arg { cfg.sampler.ratio = v.clamp(0.0, 1.0); }
     if cli_inject_w3c { cfg.sensors.traceparent_inject = true; }
+    if let Some(v) = cli_tokio_corr { cfg.sensors.tokio_corr = v; }
     match role {
         Role::Server => cfg.sensors.http_client = false,
         Role::Client => cfg.sensors.http_server = false,
@@ -328,6 +334,7 @@ fn main() -> ExitCode {
     let preload_lib = env::var_os("RUST_AGENT_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("librust_agent_preload.so"));
     let openssl_lib = env::var_os("RUST_AGENT_OPENSSL_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libagent_openssl.so"));
     let tls_preload_lib = env::var_os("RUST_AGENT_TLS_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libtls_preload.so"));
+    let tokio_corr_lib = env::var_os("RUST_AGENT_TOKIO_CORR_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libtokio_corr.so"));
 
     let target = o.cmd[0].clone();
 
@@ -368,6 +375,8 @@ fn main() -> ExitCode {
         redis: sensors.redis && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         mysql: sensors.mysql && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         nats: sensors.nats && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        kafka: sensors.kafka && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        rabbitmq: sensors.rabbitmq && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         grpc: sensors.grpc && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
@@ -441,7 +450,7 @@ fn main() -> ExitCode {
             if !sensors.tls_openssl {
                 cmd.env("RUST_AGENT_DISABLE_OPENSSL", "1");
             }
-            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.grpc {
+            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.kafka && !sensors.rabbitmq && !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
             }
             if !sensors.postgres {
@@ -456,6 +465,12 @@ fn main() -> ExitCode {
             if !sensors.nats {
                 cmd.env("RUST_AGENT_DISABLE_NATS", "1");
             }
+            if !sensors.kafka {
+                cmd.env("RUST_AGENT_DISABLE_KAFKA", "1");
+            }
+            if !sensors.rabbitmq {
+                cmd.env("RUST_AGENT_DISABLE_RABBITMQ", "1");
+            }
             if !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_GRPC", "1");
             }
@@ -465,7 +480,7 @@ fn main() -> ExitCode {
             let b_tls = batcher.clone();
             let so_tls = sampled_out.clone();
             let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
-            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na) = (
+            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq) = (
                 sensors.http_server,
                 sensors.http_client,
                 sensors.traceparent_extract,
@@ -473,6 +488,8 @@ fn main() -> ExitCode {
                 sensors.redis,
                 sensors.mysql,
                 sensors.nats,
+                sensors.kafka,
+                sensors.rabbitmq,
             );
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
@@ -484,7 +501,9 @@ fn main() -> ExitCode {
                 .with_postgres(s_pg)
                 .with_redis(s_rd)
                 .with_mysql(s_my)
-                .with_nats(s_na);
+                .with_nats(s_na)
+                .with_kafka(s_kf)
+                .with_rabbitmq(s_rmq);
                 let mut count = 0usize;
                 let mut r = BufReader::new(rw_read);
                 let mut line = String::new();
@@ -517,13 +536,23 @@ fn main() -> ExitCode {
             notes.push("tls_fifo_setup_failed".into());
         }
     }
+    let has_tokio = marker("/src/runtime/task/harness.rs");
+    let use_tokio_corr = has(Strategy::PreloadTls)
+        && tokio_corr_lib.exists()
+        && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio));
+    let tls_owns_plain_http = has(Strategy::PreloadTls)
+        && (use_tokio_corr || env::var("RUST_AGENT_CAPTURE_PLAIN_HTTP").ok().as_deref() == Some("1"));
+    if use_tokio_corr {
+        preload_libs.push(tokio_corr_lib.display().to_string());
+        cmd.env("RUST_AGENT_CAPTURE_PLAIN_HTTP", "1");
+    }
         if has(Strategy::Preload) {
             let cfg_file = tmp.join("agent.json");
             let interval = if sensors.metrics && o.cfg.otlp.metrics_endpoint.is_some() { 1000 } else { 10000 };
             let conf = json!({"enabled": true, "service_name": svc_name,
                 "sensors": {
-                    "http_server": sensors.http_server,
-                    "http_client": sensors.http_client,
+                    "http_server": sensors.http_server && !tls_owns_plain_http,
+                    "http_client": sensors.http_client && !tls_owns_plain_http,
                     "tls": sensors.tls_openssl || sensors.tls_rustls
                 },
                 "runtime": {"metrics_interval_ms": interval, "shutdown_ms": 500}});
@@ -728,7 +757,9 @@ fn main() -> ExitCode {
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
-            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "grpc": sensors.grpc, "tower_events": sensors.tower_events,
+            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "grpc": sensors.grpc,
+            "tokio_corr": if use_tokio_corr { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
+            "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush
         },
         "sampler": {

@@ -12,6 +12,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <link.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,11 +38,16 @@ static int enable_postgres = 1;
 static int enable_redis = 1;
 static int enable_mysql = 1;
 static int enable_nats = 1;
+static int enable_kafka = 1;
+static int enable_rabbitmq = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
 static uint8_t h2c_fds[4096];
 static uint8_t mysql_fds[4096];
+static uint8_t kafka_fds[4096];
+static uint8_t amqp_fds[4096];
+static uint8_t http_hdr_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
 struct agent_tls_ctx {
@@ -124,10 +130,155 @@ static uint64_t now_mono_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+/* ---------- Lazy C ABI hooks into optional libtokio_corr.so ---------- */
+typedef int (*tokio_active_fn)(void);
+typedef int (*tokio_bind_fn)(const char *, const char *, uint8_t);
+typedef int (*tokio_resolve_fn)(char *, char *, uint8_t *);
+
+static tokio_active_fn tokio_active;
+static tokio_bind_fn tokio_bind;
+static tokio_resolve_fn tokio_resolve;
+static pthread_once_t tokio_bridge_once = PTHREAD_ONCE_INIT;
+
+static void resolve_tokio_bridge(void)
+{
+    tokio_active = (tokio_active_fn)dlsym(RTLD_DEFAULT, "rust_agent_tokio_corr_active");
+    tokio_bind = (tokio_bind_fn)dlsym(RTLD_DEFAULT, "rust_agent_bind_task_context");
+    tokio_resolve = (tokio_resolve_fn)dlsym(RTLD_DEFAULT, "rust_agent_resolve_outgoing_context");
+}
+
+static __thread uint64_t tls_rng_state[2];
+static __thread int tls_rng_seeded;
+
+static uint64_t fast_rand64(void)
+{
+    if (!tls_rng_seeded) {
+        tls_rng_seeded = 1;
+        uint64_t seed[2] = {0, 0};
+#ifdef SYS_getrandom
+        if (syscall(SYS_getrandom, seed, sizeof(seed), 0) != (ssize_t)sizeof(seed))
+#endif
+        {
+            seed[0] = now_mono_ns() ^ ((uint64_t)getpid() << 32) ^ (uint64_t)syscall(SYS_gettid);
+            seed[1] = (uintptr_t)&seed ^ 0x9e3779b97f4a7c15ULL;
+        }
+        tls_rng_state[0] = seed[0] | 1ULL;
+        tls_rng_state[1] = seed[1] | 1ULL;
+    }
+    /* xorshift128+ */
+    uint64_t s1 = tls_rng_state[0];
+    const uint64_t s0 = tls_rng_state[1];
+    tls_rng_state[0] = s0;
+    s1 ^= s1 << 23;
+    tls_rng_state[1] = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5);
+    return tls_rng_state[1] + s0;
+}
+
+static void fast_rand_hex(char *dst, size_t nbytes)
+{
+    static const char hex[] = "0123456789abcdef";
+    uint64_t v = fast_rand64();
+    for (size_t i = 0; i < nbytes; i++) {
+        if (i == 8)
+            v = fast_rand64();
+        uint8_t b = (uint8_t)((v >> ((i & 7) * 8)) & 0xff);
+        if (i == 0)
+            b |= 1;
+        dst[i * 2] = hex[b >> 4];
+        dst[i * 2 + 1] = hex[b & 0xf];
+    }
+    dst[nbytes * 2] = '\0';
+}
+
+static int is_hex_str(const uint8_t *p, size_t n)
+{
+    int any_nz = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok)
+            return 0;
+        if (c != '0')
+            any_nz = 1;
+    }
+    return any_nz;
+}
+
+static int parse_http1_traceparent(const uint8_t *buf, size_t len, char *tid_out, uint8_t *flags_out)
+{
+    size_t scan = len < 2048 ? len : 2048;
+    for (size_t i = 0; i + 66 <= scan; i++) {
+        size_t h;
+        if (i == 0) {
+            h = 0;
+        } else if (buf[i] == '\n') {
+            h = i + 1;
+        } else {
+            continue;
+        }
+        if (h + 12 >= scan)
+            break;
+        if (strncasecmp((const char *)(buf + h), "traceparent:", 12) != 0)
+            continue;
+        size_t v = h + 12;
+        while (v < scan && (buf[v] == ' ' || buf[v] == '\t'))
+            v++;
+        /* 00-<32hex>-<16hex>-<2hex> = 55 bytes */
+        if (v + 55 <= scan && buf[v] == '0' && buf[v + 1] == '0' && buf[v + 2] == '-' &&
+            buf[v + 35] == '-' && buf[v + 52] == '-' &&
+            is_hex_str(buf + v + 3, 32) && is_hex_str(buf + v + 36, 16)) {
+            for (size_t k = 0; k < 32; k++) {
+                uint8_t c = buf[v + 3 + k];
+                tid_out[k] = (c >= 'A' && c <= 'F') ? (char)(c + 32) : (char)c;
+            }
+            tid_out[32] = '\0';
+            uint8_t fl = (buf[v + 54] == '1' || buf[v + 54] == '3' || buf[v + 54] == '5' ||
+                          buf[v + 54] == '7' || buf[v + 54] == '9' || buf[v + 54] == 'b' ||
+                          buf[v + 54] == 'B' || buf[v + 54] == 'd' || buf[v + 54] == 'D' ||
+                          buf[v + 54] == 'f' || buf[v + 54] == 'F') ? 1 : 0;
+            *flags_out = fl;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_http1_request(const uint8_t *buf, size_t len);
+
 static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key)
 {
     if (out_fd < 0 || !buf || len == 0)
         return;
+    pthread_once(&tokio_bridge_once, resolve_tokio_bridge);
+    char one_tid[33], one_sid[17];
+    uint8_t one_flags = 1;
+    int use_one = 0;
+    if (dir == 'R' && tokio_active && tokio_bind && tokio_active() != 0) {
+        if (is_http1_request(buf, len)) {
+            char tid[33], sid[17];
+            uint8_t fl = 1;
+            if (!parse_http1_traceparent(buf, len, tid, &fl))
+                fast_rand_hex(tid, 16);
+            fast_rand_hex(sid, 8);
+            if (tokio_bind(tid, sid, fl)) {
+                rust_agent_set_context(tid, sid, fl);
+            }
+        } else if (tls_ctx.active) {
+            /* Continuation read of split HTTP/1.1 headers (e.g. hyper auto::Builder 24B peek). */
+            char tid[33];
+            uint8_t fl = 1;
+            if (parse_http1_traceparent(buf, len, tid, &fl)) {
+                char sid[17];
+                memcpy(sid, tls_ctx.span_id, 17);
+                if (tokio_bind(tid, sid, fl)) {
+                    rust_agent_set_context(tid, sid, fl);
+                }
+            }
+        }
+    } else if (dir == 'W' && !tls_ctx.active && tokio_resolve &&
+               tokio_resolve(one_tid, one_sid, &one_flags)) {
+        use_one = 1;
+    }
     size_t cap = len > CAP ? CAP : len;
     char line[CAP * 4 + 192];
     int pos;
@@ -136,6 +287,12 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
                        dir, (unsigned long long)now_mono_ns(),
                        (long)syscall(SYS_gettid),
                        tls_ctx.trace_id, tls_ctx.span_id, (unsigned)tls_ctx.flags,
+                       key, len);
+    } else if (use_one) {
+        pos = snprintf(line, sizeof(line), "%c %llu %ld@%s-%s-%02x %p %zu ",
+                       dir, (unsigned long long)now_mono_ns(),
+                       (long)syscall(SYS_gettid),
+                       one_tid, one_sid, (unsigned)one_flags,
                        key, len);
     } else {
         pos = snprintf(line, sizeof(line), "%c %llu %ld %p %zu ",
@@ -486,6 +643,56 @@ static int looks_like_nats(char dir, const uint8_t *buf, size_t len)
     return 0;
 }
 
+static int looks_like_amqp(char dir, const uint8_t *buf, size_t len)
+{
+    /* AMQP 0-9-1 protocol header */
+    if (len >= 8 && memcmp(buf, "AMQP\x00\x00\x09\x01", 8) == 0)
+        return 1;
+    /* Method frame (type 1): channel(2) + size(4) + class_id(2) + method_id(2) + ... + 0xCE */
+    if (len >= 12 && buf[0] == 1) {
+        uint32_t fsize = ((uint32_t)buf[3] << 24) | ((uint32_t)buf[4] << 16) |
+                         ((uint32_t)buf[5] << 8) | (uint32_t)buf[6];
+        uint16_t class_id = ((uint16_t)buf[7] << 8) | buf[8];
+        uint16_t method_id = ((uint16_t)buf[9] << 8) | buf[10];
+        if (fsize >= 4 && fsize <= 65536 && (7u + fsize + 1u) <= len && buf[7u + fsize] == 0xCE) {
+            if (class_id == 60 && ((dir == 'W' && method_id == 40) ||
+                                   (dir == 'R' && (method_id == 60 || method_id == 71))))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int looks_like_kafka_req(const uint8_t *buf, size_t len)
+{
+    /* Kafka request: size(4 BE) + api_key(2 BE) + api_ver(2 BE) + corr_id(4 BE) + client_id_len(2 BE) */
+    if (len < 14)
+        return 0;
+    uint32_t size = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
+                    ((uint32_t)buf[2] << 8) | (uint32_t)buf[3];
+    if (size < 10 || size > 16u * 1024u * 1024u)
+        return 0;
+    uint16_t api_key = ((uint16_t)buf[4] << 8) | buf[5];
+    uint16_t api_ver = ((uint16_t)buf[6] << 8) | buf[7];
+    int32_t corr_id = (int32_t)(((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) |
+                                ((uint32_t)buf[10] << 8) | (uint32_t)buf[11]);
+    int16_t cid_len = (int16_t)(((uint16_t)buf[12] << 8) | buf[13]);
+    if (corr_id < 0 || api_ver > 16)
+        return 0;
+    if (api_key != 0 && api_key != 1 && api_key != 3 && api_key != 18)
+        return 0;
+    if (cid_len == -1)
+        return 1;
+    if (cid_len < 0 || cid_len > 256 || (size_t)(14 + cid_len) > len)
+        return 0;
+    for (int i = 0; i < cid_len; i++) {
+        uint8_t c = buf[14 + i];
+        if (c < 0x20 || c > 0x7e)
+            return 0;
+    }
+    return 1;
+}
+
 static int looks_like_plain_http(const uint8_t *buf, size_t len)
 {
     if (is_http1_request(buf, len))
@@ -535,13 +742,41 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
-    int is_pg = !is_h2c && !is_mysql && enable_postgres && looks_like_pg_v3(buf, len);
-    int is_redis = !is_h2c && !is_mysql && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
-    int is_nats = !is_h2c && !is_mysql && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
-    int is_http = !is_h2c && !is_mysql && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len);
-    if (!is_h2c && !is_mysql && !is_pg && !is_redis && !is_nats && !is_http)
+    int is_amqp = 0;
+    if (!is_h2c && !is_mysql && enable_rabbitmq && fd < 4096) {
+        if (amqp_fds[fd]) {
+            is_amqp = 1;
+        } else if (looks_like_amqp(dir, buf, len) && is_tcp_socket(fd)) {
+            amqp_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
+    int is_kafka = 0;
+    if (!is_h2c && !is_mysql && !is_amqp && enable_kafka && fd < 4096) {
+        if (kafka_fds[fd]) {
+            is_kafka = 1;
+        } else if (dir == 'W' && looks_like_kafka_req(buf, len) && is_tcp_socket(fd)) {
+            kafka_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
+    int is_pg = !is_h2c && !is_mysql && !is_amqp && !is_kafka && enable_postgres && looks_like_pg_v3(buf, len);
+    int is_redis = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
+    int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
+    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && capture_plain_http
+                       && dir == 'R' && fd < 4096 && http_hdr_fds[fd];
+    int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
+    if (is_http && dir == 'R' && fd < 4096) {
+        if (is_http1_request(buf, len) && !memmem(buf, len, "\r\n\r\n", 4))
+            http_hdr_fds[fd] = 1;
+        else if (is_http_cont && memmem(buf, len, "\r\n\r\n", 4))
+            http_hdr_fds[fd] = 0;
+    }
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && !is_http)
         return;
-    if (!is_h2c && !is_mysql && !is_tcp_socket(fd))
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_tcp_socket(fd))
         return;
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
@@ -556,6 +791,9 @@ int close(int fd)
     if (fd >= 0 && fd < 4096) {
         h2c_fds[fd] = 0;
         mysql_fds[fd] = 0;
+        amqp_fds[fd] = 0;
+        kafka_fds[fd] = 0;
+        http_hdr_fds[fd] = 0;
     }
     return real_close ? real_close(fd) : -1;
 }
@@ -1179,6 +1417,12 @@ static void agent_tls_preload_init(void)
     const char *d_nats = getenv("RUST_AGENT_DISABLE_NATS");
     if (d_nats && d_nats[0] == '1')
         enable_nats = 0;
+    const char *d_kafka = getenv("RUST_AGENT_DISABLE_KAFKA");
+    if (d_kafka && d_kafka[0] == '1')
+        enable_kafka = 0;
+    const char *d_rabbitmq = getenv("RUST_AGENT_DISABLE_RABBITMQ");
+    if (d_rabbitmq && d_rabbitmq[0] == '1')
+        enable_rabbitmq = 0;
     const char *d_grpc = getenv("RUST_AGENT_DISABLE_GRPC");
     if (d_grpc && d_grpc[0] == '1')
         enable_h2c = 0;

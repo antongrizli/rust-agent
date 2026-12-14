@@ -30,7 +30,10 @@ pub struct SensorsConfig {
     pub redis: bool,
     pub mysql: bool,
     pub nats: bool,
+    pub kafka: bool,
+    pub rabbitmq: bool,
     pub grpc: bool,
+    pub tokio_corr: String,
     pub tower_events: bool,
     pub metrics: bool,
     pub crash_flush: bool,
@@ -52,7 +55,10 @@ impl Default for SensorsConfig {
             redis: true,
             mysql: true,
             nats: true,
+            kafka: true,
+            rabbitmq: true,
             grpc: true,
+            tokio_corr: "auto".into(),
             tower_events: true,
             metrics: true,
             crash_flush: true,
@@ -246,7 +252,14 @@ impl AgentConfig {
             if let Some(v) = s.get("redis").and_then(Value::as_bool) { self.sensors.redis = v; }
             if let Some(v) = s.get("mysql").and_then(Value::as_bool) { self.sensors.mysql = v; }
             if let Some(v) = s.get("nats").and_then(Value::as_bool) { self.sensors.nats = v; }
+            if let Some(v) = s.get("kafka").and_then(Value::as_bool) { self.sensors.kafka = v; }
+            if let Some(v) = s.get("rabbitmq").and_then(Value::as_bool) { self.sensors.rabbitmq = v; }
             if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
+            if let Some(v) = s.get("tokio_corr").and_then(Value::as_str)
+                && matches!(v, "auto" | "on" | "off")
+            {
+                self.sensors.tokio_corr = v.to_owned();
+            }
             if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
             if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
             if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }
@@ -415,6 +428,8 @@ mod tests {
                     "traceparent_extract": false,
                     "traceparent_inject": true,
                     "tls_openssl": false,
+                    "kafka": false,
+                    "rabbitmq": false,
                     "metrics": false,
                     "crash_flush": false
                 }
@@ -430,6 +445,8 @@ mod tests {
         assert!(!cfg.sensors.traceparent_extract);
         assert!(cfg.sensors.traceparent_inject);
         assert!(!cfg.sensors.tls_openssl);
+        assert!(!cfg.sensors.kafka);
+        assert!(!cfg.sensors.rabbitmq);
         assert!(!cfg.sensors.metrics);
         assert!(!cfg.sensors.crash_flush);
 

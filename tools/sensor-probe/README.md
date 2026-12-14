@@ -1,6 +1,6 @@
 # sensor-probe • выбор доступных сенсоров
 
-Только чтение. Linux, ELF64 little-endian. Сборка: `sh sensor-probe/build.sh`.
+Только чтение. Linux, ELF64 little-endian. Сборка: `sh tools/sensor-probe/build.sh`.
 
 ```sh
 target/linux-arm64/sensor-probe <binary> [--pid N] [--log-sample FILE] [--http-proxy] [--format json|text]
@@ -15,4 +15,4 @@ target/linux-arm64/sensor-probe <binary> [--pid N] [--log-sample FILE] [--http-p
 * Хост: `perf_event_paranoid`, `/sys/fs/bpf`, tracefs. Привилегии не повышаются.
 
 Результат: статусы сенсоров, `recommended_sensors`, `limitations`.
-Методика и матрица: [rust-runtime-probe](../experiments/rust-runtime-probe/README.md).
+Методика и матрица: [rust-runtime-probe](../../experiments/rust-runtime-probe/README.md).

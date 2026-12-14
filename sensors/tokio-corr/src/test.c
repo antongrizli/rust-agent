@@ -1,0 +1,144 @@
+/* Unit tests for libtokio_corr.so C ABI, nested poll restore, lazy registration, and one-shot Waker. */
+#define _GNU_SOURCE
+#define TOKIO_CORR_UNIT_TEST
+#include <assert.h>
+#include "tokio_corr.c"
+
+/* Stub libtls_preload.so C ABI symbols in the same process for unit testing. */
+static int stub_active;
+static uint8_t stub_flags;
+static char stub_tid[33];
+static char stub_sid[17];
+
+__attribute__((visibility("default"))) void
+rust_agent_set_context(const char *t, const char *s, uint8_t f) {
+  memcpy(stub_tid, t, 32);
+  stub_tid[32] = '\0';
+  memcpy(stub_sid, s, 16);
+  stub_sid[16] = '\0';
+  stub_flags = f;
+  stub_active = 1;
+}
+__attribute__((visibility("default"))) void rust_agent_clear_context(void) {
+  stub_active = 0;
+}
+__attribute__((visibility("default"))) int
+rust_agent_get_context(char *t, char *s, uint8_t *f) {
+  if (!stub_active)
+    return 0;
+  if (t) memcpy(t, stub_tid, 33);
+  if (s) memcpy(s, stub_sid, 17);
+  if (f) *f = stub_flags;
+  return 1;
+}
+
+static word fake_vtable[10];
+static word fake_task_a[4];
+static word fake_task_b[4];
+static int inner_poll_saw_ctx;
+
+static void inner_poll(word *task) {
+  (void)task;
+  /* During nested poll of unlinked task B, tls_ctx must be cleared (no leak from A!). */
+  inner_poll_saw_ctx = stub_active;
+}
+
+static void outer_poll(word *task) {
+  (void)task;
+  assert(rust_agent_bind_task_context("11111111111111111111111111111111",
+                                      "aaaaaaaaaaaaaaaa", 1) == 1);
+  rust_agent_set_context("11111111111111111111111111111111",
+                         "aaaaaaaaaaaaaaaa", 1);
+  /* Nested poll of a separate task B must not see A's context, and after returning A's context is restored. */
+  observed_poll(fake_task_b);
+  assert(inner_poll_saw_ctx == 0);
+  assert(stub_active == 1);
+  assert(strcmp(stub_sid, "aaaaaaaaaaaaaaaa") == 0);
+}
+
+static void second_poll(word *task) {
+  (void)task;
+  /* On a later poll of task A, observed_poll must automatically restore A's context into tls_ctx! */
+  assert(stub_active == 1);
+  assert(strcmp(stub_tid, "11111111111111111111111111111111") == 0);
+  assert(strcmp(stub_sid, "aaaaaaaaaaaaaaaa") == 0);
+}
+
+static void driver_poll(word *task) {
+  (void)task;
+  /* Driver task has no own ctx, only one-shot dispatched hint from Waker. */
+  assert(stub_active == 0);
+  char t[33], s[17];
+  uint8_t f = 0;
+  assert(rust_agent_resolve_outgoing_context(t, s, &f) == 1);
+  assert(strcmp(t, "11111111111111111111111111111111") == 0);
+  assert(strcmp(s, "aaaaaaaaaaaaaaaa") == 0);
+  assert(f == 1);
+  /* Second call in same poll must NOT reuse the consumed one-shot hint! */
+  assert(rust_agent_resolve_outgoing_context(t, s, &f) == 0);
+}
+
+int main(void) {
+  active_mask = 3;
+  fake_task_a[2] = (word)fake_vtable;
+  fake_task_b[2] = (word)fake_vtable;
+
+  /* 1. Lazy registration + nested poll save/restore */
+  hooks[0].table = fake_vtable;
+  hooks[0].poll = outer_poll;
+  hook_count = 1;
+  /* Temporarily point task B to a second vtable so outer_poll -> inner_poll works */
+  word vtable_b[10] = {0};
+  fake_task_b[2] = (word)vtable_b;
+  hooks[1].table = vtable_b;
+  hooks[1].poll = inner_poll;
+  hook_count = 2;
+
+  observed_poll(fake_task_a);
+  assert(stub_active == 0); /* Cleared after exiting outer_poll */
+
+  /* 2. Subsequent poll of task A restores context automatically */
+  hooks[0].poll = second_poll;
+  observed_poll(fake_task_a);
+  assert(stub_active == 0);
+
+  /* 3. Waker one-shot dispatch + conflict clearing */
+  word driver_task[4] = {0, 0, (word)vtable_b, 0};
+  struct task_ctx empty = {.valid = 0};
+  put_task((word)driver_task, &empty);
+  /* Simulate wake from task A */
+  current.task = (word)fake_task_a;
+  current.ctx.valid = 1;
+  current.ctx.flags = 1;
+  memcpy(current.ctx.trace_id, "11111111111111111111111111111111", 33);
+  memcpy(current.ctx.span_id, "aaaaaaaaaaaaaaaa", 17);
+  record_wake((word)driver_task);
+  current.task = 0;
+  current.ctx.valid = 0;
+
+  hooks[1].poll = driver_poll;
+  observed_poll(driver_task);
+
+  /* 4. Conflicting double wake before poll must resolve to 0 (no false links) */
+  current.task = (word)fake_task_a;
+  current.ctx.valid = 1;
+  record_wake((word)driver_task);
+  record_wake((word)driver_task);
+  current.task = 0;
+  current.ctx.valid = 0;
+  struct frame f = poll_frame((word)driver_task, &f);
+  assert(f.dispatched.valid == 2); /* conflict */
+  finish_poll((word)driver_task, &f);
+
+  /* 5. Profile marker & negative waker check */
+  const char good[] = "tokio-1.43.0/src/runtime/task/harness.rs";
+  const char bad[] = "smol-2.0.2/src/lib.rs";
+  assert(has_tokio_markers(good, sizeof(good)) == 1);
+  assert(has_tokio_markers(bad, sizeof(bad)) == 0);
+  word empty_relro[8] = {0};
+  assert(find_waker((word)empty_relro, (word)(empty_relro + 8), 0x1000, 0x2000) == NULL);
+  (void)wrapped_val;
+
+  printf("tokio_corr unit tests: ok\n");
+  return 0;
+}
