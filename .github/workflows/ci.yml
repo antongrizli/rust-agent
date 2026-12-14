@@ -1,0 +1,35 @@
+name: CI (Fast Build & Regression Tests)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  fast-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run C unit tests (tokio-corr & tls_rings)
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -pthread -o /tmp/test_tokio_corr
+          /tmp/test_tokio_corr
+          gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /tmp/test_rings
+          /tmp/test_rings
+
+      - name: Run Rust unit tests (span-export & agent-runner)
+        run: |
+          cargo test --manifest-path core/span-export/Cargo.toml --lib
+          cargo test --manifest-path core/agent-runner/Cargo.toml --release
+
+      - name: Build native sensors & agent-runner (x86_64)
+        run: |
+          mkdir -p target/linux-amd64
+          gcc -O2 -Wall -Wextra -Werror -shared -fPIC sensors/tokio-corr/src/tokio_corr.c -ldl -pthread -o target/linux-amd64/libtokio_corr.so
+          gcc -O2 -Wall -shared -fPIC sensors/tls-preload/src/tls_preload.c -ldl -o target/linux-amd64/libtls_preload.so
+          cargo build --manifest-path core/agent-runner/Cargo.toml --release
+          cp core/agent-runner/target/release/rust-agent-run target/linux-amd64/rust-agent-run

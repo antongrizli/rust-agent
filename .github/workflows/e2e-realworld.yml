@@ -1,0 +1,176 @@
+name: E2E Real-World Projects (Postgres + Redis + Kafka + Jaeger v2)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  e2e-realworld:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build rust-agent release bundle (amd64)
+        run: |
+          RUST_AGENT_ARCH=amd64 sh build-release.sh
+
+      - name: Start shared Postgres 16, Redis 7, Redpanda (Kafka), and Jaeger v2
+        run: |
+          docker network create rust-agent-real-e2e || true
+          docker run -d --name real-e2e-pg --network rust-agent-real-e2e \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_USER=postgres -e POSTGRES_DB=postgres \
+            postgres:16-alpine
+          docker run -d --name real-e2e-redis --network rust-agent-real-e2e redis:7-alpine
+          docker run -d --name redpanda --network rust-agent-real-e2e \
+            docker.redpanda.com/redpandadata/redpanda:v23.3.10 \
+            redpanda start --mode dev-container --smp 1 --memory 512M --reserve-memory 0M --overprovisioned \
+            --kafka-addr internal://0.0.0.0:9092 --advertise-kafka-addr internal://redpanda:9092
+          docker run -d --name rust-agent-jaeger --network rust-agent-real-e2e \
+            -p 16686:16686 -p 4318:4318 -p 4317:4317 \
+            jaegertracing/jaeger:latest
+          for i in $(seq 1 30); do
+            docker exec real-e2e-pg pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          for i in $(seq 1 30); do
+            docker exec redpanda rpk cluster info >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+
+      - name: "[1/4] E2E: Official vaultwarden/server:1.37.5 (Rocket + Diesel + libpq + spawn_blocking)"
+        run: |
+          docker exec real-e2e-pg psql -U postgres -c "CREATE DATABASE vaultwarden;"
+          docker run -d --name vw-test --network rust-agent-real-e2e \
+            -v "$PWD/target/linux-amd64:/bin_agent:ro" \
+            -e RUST_AGENT_BIN_DIR=/bin_agent \
+            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            -e DATABASE_URL=postgresql://postgres:postgres@real-e2e-pg/vaultwarden \
+            -e DOMAIN=http://vw-test:80 -e ROCKET_PORT=80 \
+            --entrypoint /bin_agent/rust-agent-run \
+            vaultwarden/server:1.37.5 \
+            --service vaultwarden-ci --exporter otlp \
+            --otlp-endpoint http://rust-agent-jaeger:4318/v1/traces -- /vaultwarden
+          docker run --rm --network rust-agent-real-e2e python:3.11-slim python3 -c '
+          import json, time, urllib.request
+          for _ in range(40):
+            try:
+              if urllib.request.urlopen("http://vw-test:80/alive", timeout=2).status == 200: break
+            except Exception: time.sleep(0.5)
+          req = urllib.request.Request("http://vw-test:80/identity/accounts/prelogin",
+            data=json.dumps({"email": "ci@example.com"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+          urllib.request.urlopen(req, timeout=5).read()
+          time.sleep(2.0)
+          '
+          docker rm -f vw-test
+          python3 scripts/e2e/verify_jaeger_v2.py \
+            --service vaultwarden-ci \
+            --expect-op "GET /alive=2" \
+            --expect-op "POST /identity/accounts/prelogin=3"
+
+      - name: "[2/4] E2E: sheroz/axum-rest-api-sample (Axum 0.8 + Tokio 1.52 + SQLx 0.9 + Redis 1.2)"
+        run: |
+          git clone https://github.com/sheroz/axum-rest-api-sample.git /tmp/axum-rest-api-sample
+          git -C /tmp/axum-rest-api-sample checkout 344fe8dabfb0e51c41fae80f984a54dc582332e6
+          docker exec real-e2e-pg psql -U postgres -c "CREATE DATABASE axum_web;"
+          docker run --rm --network rust-agent-real-e2e -v /tmp/axum-rest-api-sample:/app -w /app \
+            rust:1-bookworm cargo build --release
+          strip /tmp/axum-rest-api-sample/target/release/axum-web
+          docker run --rm --network rust-agent-real-e2e \
+            -v "$PWD/target/linux-amd64:/bin_agent:ro" \
+            -v /tmp/axum-rest-api-sample/target/release/axum-web:/tmp/axum-web:ro \
+            python:3.11-slim python3 -c '
+          import json, os, subprocess, time, urllib.request
+          env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent", SERVICE_HOST="127.0.0.1", SERVICE_PORT="8080",
+            REDIS_HOST="real-e2e-redis", REDIS_PORT="6379", POSTGRES_USER="postgres", POSTGRES_PASSWORD="postgres",
+            POSTGRES_HOST="real-e2e-pg", POSTGRES_PORT="5432", POSTGRES_DB="axum_web", POSTGRES_CONNECTION_POOL="5",
+            JWT_SECRET="h3EX6ZaWGrR9uwd8MkzbxA2yQmBPvCfn", JWT_EXPIRE_ACCESS_TOKEN_SECONDS="3600",
+            JWT_EXPIRE_REFRESH_TOKEN_SECONDS="7776000", JWT_VALIDATION_LEEWAY_SECONDS="60", JWT_ENABLE_REVOKED_TOKENS="true")
+          p = subprocess.Popen(["/bin_agent/rust-agent-run", "--service", "axum-web-ci", "--exporter", "otlp",
+            "--otlp-endpoint", "http://rust-agent-jaeger:4318/v1/traces", "--", "/tmp/axum-web"], env=env)
+          try:
+            for _ in range(40):
+              try:
+                if urllib.request.urlopen("http://127.0.0.1:8080/v1/health", timeout=2).status == 200: break
+              except Exception: time.sleep(0.25)
+            r = urllib.request.Request("http://127.0.0.1:8080/v1/auth/login",
+              data=json.dumps({"username":"admin","password_hash":"7c44575b741f02d49c3e988ba7aa95a8fb6d90c0ef63a97236fa54bfcfbd9d51"}).encode(),
+              headers={"Content-Type":"application/json"}, method="POST")
+            toks = json.loads(urllib.request.urlopen(r, timeout=5).read().decode())
+            for path in ("/v1/users", "/v1/accounts"):
+              urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:8080{path}",
+                headers={"Authorization": f"Bearer {toks[\"access_token\"]}"}), timeout=5).read()
+            urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8080/v1/auth/logout",
+              headers={"Authorization": f"Bearer {toks[\"refresh_token\"]}"}, method="POST"), timeout=5).read()
+            time.sleep(1.5)
+          finally:
+            subprocess.run(["pkill", "-TERM", "-f", "^/tmp/axum-web"])
+            p.wait(timeout=10)
+          '
+          python3 scripts/e2e/verify_jaeger_v2.py \
+            --service axum-web-ci \
+            --expect-op "GET /v1/health=1" \
+            --expect-op "POST /v1/auth/login=2" \
+            --expect-op "GET /v1/users=5" \
+            --expect-op "GET /v1/accounts=5" \
+            --expect-op "POST /v1/auth/logout=10"
+
+      - name: "[3/4] E2E: shafiktanbir/rust-ecommerce-backend (Axum 0.7 + SQLx 0.8 + Redis + Kafka/Redpanda)"
+        run: |
+          git clone https://github.com/shafiktanbir/rust-ecommerce-backend.git /tmp/rust-ecommerce-backend
+          git -C /tmp/rust-ecommerce-backend checkout 747e07ff4499c879a1d90e6e7b460ddc1d206f1f
+          docker exec real-e2e-pg psql -U postgres -c "CREATE DATABASE ecommerce_lab;"
+          docker exec real-e2e-redis redis-cli FLUSHALL
+          docker run --rm --network rust-agent-real-e2e -v /tmp/rust-ecommerce-backend:/app -w /app \
+            -e SQLX_OFFLINE=true -e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            rust:1-bookworm cargo build --release
+          strip /tmp/rust-ecommerce-backend/target/release/ecommerce_lab
+          docker run --rm --network rust-agent-real-e2e \
+            -v "$PWD/target/linux-amd64:/bin_agent:ro" \
+            -v /tmp/rust-ecommerce-backend/target/release/ecommerce_lab:/tmp/ecommerce_lab:ro \
+            python:3.11-slim python3 -c '
+          import json, os, subprocess, time, urllib.request
+          env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent",
+            DATABASE_URL="postgres://postgres:postgres@real-e2e-pg:5432/ecommerce_lab",
+            REDIS_URL="redis://real-e2e-redis:6379", KAFKA_BROKERS="redpanda:9092",
+            APP_PORT="8080", APP_ENV="development", JWT_SECRET="supersecret_jwt_key_ecommerce_lab_2026")
+          p = subprocess.Popen(["/bin_agent/rust-agent-run", "--service", "ecommerce-ci", "--exporter", "otlp",
+            "--otlp-endpoint", "http://rust-agent-jaeger:4318/v1/traces", "--", "/tmp/ecommerce_lab"], env=env)
+          def req(m, path, body=None, tok=None):
+            h = {"Content-Type":"application/json"}
+            if tok: h["Authorization"] = f"Bearer {tok}"
+            r = urllib.request.Request(f"http://127.0.0.1:8080{path}", data=json.dumps(body).encode() if body else None, headers=h, method=m)
+            return json.loads(urllib.request.urlopen(r, timeout=10).read().decode())
+          try:
+            for _ in range(40):
+              try:
+                if urllib.request.urlopen("http://127.0.0.1:8080/health/db", timeout=2).status == 200: break
+              except Exception: time.sleep(0.25)
+            req("POST", "/auth/register", {"email":"ci@shop.test","password":"SECRET_CI_PASSWORD_999"})
+            tok = req("POST", "/auth/login", {"email":"ci@shop.test","password":"SECRET_CI_PASSWORD_999"})["token"]
+            pid = req("POST", "/products", {"name":"Item","description":"d","price":10.0,"inventory_count":5}, tok)["id"]
+            req("GET", f"/products/{pid}")
+            req("POST", "/orders", {"items":[{"product_id":pid,"quantity":1}]}, tok)
+            time.sleep(2.0)
+          finally:
+            subprocess.run(["pkill", "-TERM", "-f", "^/tmp/ecommerce_lab"])
+            p.wait(timeout=10)
+          '
+          python3 scripts/e2e/verify_jaeger_v2.py \
+            --service ecommerce-ci \
+            --expect-op "GET /health/db=2" \
+            --expect-op "POST /auth/login=2" \
+            --expect-op "POST /products=5" \
+            --expect-op "POST /orders=13" \
+            --expect-any-op "ecom-order-events publish" \
+            --expect-any-op "ecom-order-events receive" \
+            --forbid-secret "SECRET_CI_PASSWORD_999"
+
+      - name: "[4/4] E2E: Built-in real-db-e2e (tokio-postgres + Redis + Jaeger v2)"
+        run: |
+          RUST_AGENT_ARCH=amd64 sh experiments/real-db-e2e/run.sh
