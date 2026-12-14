@@ -1,12 +1,12 @@
 # Этап 3.1. Наблюдение TLS в готовом приложении
 
-Для Linux amd64 с динамической glibc включите `sensors.tls` и установите
+Для Linux ARM64 с динамической glibc включите `sensors.tls` и установите
 `runtime.metrics_interval_ms` больше нуля. По умолчанию TLS выключен.
 Пример запуска из корня проекта после сборки и копирования библиотеки на хост Linux
 
 ```sh
 RUST_AGENT_CONFIG="$PWD/preload/tls.json" \
-LD_PRELOAD="$PWD/target/linux-amd64/librust_agent_preload.so" ./application
+LD_PRELOAD="$PWD/target/linux-arm64/librust_agent_preload.so" ./application
 ```
 
 Сенсор работает в обеих ролях независимо от флагов HTTP. В накопительных
