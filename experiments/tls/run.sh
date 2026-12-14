@@ -25,4 +25,5 @@ docker run --rm --platform "$platform" --network none --read-only --tmpfs /tmp \
     openssl x509 -in cert.pem -outform DER -out cert.der
     openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out key.der
     timeout 90 python3 -u /src/experiments/tls/check.py
+    timeout 45 python3 -u /src/experiments/tls/lengths.py
     timeout 90 python3 -u /src/experiments/tls/proxy_test.py'

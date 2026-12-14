@@ -466,3 +466,11 @@ Forwarded и X-Forwarded-Proto сами по себе не меняют схем
 входящий traceparent для корректной атрибуции. Адреса сокетов, размеры,
 тайминги и версия HTTP относятся к наблюдаемому участку HTTP/1.1.
 Для прямого TLS внутри приложения см. [матрицу проверок](../experiments/tls/README.md).
+
+## Прямой HTTPS и ALPN
+
+При `sensors.tls=true` и положительном `runtime.metrics_interval_ms` смотрите
+`tls.client.server_hello_alpn` и `tls.server.server_hello_alpn` (в JSON
+ключи ролей содержат точку). Для TLS 1.3 в специальной сборке с динамической
+libssl смотрите `openssl_alpn` внутри соответствующей роли. Эти данные
+описывают протокол соединения. [Проверки прямого TLS и границы точности](../experiments/tls/README.md).

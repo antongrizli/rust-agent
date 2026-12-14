@@ -4,10 +4,10 @@ import socket
 import ssl
 import subprocess
 
-from messages import exchanges
+from messages import exchanges, scenario
 
 
-def check(backend, role, version, mode, invalid=False):
+def check(backend, role, version, mode, invalid=False, case=None):
     server = role == "server"
     # This pinned native-tls TlsAcceptor uses mozilla_intermediate (NO_TLSV1_3).
     incompatible = backend == "native" and server and version == "13"
@@ -19,6 +19,16 @@ def check(backend, role, version, mode, invalid=False):
         ctx.load_cert_chain("cert.pem", "key.pem")
     ctx.minimum_version = ctx.maximum_version = getattr(ssl.TLSVersion, "TLSv1_" + version[-1])
     env = {}
+    pairs = list(exchanges())
+    if case:
+        env["CASE"] = case
+        protocol = "h2" if case == "h2" else "http/1.1"
+        ctx.set_alpn_protocols([protocol])
+        pairs = scenario(case)
+        with open("exchange.bin", "wb") as script:
+            for pair in pairs:
+                for message in pair:
+                    script.write(len(message).to_bytes(2, "big") + message)
     if mode != "control":
         library = "libagent_openssl.so" if mode == "openssl" else "release/librust_agent_preload.so"
         env.update(LD_PRELOAD="/target/stage2/" + library, RUST_AGENT_CONFIG="/src/preload/tls.json")
@@ -42,7 +52,9 @@ def check(backend, role, version, mode, invalid=False):
                 with ctx.wrap_socket(tcp, server_side=not server,
                                      server_hostname="localhost" if server else None) as conn:
                     assert conn.version() == "TLSv1." + version[-1]
-                    for request, response in exchanges():
+                    if case:
+                        assert conn.selected_alpn_protocol() == protocol
+                    for request, response in pairs:
                         if server:
                             conn.sendall(request)
                         expected = response if server else request
@@ -75,9 +87,14 @@ def check(backend, role, version, mode, invalid=False):
     row = rows[0]
     assert row["agent"]["created"] == row["agent"]["parse_stops"] == 0
     tls = row["tls." + role]
-    print(backend, role, version, mode, stdout.split()[0].decode(),
+    print(backend, role, version, mode, case, stdout.split()[0].decode(),
           "hellos", tls["client_hello"], tls["tls" + version],
           "openssl", tls["openssl_success"], tls["openssl_non_success"], flush=True)
+    key = "h2" if case == "h2" else "http1_1"
+    def counts(selected):
+        return {name: int(selected and name == key) for name in ("h2", "http1_1", "other")}
+    assert tls["server_hello_alpn"] == counts(bool(case) and version == "12"), tls
+    assert tls["openssl_alpn"] == (counts(bool(case)) if mode == "openssl" else None), tls
     assert tls["client_hello"] == 1
     assert tls["tls" + version] == tls["server_hello_ns"]["count"] == int(not incompatible)
     assert tls["early_alerts"] == int(incompatible)
@@ -94,3 +111,18 @@ for backend in ("openssl", "native", "rustls"):
                 check(backend, role, version, mode)
         check(backend, "client", "13", mode, invalid=True)
 print("ok 40 cases, 29 successes, eight hostname mismatches, three version rejections")
+
+cases = 0
+for backend in ("openssl", "native", "rustls"):
+    for role in ("client", "server"):
+        for version in ("12", "13"):
+            if backend == "native" and role == "server" and version == "13":
+                continue
+            for case in ("single", "pipeline", "split", "h2"):
+                for mode in ("control", "passive", "openssl"):
+                    if mode == "openssl" and backend == "rustls":
+                        continue
+                    check(backend, role, version, mode, case=case)
+                    cases += 1
+assert cases == 116
+print("ok", cases, "direct ALPN and framing cases")

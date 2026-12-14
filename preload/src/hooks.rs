@@ -568,6 +568,24 @@ mod tests {
 mod openssl {
     use super::*;
     type Handshake = unsafe extern "C" fn(*mut c_void) -> c_int;
+    // Query only the negotiated protocol after a successful handshake.
+    unsafe fn selected_protocol(ssl: *mut c_void, stats: &crate::metrics::Alpn) {
+        type Selected = unsafe extern "C" fn(*const c_void, *mut *const u8, *mut libc::c_uint);
+        static GET: OnceLock<Option<Selected>> = OnceLock::new();
+        let Some(get) = GET.get_or_init(|| unsafe {
+            let ptr = libc::dlsym(libc::RTLD_NEXT, c"SSL_get0_alpn_selected".as_ptr());
+            (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, Selected>(ptr))
+        }) else {
+            return;
+        };
+        let mut data = std::ptr::null();
+        let mut len = 0;
+        unsafe { get(ssl, &mut data, &mut len) };
+        if !data.is_null() && (1..=255).contains(&len) {
+            // The borrowed value belongs to ssl and is consumed before returning.
+            stats.record(unsafe { std::slice::from_raw_parts(data, len as usize) });
+        }
+    }
     unsafe fn handshake(ssl: *mut c_void, kind: Kind, original: Handshake) -> c_int {
         let Some(config) = CONFIG
             .get()
@@ -579,11 +597,11 @@ mod openssl {
         let start = Instant::now();
         let result = unsafe { original(ssl) };
         crate::preserve_errno(|| {
-            config
-                .stats
-                .role(kind)
-                .tls
-                .call(result == 1, start.elapsed())
+            let tls = &config.stats.role(kind).tls;
+            tls.call(result == 1, start.elapsed());
+            if result == 1 {
+                unsafe { selected_protocol(ssl, &tls.openssl_alpn) };
+            }
         });
         result
     }

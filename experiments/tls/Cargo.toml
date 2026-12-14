@@ -12,5 +12,5 @@ rustls = ["dep:rustls"]
 
 [dependencies]
 openssl = { version = "0.10", optional = true }
-native-tls = { version = "0.2", optional = true }
+native-tls = { version = "0.2", features = ["alpn", "alpn-accept"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"], optional = true }

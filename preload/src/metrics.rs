@@ -330,13 +330,40 @@ pub struct Tls {
     calls: Histogram,
     success: Counter,
     incomplete: Counter,
+    hello_alpn: Alpn,
+    #[cfg(feature = "openssl-metrics")]
+    pub openssl_alpn: Alpn,
+}
+#[derive(Default)]
+pub struct Alpn {
+    h1: Counter,
+    h2: Counter,
+    other: Counter,
+}
+impl Alpn {
+    pub fn record(&self, protocol: &[u8]) {
+        let counter = match protocol {
+            b"http/1.1" => &self.h1,
+            b"h2" => &self.h2,
+            _ => &self.other,
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+    fn value(&self) -> Value {
+        json!({"http1_1":self.h1.load(Relaxed),"h2":self.h2.load(Relaxed),"other":self.other.load(Relaxed)})
+    }
 }
 impl Tls {
     pub fn client_hello(&self) {
         self.clients.fetch_add(1, Relaxed);
     }
-    pub fn server_hello(&self, version: u16, time: Duration) {
+    pub fn server_hello(&self, version: u16, alpn: Option<&[u8]>, time: Duration) {
         if version == 13 { &self.v13 } else { &self.v12 }.fetch_add(1, Relaxed);
+        if version == 12
+            && let Some(protocol) = alpn
+        {
+            self.hello_alpn.record(protocol);
+        }
         self.hello.add(time.as_nanos() as u64, &NS)
     }
     pub fn alert(&self) {
@@ -348,7 +375,11 @@ impl Tls {
         if ok { &self.success } else { &self.incomplete }.fetch_add(1, Relaxed);
     }
     pub fn value(&self) -> Value {
-        json!({"client_hello":self.clients.load(Relaxed),"tls12":self.v12.load(Relaxed),
+        #[cfg(feature = "openssl-metrics")]
+        let selected = self.openssl_alpn.value();
+        #[cfg(not(feature = "openssl-metrics"))]
+        let selected = Value::Null;
+        json!({"server_hello_alpn":self.hello_alpn.value(),"openssl_alpn":selected,"client_hello":self.clients.load(Relaxed),"tls12":self.v12.load(Relaxed),
                "tls13":self.v13.load(Relaxed),"early_alerts":self.alerts.load(Relaxed),
                "server_hello_ns":self.hello.value(),"openssl_call_ns":self.calls.value(),
                "openssl_success":self.success.load(Relaxed),"openssl_non_success":self.incomplete.load(Relaxed)})

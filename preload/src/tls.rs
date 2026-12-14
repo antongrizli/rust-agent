@@ -112,8 +112,8 @@ impl Probe {
             self.hello.clear();
             return self.feed(false, &data[take..], stats);
         }
-        if let Some(version) = version(&self.hello) {
-            stats.server_hello(version, self.start.elapsed())
+        if let Some((version, alpn)) = selection(&self.hello) {
+            stats.server_hello(version, alpn, self.start.elapsed())
         }
         true
     }
@@ -125,7 +125,7 @@ const RETRY: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
-fn version(hello: &[u8]) -> Option<u16> {
+fn selection(hello: &[u8]) -> Option<(u16, Option<&[u8]>)> {
     if hello.get(2..34)? == RETRY {
         return None;
     }
@@ -138,7 +138,7 @@ fn version(hello: &[u8]) -> Option<u16> {
     }
     let mut rest = hello.get(38 + id..)?;
     if rest.is_empty() {
-        return Some(12);
+        return Some((12, None));
     }
     let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as usize;
     rest = &rest[2..];
@@ -146,6 +146,7 @@ fn version(hello: &[u8]) -> Option<u16> {
         return None;
     }
     let mut selected = 12;
+    let mut alpn = None;
     while !rest.is_empty() {
         let [a, b, c, d] = <[u8; 4]>::try_from(rest.get(..4)?).ok()?;
         let n = u16::from_be_bytes([c, d]) as usize;
@@ -155,10 +156,24 @@ fn version(hello: &[u8]) -> Option<u16> {
                 return None;
             }
             selected = 13;
+        } else if [a, b] == [0, 16] {
+            // RFC 7301: exactly one non-empty protocol in the server list.
+            let [hi, lo, size, protocol @ ..] = value else {
+                return None;
+            };
+            if alpn.is_some()
+                || protocol.is_empty()
+                || protocol.len() != *size as usize
+                || u16::from_be_bytes([*hi, *lo]) as usize != protocol.len() + 1
+            {
+                return None;
+            }
+            alpn = Some(protocol);
         }
         rest = &rest[4 + n..];
     }
-    Some(selected)
+    // TLS 1.3 carries ALPN in EncryptedExtensions.
+    Some((selected, if selected == 12 { alpn } else { None }))
 }
 
 #[cfg(test)]
@@ -168,21 +183,34 @@ mod tests {
     fn version_checks_extension_lengths() {
         let mut h = vec![0; 38];
         h[..2].copy_from_slice(&[3, 3]);
-        assert_eq!(version(&h), Some(12));
+        assert_eq!(selection(&h), Some((12, None)));
         h.extend_from_slice(&[0, 6, 0, 43, 0, 2, 3, 4]);
-        assert_eq!(version(&h), Some(13));
+        assert_eq!(selection(&h), Some((13, None)));
         for n in 0..h.len() {
             if n != 38 {
-                assert_eq!(version(&h[..n]), None)
+                assert_eq!(selection(&h[..n]), None)
             }
         }
+    }
+    #[test]
+    fn selected_alpn_is_bounded_and_version_specific() {
+        let mut h = vec![0; 38];
+        h[..2].copy_from_slice(&[3, 3]);
+        h.extend_from_slice(&[0, 9, 0, 16, 0, 5, 0, 3, 2, b'h', b'2']);
+        assert_eq!(selection(&h), Some((12, Some(&b"h2"[..]))));
+        h[46] = 3;
+        assert!(selection(&h).is_none());
+        h[46] = 2;
+        h[39] = 15;
+        h.extend_from_slice(&[0, 43, 0, 2, 3, 4]);
+        assert_eq!(selection(&h), Some((13, None)));
     }
     #[test]
     fn retry_is_not_a_server_hello() {
         let mut h = [0; 38];
         h[..2].copy_from_slice(&[3, 3]);
         h[2..34].copy_from_slice(&RETRY);
-        assert_eq!(version(&h), None);
+        assert_eq!(selection(&h), None);
     }
     #[test]
     fn retry_then_ccs_then_final_hello() {
