@@ -373,6 +373,33 @@ pub(crate) fn extract_header_fragments(mut b: &[u8]) -> Vec<RawH2Frame<'_>> {
     frames
 }
 
+pub(crate) struct H2DataFrame {
+    pub stream: u32,
+    #[allow(dead_code)]
+    pub end_stream: bool,
+}
+
+pub(crate) fn extract_data_frames(mut b: &[u8]) -> Vec<H2DataFrame> {
+    if b.starts_with(PREFACE) {
+        b = &b[PREFACE.len()..];
+    }
+    let mut frames = vec![];
+    while b.len() >= 9 {
+        let len = ((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize);
+        let kind = b[3];
+        let flags = b[4];
+        let stream = u32::from_be_bytes([b[5] & 0x7f, b[6], b[7], b[8]]);
+        if kind > 9 || 9 + len > b.len() {
+            break;
+        }
+        if kind == 0 && stream > 0 {
+            frames.push(H2DataFrame { stream, end_stream: (flags & 0x01) != 0 });
+        }
+        b = &b[9 + len..];
+    }
+    frames
+}
+
 pub(crate) fn extract_headers_frames(b: &[u8]) -> Vec<(u32, &[u8])> {
     extract_header_fragments(b)
         .into_iter()
@@ -553,5 +580,20 @@ mod tests {
         let d = dedup_ring_reads(&lines);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].payload, b);
+    }
+
+    #[test]
+    fn extract_data_frames_counts_stream_data_frames() {
+        let mut buf = PREFACE.to_vec();
+        buf.extend(h2_frame(0, 0, 1, b"\x00\x00\x00\x00\x02hi"));
+        buf.extend(h2_frame(0, 1, 1, b"\x00\x00\x00\x00\x03bye"));
+        buf.extend(h2_frame(0, 0, 3, b"other"));
+        let frames = extract_data_frames(&buf);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].stream, 1);
+        assert!(!frames[0].end_stream);
+        assert_eq!(frames[1].stream, 1);
+        assert!(frames[1].end_stream);
+        assert_eq!(frames[2].stream, 3);
     }
 }

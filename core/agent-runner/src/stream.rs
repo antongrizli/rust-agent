@@ -1,7 +1,7 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
 use crate::decoders::tokio_events::{self, TokioCorrelator};
-use crate::{amqp, http1, http2, kafka, mysql, nats, postgres, redis};
+use crate::{amqp, http1, http2, kafka, mysql, nats, postgres, redis, semantic};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -23,6 +23,23 @@ struct Pending {
     ctx: Option<(String, String, u8)>,
     parent_ctx: Option<(String, String, u8)>,
     assigned_server_ctx: Option<(String, String, Option<String>, u8)>,
+    meta: http1::HttpMeta,
+    grpc_req_frames: u32,
+    grpc_res_frames: u32,
+    grpc_message: Option<String>,
+}
+
+fn gen_id(rnd_seq: &mut u64, bytes: usize) -> String {
+    *rnd_seq = rnd_seq.wrapping_add(1);
+    let mut b = vec![0u8; bytes];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .is_ok()
+        && b.iter().any(|x| *x != 0)
+    {
+        return b.iter().map(|x| format!("{x:02x}")).collect();
+    }
+    format!("{:0w$x}", *rnd_seq | 1, w = bytes * 2)
 }
 
 fn grpc_status_name(code: u16) -> &'static str {
@@ -195,16 +212,7 @@ impl LiveDecoder {
     }
 
     fn next_id(&mut self, bytes: usize) -> String {
-        self.rnd_seq = self.rnd_seq.wrapping_add(1);
-        let mut b = vec![0u8; bytes];
-        if std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
-            .is_ok()
-            && b.iter().any(|x| *x != 0)
-        {
-            return b.iter().map(|x| format!("{x:02x}")).collect();
-        }
-        format!("{:0w$x}", self.rnd_seq | 1, w = bytes * 2)
+        gen_id(&mut self.rnd_seq, bytes)
     }
 
     fn build_span(
@@ -243,12 +251,33 @@ impl LiveDecoder {
             attributes.insert("http.response.status_code".into(), json!(code));
         }
 
+        let mut kind = if p.is_server { "SERVER" } else { "CLIENT" };
         let name = if p.is_grpc {
             attributes.insert("rpc.system".into(), json!("grpc"));
             attributes.insert("agent.http.duration_boundary".into(), json!("grpc_trailers"));
+            if let Some(enc) = &p.meta.grpc_encoding
+                && !enc.eq_ignore_ascii_case("identity")
+            {
+                attributes.insert("rpc.grpc.encoding".into(), json!(enc));
+            }
+            if let Some(msg) = &p.grpc_message
+                && !msg.is_empty()
+            {
+                attributes.insert("rpc.grpc.message".into(), json!(msg));
+            }
+            if p.grpc_req_frames > 1 || p.grpc_res_frames > 1 {
+                attributes.insert("rpc.grpc.streaming".into(), json!(true));
+                attributes.insert("rpc.grpc.request.frames".into(), json!(p.grpc_req_frames));
+                attributes.insert("rpc.grpc.response.frames".into(), json!(p.grpc_res_frames));
+            }
             if let Some((svc, meth)) = parse_grpc_path(&p.path) {
                 attributes.insert("rpc.service".into(), json!(svc));
                 attributes.insert("rpc.method".into(), json!(meth));
+                if let Some(enr) = semantic::enrich_grpc(svc, meth) {
+                    for (k, v) in enr.attrs {
+                        attributes.insert(k.into(), v);
+                    }
+                }
                 format!("{svc}/{meth}")
             } else {
                 attributes.insert("url.path".into(), json!(p.path));
@@ -262,7 +291,19 @@ impl LiveDecoder {
             attributes.insert("http.request.method".into(), json!(p.method));
             attributes.insert("url.path".into(), json!(p.path));
             attributes.insert("url.scheme".into(), json!("https"));
-            p.method
+            if !p.is_server
+                && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
+            {
+                for (k, v) in enr.attrs {
+                    attributes.insert(k.into(), v);
+                }
+                if let Some(ko) = enr.kind_override {
+                    kind = ko;
+                }
+                enr.span_name.unwrap_or(p.method)
+            } else {
+                p.method
+            }
         };
 
         let (status, outcome) = if let Some(sig) = crash_sig {
@@ -293,7 +334,7 @@ impl LiveDecoder {
             span_id,
             parent_span_id,
             trace_flags,
-            kind: if p.is_server { "SERVER" } else { "CLIENT" }.into(),
+            kind: kind.into(),
             name,
             start_unix_ns: p.wall_ns as u64,
             duration_ns: end_ts.saturating_sub(p.ts),
@@ -392,6 +433,14 @@ impl LiveDecoder {
                 ctx,
                 parent_ctx,
                 assigned_server_ctx,
+                meta: if is_server {
+                    http1::HttpMeta::default()
+                } else {
+                    http1::extract_meta(&l.payload)
+                },
+                grpc_req_frames: 0,
+                grpc_res_frames: 0,
+                grpc_message: None,
             };
             if self.fifo_h1 {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
@@ -452,7 +501,48 @@ impl LiveDecoder {
                 return;
             }
         }
+        let data_frames = http2::extract_data_frames(&l.payload);
         let frags = http2::extract_header_fragments(&l.payload);
+        if frags.is_empty() && data_frames.is_empty() {
+            return;
+        }
+        // Apply DATA frames for already-open streams first (covers DATA + trailing HEADERS in one packet),
+        // and remember any unmatched DATA frames to apply after new request HEADERS are inserted
+        // (covers request HEADERS + DATA in one packet).
+        let mut deferred_data: Vec<u32> = vec![];
+        for df in data_frames {
+            let mut matched = false;
+            if l.dir == 'R' {
+                if let Some(p) = self.h2_pending.get_mut(&(true, df.stream))
+                    && p.is_grpc
+                {
+                    p.grpc_req_frames = p.grpc_req_frames.saturating_add(1);
+                    matched = true;
+                }
+                if let Some(p) = self.h2_pending.get_mut(&(false, df.stream))
+                    && p.is_grpc
+                {
+                    p.grpc_res_frames = p.grpc_res_frames.saturating_add(1);
+                    matched = true;
+                }
+            } else {
+                if let Some(p) = self.h2_pending.get_mut(&(true, df.stream))
+                    && p.is_grpc
+                {
+                    p.grpc_res_frames = p.grpc_res_frames.saturating_add(1);
+                    matched = true;
+                }
+                if let Some(p) = self.h2_pending.get_mut(&(false, df.stream))
+                    && p.is_grpc
+                {
+                    p.grpc_req_frames = p.grpc_req_frames.saturating_add(1);
+                    matched = true;
+                }
+            }
+            if !matched {
+                deferred_data.push(df.stream);
+            }
+        }
         if frags.is_empty() {
             return;
         }
@@ -483,11 +573,37 @@ impl LiveDecoder {
             let Some(hdrs) = dec.decode_block(block) else { continue };
             let stream_id = frag.stream;
             let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
-            let (mut is_grpc, mut grpc_status) = (false, None);
+            let (mut is_grpc, mut grpc_status, mut grpc_message) = (false, None, None);
+            let mut meta = http1::HttpMeta::default();
             for (k, v) in hdrs {
                 match k.as_str() {
                     ":method" => method = Some(v),
-                    ":path" => path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned()),
+                    ":path" => {
+                        if let Some((_, q)) = v.split_once('?') {
+                            let q = q.split('#').next().unwrap_or("");
+                            if !q.is_empty() {
+                                meta.query = Some(q.chars().take(512).collect());
+                            }
+                        }
+                        path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned());
+                    }
+                    ":authority" | "host" => meta.host = Some(v.chars().take(256).collect()),
+                    "user-agent" => meta.user_agent = Some(v.chars().take(256).collect()),
+                    "x-amz-target" => meta.amz_target = Some(v.chars().take(256).collect()),
+                    "authorization" => {
+                        if let Some(sig) = http1::parse_aws_sigv4(&v) {
+                            meta.aws_sigv4 = Some(sig);
+                        }
+                    }
+                    "x-clickhouse-database" => {
+                        meta.clickhouse_db = Some(v.chars().take(128).collect());
+                        meta.has_clickhouse_hdr = true;
+                    }
+                    "x-clickhouse-format" => {
+                        meta.clickhouse_format = Some(v.chars().take(64).collect());
+                        meta.has_clickhouse_hdr = true;
+                    }
+                    "grpc-encoding" => meta.grpc_encoding = Some(v.chars().take(64).collect()),
                     ":status" => status_code = v.parse::<u16>().ok(),
                     "traceparent" => ctx = http2::parse_traceparent(&v),
                     "content-type" => {
@@ -496,6 +612,13 @@ impl LiveDecoder {
                         }
                     }
                     "grpc-status" => grpc_status = v.trim().parse::<u16>().ok(),
+                    "grpc-message" => {
+                        let decoded = semantic::percent_decode(v.trim(), false, 256);
+                        if !decoded.is_empty() {
+                            grpc_message = Some(decoded);
+                        }
+                    }
+                    other if other.starts_with("x-clickhouse-") => meta.has_clickhouse_hdr = true,
                     _ => {}
                 }
             }
@@ -505,7 +628,9 @@ impl LiveDecoder {
                     if self.h2_pending.len() >= MAX_PENDING {
                         self.h2_pending.clear();
                     }
-                    let assigned_server_ctx = if is_server
+                    let conn_fd = tokio_events::parse_conn_fd(&l.conn);
+                    let mut parent_ctx = if is_server { None } else { l.parent_ctx.clone() };
+                    let mut assigned_server_ctx = if is_server
                         && let Some((in_t, in_s, in_f)) = &l.parent_ctx
                     {
                         if self.traceparent_extract
@@ -518,6 +643,30 @@ impl LiveDecoder {
                     } else {
                         None
                     };
+                    if let Some(corr) = self.tokio_corr.clone() {
+                        if is_server {
+                            let pre = assigned_server_ctx.clone().unwrap_or_else(|| {
+                                if self.traceparent_extract
+                                    && let Some((t, s, f)) = &ctx
+                                {
+                                    (t.clone(), gen_id(&mut self.rnd_seq, 8), Some(s.clone()), *f)
+                                } else {
+                                    (gen_id(&mut self.rnd_seq, 16), gen_id(&mut self.rnd_seq, 8), None, 1)
+                                }
+                            });
+                            if let Some(fd) = conn_fd
+                                && let Ok(mut c) = corr.lock()
+                            {
+                                c.register_server(fd, &path, (pre.0.clone(), pre.1.clone(), pre.3));
+                            }
+                            assigned_server_ctx = Some(pre);
+                        } else if parent_ctx.is_none()
+                            && let Some(fd) = conn_fd
+                            && let Ok(mut c) = corr.lock()
+                        {
+                            parent_ctx = c.resolve_client(fd, &path);
+                        }
+                    }
                     self.h2_pending.insert(
                         (is_server, stream_id),
                         Pending {
@@ -529,10 +678,14 @@ impl LiveDecoder {
                             method,
                             path,
                             proto: "2",
-                            conn_fd: tokio_events::parse_conn_fd(&l.conn),
+                            conn_fd,
                             ctx,
-                            parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
+                            parent_ctx,
                             assigned_server_ctx,
+                            meta,
+                            grpc_req_frames: 0,
+                            grpc_res_frames: 0,
+                            grpc_message: None,
                         },
                     );
                 }
@@ -543,10 +696,13 @@ impl LiveDecoder {
                     .get(&(is_server, stream_id))
                     .is_some_and(|p| p.is_grpc);
                 if finish_grpc {
-                    if let Some(p) = self.h2_pending.get_mut(&(is_server, stream_id))
-                        && let Some(code) = status_code
-                    {
-                        p.http_status = Some(code);
+                    if let Some(p) = self.h2_pending.get_mut(&(is_server, stream_id)) {
+                        if let Some(code) = status_code {
+                            p.http_status = Some(code);
+                        }
+                        if let Some(msg) = grpc_message {
+                            p.grpc_message = Some(msg);
+                        }
                     }
                     if grpc_status.is_some() || frag.end_stream {
                         if let Some(p) = self.h2_pending.remove(&(is_server, stream_id)) {
@@ -559,6 +715,14 @@ impl LiveDecoder {
                 {
                     completed.push((p, Some(code), None));
                 }
+            }
+        }
+        for stream_id in deferred_data {
+            let is_server = l.dir == 'R';
+            if let Some(p) = self.h2_pending.get_mut(&(is_server, stream_id))
+                && p.is_grpc
+            {
+                p.grpc_req_frames = p.grpc_req_frames.saturating_add(1);
             }
         }
         for (p, code, gcode) in completed {
@@ -1190,5 +1354,192 @@ mod tests {
         assert_eq!(spans[1].trace_id, tid2);
         assert_eq!(spans[1].span_id, sid2);
         assert_eq!(spans[1].duration_ns, 400);
+    }
+
+    #[test]
+    fn server_spans_are_never_misclassified_as_es_or_qdrant() {
+        let mut dec = LiveDecoder::new_auto("my-api".into(), "preload_plain".into(), false);
+        let mut spans = vec![];
+        spans.extend(dec.push_line(
+            1000,
+            "R 1000 1 0x100000010 55 POST /orders/_search HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n",
+        ));
+        spans.extend(dec.push_line(
+            1200,
+            "W 1200 1 0x100000010 19 HTTP/1.1 200 OK\\r\\n\\r\\n",
+        ));
+        spans.extend(dec.finish());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, "SERVER");
+        assert_eq!(spans[0].name, "POST");
+        assert!(spans[0].attributes.get("db.system").is_none());
+    }
+
+    #[test]
+    fn aws_and_clickhouse_client_spans_enriched_end_to_end() {
+        let mut dec = LiveDecoder::new_auto("worker".into(), "preload_tls".into(), false);
+        let mut spans = vec![];
+        // Outgoing AWS DynamoDB client call
+        spans.extend(dec.push_line(
+            1000,
+            "W 1000 1 0x1 200 POST / HTTP/1.1\\r\\nHost: dynamodb.us-east-1.amazonaws.com\\r\\nX-Amz-Target: DynamoDB_20120810.PutItem\\r\\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIASECRET/20261214/us-east-1/dynamodb/aws4_request\\r\\n\\r\\n",
+        ));
+        spans.extend(dec.push_line(1300, "R 1300 1 0x1 19 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+
+        // Outgoing ClickHouse HTTP client call
+        spans.extend(dec.push_line(
+            2000,
+            "W 2000 1 0x2 140 POST /?database=metrics HTTP/1.1\\r\\nHost: ch:8123\\r\\nX-ClickHouse-Format: JSONEachRow\\r\\n\\r\\nSELECT count() FROM hits WHERE user = 'bob'",
+        ));
+        spans.extend(dec.push_line(2400, "R 2400 1 0x2 19 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 2);
+        let aws = &spans[0];
+        assert_eq!(aws.kind, "CLIENT");
+        assert_eq!(aws.name, "DynamoDB.PutItem");
+        assert_eq!(aws.attributes["cloud.provider"], "aws");
+        assert_eq!(aws.attributes["rpc.service"], "DynamoDB");
+        assert_eq!(aws.attributes["rpc.method"], "PutItem");
+        assert!(!serde_json::to_string(aws).unwrap().contains("AKIASECRET"));
+
+        let ch = &spans[1];
+        assert_eq!(ch.kind, "CLIENT");
+        assert_eq!(ch.name, "SELECT metrics");
+        assert_eq!(ch.attributes["db.system"], "clickhouse");
+        assert_eq!(ch.attributes["db.namespace"], "metrics");
+        assert_eq!(ch.attributes["db.query.text"], "SELECT count() FROM hits WHERE user = ?");
+    }
+
+    #[test]
+    fn grpc_tonic_encoding_message_streaming_and_qdrant() {
+        fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+            let len = payload.len();
+            let mut f = vec![
+                ((len >> 16) & 0xff) as u8, ((len >> 8) & 0xff) as u8, (len & 0xff) as u8,
+                kind, flags,
+                ((stream >> 24) & 0x7f) as u8, ((stream >> 16) & 0xff) as u8,
+                ((stream >> 8) & 0xff) as u8, (stream & 0xff) as u8,
+            ];
+            f.extend_from_slice(payload);
+            f
+        }
+        fn lit_hdr(name: &[u8], val: &[u8]) -> Vec<u8> {
+            let mut b = vec![0x00, name.len() as u8];
+            b.extend_from_slice(name);
+            b.push(val.len() as u8);
+            b.extend_from_slice(val);
+            b
+        }
+
+        let mut req_hdrs = vec![0x83]; // :method POST
+        req_hdrs.extend(lit_hdr(b":path", b"/qdrant.Points/Search"));
+        req_hdrs.extend(lit_hdr(b"content-type", b"application/grpc"));
+        req_hdrs.extend(lit_hdr(b"grpc-encoding", b"gzip"));
+
+        let mut w1 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        w1.extend(h2_frame(1, 0x04, 1, &req_hdrs)); // HEADERS END_HEADERS
+        w1.extend(h2_frame(0, 0x00, 1, b"\x01\x00\x00\x00\x02hi")); // DATA #1
+        w1.extend(h2_frame(0, 0x01, 1, b"\x01\x00\x00\x00\x02ok")); // DATA #2 END_STREAM
+
+        let mut r1 = h2_frame(1, 0x04, 1, &[0x88]); // :status 200
+        r1.extend(h2_frame(0, 0x00, 1, b"chunk1"));
+        r1.extend(h2_frame(0, 0x00, 1, b"chunk2"));
+        r1.extend(h2_frame(0, 0x00, 1, b"chunk3"));
+
+        let mut trailers = lit_hdr(b"grpc-status", b"3");
+        trailers.extend(lit_hdr(b"grpc-message", b"invalid%20vector%20dim"));
+        let r2 = h2_frame(1, 0x05, 1, &trailers); // HEADERS END_HEADERS|END_STREAM
+
+        let mut dec = LiveDecoder::new_auto("search-svc".into(), "preload_tls".into(), false);
+        let mut spans = vec![];
+        spans.extend(dec.push_parsed_line(http1::Line {
+            dir: 'W', ts: 100, conn: "0x100000020".into(), payload: w1, wall_ns: 100, parent_ctx: None,
+        }));
+        spans.extend(dec.push_parsed_line(http1::Line {
+            dir: 'R', ts: 200, conn: "0x100000020".into(), payload: r1, wall_ns: 200, parent_ctx: None,
+        }));
+        spans.extend(dec.push_parsed_line(http1::Line {
+            dir: 'R', ts: 350, conn: "0x100000020".into(), payload: r2, wall_ns: 350, parent_ctx: None,
+        }));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 1);
+        let sp = &spans[0];
+        assert_eq!(sp.kind, "CLIENT");
+        assert_eq!(sp.name, "qdrant.Points/Search");
+        assert_eq!(sp.status, "ERROR");
+        assert_eq!(sp.attributes["rpc.system"], "grpc");
+        assert_eq!(sp.attributes["rpc.grpc.status_code"], 3);
+        assert_eq!(sp.attributes["rpc.grpc.encoding"], "gzip");
+        assert_eq!(sp.attributes["rpc.grpc.message"], "invalid vector dim");
+        assert_eq!(sp.attributes["rpc.grpc.streaming"], true);
+        assert_eq!(sp.attributes["rpc.grpc.request.frames"], 2);
+        assert_eq!(sp.attributes["rpc.grpc.response.frames"], 3);
+        assert_eq!(sp.attributes["db.system"], "qdrant");
+        assert_eq!(sp.attributes["db.operation.name"], "Search");
+    }
+
+    #[test]
+    fn grpc_h2_server_registers_with_tokio_correlator() {
+        let corr = Arc::new(Mutex::new(TokioCorrelator::new()));
+        // Simulate Tokio task 777 polling fd 20 (incoming gRPC server) and fd 21 (outgoing client)
+        {
+            let mut c = corr.lock().unwrap();
+            c.push_event(&tokio_events::Tke1Event {
+                incoming: true,
+                root: 777,
+                parent: 0,
+                task: 777,
+                fd: 20,
+                calls: 1,
+                path: "/orders.Svc/Create".into(),
+                reason: String::new(),
+            });
+            c.push_event(&tokio_events::Tke1Event {
+                incoming: false,
+                root: 777,
+                parent: 777,
+                task: 777,
+                fd: 21,
+                calls: 1,
+                path: "/downstream".into(),
+                reason: String::new(),
+            });
+        }
+        let mut req_hdrs = vec![0x83, 0x00, 5];
+        req_hdrs.extend_from_slice(b":path");
+        let p = b"/orders.Svc/Create";
+        req_hdrs.push(p.len() as u8);
+        req_hdrs.extend_from_slice(p);
+        req_hdrs.extend_from_slice(&[0x00, 12]);
+        req_hdrs.extend_from_slice(b"content-type");
+        req_hdrs.push(16);
+        req_hdrs.extend_from_slice(b"application/grpc");
+
+        let mut r_buf = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        let len = req_hdrs.len();
+        r_buf.extend_from_slice(&[0, 0, len as u8, 1, 0x05, 0, 0, 0, 1]);
+        r_buf.extend_from_slice(&req_hdrs);
+
+        let mut dec = LiveDecoder::new_auto("grpc-srv".into(), "preload_plain".into(), false)
+            .with_tokio_correlator(corr.clone());
+        let _ = dec.push_parsed_line(http1::Line {
+            dir: 'R', ts: 100, conn: "fd:20".into(), payload: r_buf, wall_ns: 100, parent_ctx: None,
+        });
+        // Flush pending_r (ring dedup buffer) with an outgoing client write on fd 21.
+        let _ = dec.push_parsed_line(http1::Line {
+            dir: 'W', ts: 150, conn: "fd:21".into(), payload: b"GET /downstream HTTP/1.1\r\n\r\n".to_vec(), wall_ns: 150, parent_ctx: None,
+        });
+        let spans = dec.push_parsed_line(http1::Line {
+            dir: 'R', ts: 180, conn: "fd:21".into(), payload: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), wall_ns: 180, parent_ctx: None,
+        });
+        let mut all = spans;
+        all.extend(dec.finish());
+        let client_span = all.iter().find(|s| s.kind == "CLIENT").expect("client span");
+        assert!(
+            client_span.parent_span_id.is_some(),
+            "H2/gRPC SERVER must register with TokioCorrelator so downstream CLIENT inherits parent_span_id"
+        );
     }
 }
