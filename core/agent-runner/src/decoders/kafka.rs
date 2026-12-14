@@ -50,6 +50,59 @@ impl KafkaDecoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
+        if l.dir == 'W' && l.payload.starts_with(b"KFKC ") {
+            let text = String::from_utf8_lossy(&l.payload[5..]);
+            let mut parts = text.splitn(6, ' ');
+            let Some(op) = parts.next() else { return };
+            let Some(rc) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { return };
+            let Some(partition) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { return };
+            let Some(offset) = parts.next().and_then(|s| s.parse::<i64>().ok()) else { return };
+            let Some(body_size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else { return };
+            let topic = parts.next().unwrap_or("").trim();
+            if topic.is_empty() {
+                return;
+            }
+            let (trace_id, span_id, parent_span_id, trace_flags) = match &l.parent_ctx {
+                Some((t, p, f)) => (t.clone(), next_id(8), Some(p.clone()), *f),
+                None => (next_id(16), next_id(8), None, 1),
+            };
+            let is_pub = op == "publish";
+            let mut attributes = BTreeMap::new();
+            attributes.insert("messaging.system".into(), json!("kafka"));
+            attributes.insert("messaging.destination.name".into(), json!(topic));
+            attributes.insert("messaging.operation.type".into(), json!(if is_pub { "publish" } else { "receive" }));
+            attributes.insert("messaging.client.id".into(), json!("rdkafka"));
+            attributes.insert("messaging.message.body.size".into(), json!(body_size));
+            if partition >= 0 {
+                attributes.insert("messaging.kafka.destination.partition".into(), json!(partition));
+            }
+            if offset >= 0 {
+                attributes.insert("messaging.kafka.message.offset".into(), json!(offset));
+            }
+            attributes.insert("agent.messaging.source".into(), json!(self.source));
+            attributes.insert("agent.messaging.driver".into(), json!("librdkafka"));
+            let (status, outcome) = if rc != 0 {
+                attributes.insert("error.type".into(), json!(format!("RDKAFKA_ERR_{rc}")));
+                ("ERROR".into(), Some("error".into()))
+            } else {
+                ("UNSET".into(), Some("ok".into()))
+            };
+            out.push(SpanRecord {
+                service_name: self.service.clone(),
+                trace_id,
+                span_id,
+                parent_span_id,
+                trace_flags,
+                kind: if is_pub { "PRODUCER" } else { "CONSUMER" }.into(),
+                name: format!("{topic} {}", if is_pub { "publish" } else { "receive" }),
+                start_unix_ns: l.wall_ns as u64,
+                duration_ns: 0,
+                status,
+                outcome,
+                attributes,
+            });
+            return;
+        }
         let buf = &l.payload;
         let mut pos = 0;
         while pos + 8 <= buf.len() {
@@ -749,5 +802,50 @@ mod tests {
         let serialized = serde_json::to_string(&spans).unwrap();
         assert!(!serialized.contains("SECRET_KEY"));
         assert!(!serialized.contains("SECRET_KAFKA_VALUE"));
+    }
+
+    #[test]
+    fn decodes_rdkafka_ffi_produce_and_consume_with_tokio_parent_ctx() {
+        let mut dec = KafkaDecoder::new("ingest-svc".into(), "preload_ffi".into());
+        let mut seq = 0u64;
+        let mut next_id = |n: usize| { seq += 1; format!("{:0w$x}", seq, w = n * 2) };
+        let mut spans = vec![];
+        let ctx = Some(("ffffffffffffffffffffffffffffffff".into(), "6666666666666666".into(), 1));
+
+        dec.process(
+            &Line {
+                dir: 'W',
+                ts: 100,
+                conn: "0x1".into(),
+                payload: b"KFKC publish 0 2 -1 128 payments.events".to_vec(),
+                wall_ns: 100,
+                parent_ctx: ctx,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        dec.process(
+            &Line {
+                dir: 'W',
+                ts: 200,
+                conn: "0x2".into(),
+                payload: b"KFKC receive 0 2 9042 64 payments.events".to_vec(),
+                wall_ns: 200,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].kind, "PRODUCER");
+        assert_eq!(spans[0].name, "payments.events publish");
+        assert_eq!(spans[0].parent_span_id.as_deref(), Some("6666666666666666"));
+        assert_eq!(spans[0].attributes["messaging.kafka.destination.partition"], 2);
+        assert_eq!(spans[0].attributes["agent.messaging.driver"], "librdkafka");
+
+        assert_eq!(spans[1].kind, "CONSUMER");
+        assert_eq!(spans[1].name, "payments.events receive");
+        assert_eq!(spans[1].attributes["messaging.kafka.message.offset"], 9042);
     }
 }

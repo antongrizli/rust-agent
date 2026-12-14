@@ -1257,6 +1257,73 @@ void *PQexecPrepared(void *conn, const char *stmtName, int nParams, const char *
     return res;
 }
 
+/* ---------- 1e. rdkafka / librdkafka C ABI interposition (Tokio-thread correlation) ---------- */
+struct rdkafka_msg_abi {
+    int err;
+    void *rkt;
+    int32_t partition;
+    void *payload;
+    size_t len;
+    void *key;
+    size_t key_len;
+    int64_t offset;
+    void *_private;
+};
+
+typedef const char *(*rdk_topic_name_fn)(const void *);
+typedef int (*rdk_produce_fn)(void *, int32_t, int, void *, size_t, const void *, size_t, void *);
+typedef struct rdkafka_msg_abi *(*rdk_consumer_poll_fn)(void *, int);
+
+static rdk_topic_name_fn real_rd_kafka_topic_name;
+static rdk_produce_fn real_rd_kafka_produce;
+static rdk_consumer_poll_fn real_rd_kafka_consumer_poll;
+
+static void rdk_emit_event(void *key, const char *op, int rc, int32_t part, int64_t offset, size_t plen, const char *topic)
+{
+    if (!enable_kafka || out_fd < 0 || !topic || !topic[0])
+        return;
+    char rec[320];
+    int n = snprintf(rec, sizeof(rec), "KFKC %s %d %d %lld %zu %.180s",
+                     op, rc, (int)part, (long long)offset, plen, topic);
+    if (n > 0) {
+        size_t len = (size_t)n >= sizeof(rec) ? sizeof(rec) - 1 : (size_t)n;
+        emit_event('W', (const uint8_t *)rec, len, key);
+    }
+}
+
+int rd_kafka_produce(void *rkt, int32_t partition, int msgflags, void *payload, size_t len,
+                     const void *key, size_t keylen, void *msg_opaque)
+{
+    if (!real_rd_kafka_produce)
+        real_rd_kafka_produce = (rdk_produce_fn)dlsym(RTLD_NEXT, "rd_kafka_produce");
+    if (!real_rd_kafka_produce)
+        return -1;
+    int rc = real_rd_kafka_produce(rkt, partition, msgflags, payload, len, key, keylen, msg_opaque);
+    if (enable_kafka && rkt) {
+        if (!real_rd_kafka_topic_name)
+            real_rd_kafka_topic_name = (rdk_topic_name_fn)dlsym(RTLD_NEXT, "rd_kafka_topic_name");
+        const char *topic = real_rd_kafka_topic_name ? real_rd_kafka_topic_name(rkt) : NULL;
+        rdk_emit_event(rkt, "publish", rc, partition, -1, len, topic);
+    }
+    return rc;
+}
+
+struct rdkafka_msg_abi *rd_kafka_consumer_poll(void *rk, int timeout_ms)
+{
+    if (!real_rd_kafka_consumer_poll)
+        real_rd_kafka_consumer_poll = (rdk_consumer_poll_fn)dlsym(RTLD_NEXT, "rd_kafka_consumer_poll");
+    if (!real_rd_kafka_consumer_poll)
+        return NULL;
+    struct rdkafka_msg_abi *msg = real_rd_kafka_consumer_poll(rk, timeout_ms);
+    if (enable_kafka && msg && msg->rkt) {
+        if (!real_rd_kafka_topic_name)
+            real_rd_kafka_topic_name = (rdk_topic_name_fn)dlsym(RTLD_NEXT, "rd_kafka_topic_name");
+        const char *topic = real_rd_kafka_topic_name ? real_rd_kafka_topic_name(msg->rkt) : NULL;
+        rdk_emit_event(rk, "receive", msg->err, msg->partition, msg->offset, msg->len, topic);
+    }
+    return msg;
+}
+
 typedef int (*close_fn)(int);
 static close_fn real_close;
 
