@@ -9,6 +9,7 @@ const MAX_PENDING: usize = 4096;
 const MAX_CONNS: usize = 1024;
 
 struct Pending {
+    is_server: bool,
     wall_ns: u128,
     ts: u64,
     method: String,
@@ -18,7 +19,6 @@ struct Pending {
 }
 
 pub struct LiveDecoder {
-    server: bool,
     service: String,
     source: String,
     fifo_h1: bool,
@@ -26,21 +26,22 @@ pub struct LiveDecoder {
     http_client: bool,
     traceparent_extract: bool,
     pending_r: HashMap<String, http1::Line>,
-    h1_by_conn: HashMap<String, Pending>,
-    h1_fifo: VecDeque<Pending>,
+    h1_by_conn: HashMap<(bool, String), Pending>,
+    h1_fifo_srv: VecDeque<Pending>,
+    h1_fifo_cli: VecDeque<Pending>,
     h2_conns: HashMap<String, bool>,
     h2_decoders: HashMap<(String, char), http2::Hpack>,
     h2_continuations: HashMap<(String, char, u32), Vec<u8>>,
-    h2_pending: HashMap<u32, Pending>,
+    h2_pending: HashMap<(bool, u32), Pending>,
     last_ts: u64,
     crash_signal: Option<i32>,
     rnd_seq: u64,
 }
 
 impl LiveDecoder {
-    pub fn new(server: bool, service: String, source: String, fifo_h1: bool) -> Self {
+    /// Auto-detects SERVER and CLIENT spans per connection/stream direction.
+    pub fn new_auto(service: String, source: String, fifo_h1: bool) -> Self {
         Self {
-            server,
             service,
             source,
             fifo_h1,
@@ -49,7 +50,8 @@ impl LiveDecoder {
             traceparent_extract: true,
             pending_r: HashMap::new(),
             h1_by_conn: HashMap::new(),
-            h1_fifo: VecDeque::new(),
+            h1_fifo_srv: VecDeque::new(),
+            h1_fifo_cli: VecDeque::new(),
             h2_conns: HashMap::new(),
             h2_decoders: HashMap::new(),
             h2_continuations: HashMap::new(),
@@ -60,15 +62,16 @@ impl LiveDecoder {
         }
     }
 
+    #[cfg(test)]
+    pub fn new(server: bool, service: String, source: String, fifo_h1: bool) -> Self {
+        Self::new_auto(service, source, fifo_h1).with_sensors(server, !server, true)
+    }
+
     pub fn with_sensors(mut self, http_server: bool, http_client: bool, traceparent_extract: bool) -> Self {
         self.http_server = http_server;
         self.http_client = http_client;
         self.traceparent_extract = traceparent_extract;
         self
-    }
-
-    pub fn allows_current_role(&self) -> bool {
-        if self.server { self.http_server } else { self.http_client }
     }
 
     pub fn crash_signal(&self) -> Option<i32> {
@@ -77,7 +80,7 @@ impl LiveDecoder {
 
     #[cfg(test)]
     pub fn pending_count(&self) -> usize {
-        self.h1_by_conn.len() + self.h1_fifo.len() + self.h2_pending.len()
+        self.h1_by_conn.len() + self.h1_fifo_srv.len() + self.h1_fifo_cli.len() + self.h2_pending.len()
     }
 
     fn next_id(&mut self, bytes: usize) -> String {
@@ -95,7 +98,7 @@ impl LiveDecoder {
 
     fn build_span(&mut self, p: Pending, end_ts: u64, status_code: Option<u16>, crash_sig: Option<&str>) -> SpanRecord {
         let ctx = if self.traceparent_extract { &p.ctx } else { &None };
-        let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, self.server) {
+        let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, p.is_server) {
             (Some((t, s, f)), true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
             (Some((t, s, f)), false) => (t.clone(), s.clone(), None, *f),
             (None, _) => (self.next_id(16), self.next_id(8), None, 1),
@@ -127,7 +130,7 @@ impl LiveDecoder {
             span_id,
             parent_span_id,
             trace_flags,
-            kind: if self.server { "SERVER" } else { "CLIENT" }.into(),
+            kind: if p.is_server { "SERVER" } else { "CLIENT" }.into(),
             name: p.method,
             start_unix_ns: p.wall_ns as u64,
             duration_ns: end_ts.saturating_sub(p.ts),
@@ -138,36 +141,39 @@ impl LiveDecoder {
     }
 
     fn process_h1(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>) {
-        let (req_dir, res_dir) = if self.server { ('R', 'W') } else { ('W', 'R') };
-        if l.dir == req_dir {
-            if let Some((method, path)) = http1::request(&l.payload) {
-                let item = Pending {
-                    wall_ns: l.wall_ns,
-                    ts: l.ts,
-                    method,
-                    path,
-                    proto: "1.1",
-                    ctx: http1::traceparent(&l.payload),
-                };
-                if self.fifo_h1 {
-                    if self.h1_fifo.len() >= MAX_PENDING {
-                        self.h1_fifo.pop_front();
-                    }
-                    self.h1_fifo.push_back(item);
-                } else {
-                    if self.h1_by_conn.len() >= MAX_PENDING {
-                        self.h1_by_conn.clear();
-                    }
-                    self.h1_by_conn.insert(l.conn.clone(), item);
-                }
+        if let Some((method, path)) = http1::request(&l.payload) {
+            let is_server = l.dir == 'R';
+            if (is_server && !self.http_server) || (!is_server && !self.http_client) {
+                return;
             }
-        } else if l.dir == res_dir
-            && let Some(code) = http1::status(&l.payload)
-        {
-            let p = if self.fifo_h1 {
-                self.h1_fifo.pop_front()
+            let item = Pending {
+                is_server,
+                wall_ns: l.wall_ns,
+                ts: l.ts,
+                method,
+                path,
+                proto: "1.1",
+                ctx: http1::traceparent(&l.payload),
+            };
+            if self.fifo_h1 {
+                let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
+                if q.len() >= MAX_PENDING {
+                    q.pop_front();
+                }
+                q.push_back(item);
             } else {
-                self.h1_by_conn.remove(&l.conn)
+                if self.h1_by_conn.len() >= MAX_PENDING {
+                    self.h1_by_conn.clear();
+                }
+                self.h1_by_conn.insert((is_server, l.conn.clone()), item);
+            }
+        } else if let Some(code) = http1::status(&l.payload) {
+            let is_server = l.dir == 'W';
+            let p = if self.fifo_h1 {
+                let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
+                q.pop_front()
+            } else {
+                self.h1_by_conn.remove(&(is_server, l.conn.clone()))
             };
             if let Some(p) = p {
                 out.push(self.build_span(p, l.ts, Some(code), None));
@@ -192,7 +198,6 @@ impl LiveDecoder {
         if frags.is_empty() {
             return;
         }
-        let (req_dir, res_dir) = if self.server { ('R', 'W') } else { ('W', 'R') };
         let dec = self
             .h2_decoders
             .entry((l.conn.clone(), l.dir))
@@ -219,31 +224,30 @@ impl LiveDecoder {
             };
             let Some(hdrs) = dec.decode_block(block) else { continue };
             let stream_id = frag.stream;
-            if l.dir == req_dir {
-                let (mut method, mut path, mut ctx) = (None, None, None);
-                for (k, v) in hdrs {
-                    match k.as_str() {
-                        ":method" => method = Some(v),
-                        ":path" => path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned()),
-                        "traceparent" => ctx = http2::parse_traceparent(&v),
-                        _ => {}
-                    }
+            let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
+            for (k, v) in hdrs {
+                match k.as_str() {
+                    ":method" => method = Some(v),
+                    ":path" => path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned()),
+                    ":status" => status_code = v.parse::<u16>().ok(),
+                    "traceparent" => ctx = http2::parse_traceparent(&v),
+                    _ => {}
                 }
-                if let (Some(method), Some(path)) = (method, path) {
+            }
+            if let (Some(method), Some(path)) = (method, path) {
+                let is_server = l.dir == 'R';
+                if (is_server && self.http_server) || (!is_server && self.http_client) {
                     if self.h2_pending.len() >= MAX_PENDING {
                         self.h2_pending.clear();
                     }
                     self.h2_pending.insert(
-                        stream_id,
-                        Pending { wall_ns: l.wall_ns, ts: l.ts, method, path, proto: "2", ctx },
+                        (is_server, stream_id),
+                        Pending { is_server, wall_ns: l.wall_ns, ts: l.ts, method, path, proto: "2", ctx },
                     );
                 }
-            } else if l.dir == res_dir {
-                let code = hdrs
-                    .iter()
-                    .find(|(k, _)| k == ":status")
-                    .and_then(|(_, v)| v.parse::<u16>().ok());
-                if let (Some(code), Some(p)) = (code, self.h2_pending.remove(&stream_id)) {
+            } else if let Some(code) = status_code {
+                let is_server = l.dir == 'W';
+                if let Some(p) = self.h2_pending.remove(&(is_server, stream_id)) {
                     completed.push((p, code));
                 }
             }
@@ -255,7 +259,7 @@ impl LiveDecoder {
 
     fn dispatch(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         self.last_ts = self.last_ts.max(line.ts);
-        if !self.allows_current_role() {
+        if !self.http_server && !self.http_client {
             return;
         }
         self.process_h1(&line, out);
@@ -315,9 +319,10 @@ impl LiveDecoder {
         let mut out = self.finish();
         let end_ts = self.last_ts;
         let h1_c: Vec<_> = self.h1_by_conn.drain().map(|(_, v)| v).collect();
-        let h1_f: Vec<_> = self.h1_fifo.drain(..).collect();
+        let h1_fs: Vec<_> = self.h1_fifo_srv.drain(..).collect();
+        let h1_fc: Vec<_> = self.h1_fifo_cli.drain(..).collect();
         let h2_p: Vec<_> = self.h2_pending.drain().map(|(_, v)| v).collect();
-        for p in h1_c.into_iter().chain(h1_f).chain(h2_p) {
+        for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
             out.push(self.build_span(p, end_ts, None, Some(sig_name)));
         }
         out
@@ -399,6 +404,26 @@ mod tests {
         assert_eq!(sp[0].attributes["url.path"], "/cont/path");
         assert_eq!(sp[0].attributes["http.response.status_code"], 200);
         assert_eq!(sp[0].attributes["network.protocol.version"], "2");
+        assert_eq!(dec.pending_count(), 0);
+    }
+
+    #[test]
+    fn auto_detects_simultaneous_server_and_client_h1_and_h2() {
+        let mut dec = LiveDecoder::new_auto("gateway".into(), "preload_rustls_trampoline".into(), true);
+        // Incoming SERVER HTTP/1.1 request, while handling it the server makes an outgoing CLIENT HTTP/1.1 call!
+        let mut spans = vec![];
+        spans.extend(dec.push_line(1, "R 10 1 0xdec1 40 GET /api/orders HTTP/1.1\\x0d\\x0a\\x0d\\x0a"));
+        spans.extend(dec.push_line(2, "W 20 1 0xenc2 40 GET /upstream/inv HTTP/1.1\\x0d\\x0a\\x0d\\x0a"));
+        spans.extend(dec.push_line(3, "R 30 1 0xdec2 20 HTTP/1.1 200 OK\\x0d\\x0a\\x0d\\x0a"));
+        spans.extend(dec.push_line(4, "W 40 1 0xenc1 22 HTTP/1.1 201 Created\\x0d\\x0a\\x0d\\x0a"));
+        spans.extend(dec.finish());
+        assert_eq!(spans.len(), 2);
+        let cli = spans.iter().find(|s| s.kind == "CLIENT").unwrap();
+        let srv = spans.iter().find(|s| s.kind == "SERVER").unwrap();
+        assert_eq!(cli.attributes["url.path"], "/upstream/inv");
+        assert_eq!(cli.attributes["http.response.status_code"], 200);
+        assert_eq!(srv.attributes["url.path"], "/api/orders");
+        assert_eq!(srv.attributes["http.response.status_code"], 201);
         assert_eq!(dec.pending_count(), 0);
     }
 }

@@ -100,11 +100,78 @@ static int is_http1_request(const uint8_t *buf, size_t len)
             memcmp(buf, "PATCH ", 6) == 0 || memcmp(buf, "HEAD ", 5) == 0);
 }
 
-/* If buf is an HTTP/1.1 request without traceparent, returns newly allocated modified buffer. */
+/* If buf contains an HTTP/2 client request HEADERS frame without traceparent,
+ * appends an HPACK literal-without-indexing traceparent field (69 bytes, no dynamic table mutation). */
+static uint8_t *maybe_inject_h2_traceparent(const uint8_t *buf, size_t len, size_t *out_len)
+{
+    if (!inject_w3c || len < 11 || len > 16384)
+        return NULL;
+    size_t pos = 0;
+    if (len >= 24 && memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0)
+        pos = 24;
+    while (pos + 9 <= len) {
+        size_t flen = ((size_t)buf[pos] << 16) | ((size_t)buf[pos + 1] << 8) | (size_t)buf[pos + 2];
+        uint8_t ftype = buf[pos + 3];
+        uint8_t fflags = buf[pos + 4];
+        uint32_t sid = (((uint32_t)buf[pos + 5] & 0x7fu) << 24) | ((uint32_t)buf[pos + 6] << 16)
+                     | ((uint32_t)buf[pos + 7] << 8) | (uint32_t)buf[pos + 8];
+        if (pos + 9 + flen > len)
+            return NULL;
+        /* Client request HEADERS: type=1, END_HEADERS=0x04, no PADDED=0x08, odd stream id > 0 */
+        if (ftype == 1 && (fflags & 0x04) && !(fflags & 0x08) && sid > 0 && (sid & 1u) == 1
+            && flen >= 2 && flen <= 15000) {
+            size_t hdr_off = pos + 9 + ((fflags & 0x20) ? 5 : 0);
+            if (hdr_off >= pos + 9 + flen)
+                return NULL;
+            const uint8_t *hb = buf + hdr_off;
+            size_t hblen = (pos + 9 + flen) - hdr_off;
+            /* Skip server responses (starting with :status indexed 0x88..0x8e or literal 0x48/0x08/0x18). */
+            if ((hb[0] >= 0x88 && hb[0] <= 0x8e) || hb[0] == 0x48 || hb[0] == 0x08 || hb[0] == 0x18)
+                return NULL;
+            /* Skip if traceparent already present. */
+            for (size_t i = 0; i + 11 <= hblen; i++) {
+                if (memcmp(hb + i, "traceparent", 11) == 0)
+                    return NULL;
+            }
+            /* Build 69-byte HPACK literal-without-indexing field: 0x00 0x0b "traceparent" 0x37 "00-..-..-01" */
+            uint8_t field[69];
+            char tid[33], sid_hex[17], tp[64];
+            rand_hex(tid, 16); tid[32] = '\0';
+            rand_hex(sid_hex, 8); sid_hex[16] = '\0';
+            snprintf(tp, sizeof(tp), "00-%s-%s-01", tid, sid_hex);
+            field[0] = 0x00;
+            field[1] = 0x0b;
+            memcpy(field + 2, "traceparent", 11);
+            field[13] = 0x37;
+            memcpy(field + 14, tp, 55);
+
+            size_t insert_at = pos + 9 + flen;
+            size_t new_flen = flen + sizeof(field);
+            uint8_t *copy = (uint8_t *)malloc(len + sizeof(field));
+            if (!copy)
+                return NULL;
+            memcpy(copy, buf, insert_at);
+            copy[pos]     = (uint8_t)((new_flen >> 16) & 0xff);
+            copy[pos + 1] = (uint8_t)((new_flen >> 8) & 0xff);
+            copy[pos + 2] = (uint8_t)(new_flen & 0xff);
+            memcpy(copy + insert_at, field, sizeof(field));
+            if (insert_at < len)
+                memcpy(copy + insert_at + sizeof(field), buf + insert_at, len - insert_at);
+            *out_len = len + sizeof(field);
+            return copy;
+        }
+        pos += 9 + flen;
+    }
+    return NULL;
+}
+
+/* If buf is an HTTP/1.1 or HTTP/2 client request without traceparent, returns newly allocated modified buffer. */
 static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t *out_len)
 {
-    if (!inject_w3c || !is_http1_request(buf, len) || len > 16384)
+    if (!inject_w3c || len > 16384)
         return NULL;
+    if (!is_http1_request(buf, len))
+        return maybe_inject_h2_traceparent(buf, len, out_len);
     const uint8_t *end = NULL;
     for (size_t i = 0; i + 4 <= len; i++) {
         if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {

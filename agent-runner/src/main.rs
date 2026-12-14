@@ -23,8 +23,25 @@ use std::{
 use strategy::{Facts, Mode, Strategy, select};
 use stream::LiveDecoder;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Auto,
+    Server,
+    Client,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::Auto => "auto",
+            Role::Server => "server",
+            Role::Client => "client",
+        }
+    }
+}
+
 struct Opts {
-    server: bool,
+    role: Role,
     config_path: Option<PathBuf>,
     meta_out: Option<String>,
     cfg: AgentConfig,
@@ -33,7 +50,7 @@ struct Opts {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: rust-agent-run [--config FILE] [--role server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
+        "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
          \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS] [--inject-w3c] -- <binary> [args...]"
     );
@@ -41,7 +58,7 @@ fn usage() -> ExitCode {
 }
 
 fn parse() -> Result<Opts, String> {
-    let mut server = true;
+    let mut role = Role::Auto;
     let mut config_path: Option<PathBuf> = None;
     let mut meta_out: Option<String> = None;
     let mut cli_service: Option<String> = None;
@@ -60,8 +77,9 @@ fn parse() -> Result<Opts, String> {
     while let Some(x) = a.next() {
         match x.as_str() {
             "--config" => config_path = Some(PathBuf::from(a.next().ok_or("missing --config value")?)),
-            "--role" => server = match a.next().ok_or("missing --role value")?.as_str() {
-                "server" => true, "client" => false, v => return Err(format!("invalid --role: {v}")),
+            "--role" => role = match a.next().ok_or("missing --role value")?.as_str() {
+                "auto" => Role::Auto, "server" => Role::Server, "client" => Role::Client,
+                v => return Err(format!("invalid --role: {v}")),
             },
             "--service" => cli_service = Some(a.next().ok_or("missing --service value")?),
             "--spans-out" => cli_spans_out = Some(a.next().ok_or("missing --spans-out value")?),
@@ -104,9 +122,14 @@ fn parse() -> Result<Opts, String> {
     if let Some(v) = cli_flush_ms { cfg.flush_ms = v; }
     if let Some(v) = cli_shutdown_ms { cfg.shutdown_ms = v; }
     if cli_inject_w3c { cfg.sensors.traceparent_inject = true; }
+    match role {
+        Role::Server => cfg.sensors.http_client = false,
+        Role::Client => cfg.sensors.http_server = false,
+        Role::Auto => {}
+    }
     cfg.apply_app_autodetect(&cmd[0]);
 
-    Ok(Opts { server, config_path, meta_out, cfg, cmd })
+    Ok(Opts { role, config_path, meta_out, cfg, cmd })
 }
 
 fn sig_name(sig: i32) -> &'static str {
@@ -386,11 +409,10 @@ fn main() -> ExitCode {
                 cmd.env("RUST_AGENT_DISABLE_CRASH_HANDLER", "1");
             }
             let b_tls = batcher.clone();
-            let (srv_role, svc, is_rustls) = (o.server, svc_name.clone(), !facts.libssl);
+            let (svc, is_rustls) = (svc_name.clone(), !facts.libssl);
             let (s_srv, s_cli, s_tp) = (sensors.http_server, sensors.http_client, sensors.traceparent_extract);
             let handle = thread::spawn(move || {
-                let mut dec = LiveDecoder::new(
-                    srv_role,
+                let mut dec = LiveDecoder::new_auto(
                     svc,
                     if is_rustls { "preload_rustls_trampoline" } else { "preload_ssl_interpose" }.into(),
                     is_rustls,
@@ -429,8 +451,8 @@ fn main() -> ExitCode {
             let interval = if sensors.metrics && o.cfg.otlp.metrics_endpoint.is_some() { 1000 } else { 10000 };
             let conf = json!({"enabled": true, "service_name": svc_name,
                 "sensors": {
-                    "http_server": sensors.http_server && o.server,
-                    "http_client": sensors.http_client && !o.server,
+                    "http_server": sensors.http_server,
+                    "http_client": sensors.http_client,
                     "tls": sensors.tls_openssl || sensors.tls_rustls
                 },
                 "runtime": {"metrics_interval_ms": interval, "shutdown_ms": 500}});
@@ -454,7 +476,7 @@ fn main() -> ExitCode {
 
         let mut tower = None;
         if has(Strategy::Tower) {
-            let role = if o.server { "https-server" } else { "https-client" };
+            let role = if o.role == Role::Client { "https-client" } else { "https-server" };
             tower = Command::new(tool("tower-events")).args([role, &svc_name])
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok();
         }
@@ -507,7 +529,7 @@ fn main() -> ExitCode {
             notes.push("child_not_stopped_before_attach".into());
         } else if has(Strategy::EbpfOpenssl) {
             let lib = libssl_name.as_deref().and_then(find_lib);
-            let dec = LiveDecoder::new(o.server, svc_name.clone(), "ebpf_ssl_uprobe".into(), false)
+            let dec = LiveDecoder::new_auto(svc_name.clone(), "ebpf_ssl_uprobe".into(), false)
                 .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract);
             match lib {
                 Some(l) if facts.ring_uprobe => {
@@ -539,7 +561,7 @@ fn main() -> ExitCode {
             }
         } else if has(Strategy::EbpfRustls) {
             if let (Some(e), Some(d), Some(g)) = (enc_off, dec_off, gmult_off) {
-                let dec = LiveDecoder::new(o.server, svc_name.clone(), "ebpf_rustls_ring_uprobe".into(), true)
+                let dec = LiveDecoder::new_auto(svc_name.clone(), "ebpf_rustls_ring_uprobe".into(), true)
                     .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract);
                 if let Ok(c) = Command::new(&ring_bin)
                     .arg(&ring_obj)
@@ -625,7 +647,7 @@ fn main() -> ExitCode {
     let meta = json!({
         "agent_runner": true, "binary": target, "service": svc_name,
         "config_source": o.cfg.config_source,
-        "role": if o.server {"server"} else {"client"},
+        "role": o.role.as_str(),
         "sensors": {
             "http_server": sensors.http_server, "http_client": sensors.http_client,
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
