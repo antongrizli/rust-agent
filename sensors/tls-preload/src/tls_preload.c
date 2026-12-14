@@ -48,6 +48,7 @@ static uint8_t h2c_fds[4096];
 static uint8_t mysql_fds[4096];
 static uint8_t kafka_fds[4096];
 static uint8_t amqp_fds[4096];
+static uint8_t pg_fds[4096];
 static uint8_t http_hdr_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
@@ -578,7 +579,7 @@ static int looks_like_pg_v3(const uint8_t *buf, size_t len)
     case 'Z': return mlen == 5 && len >= 6 && (buf[5] == 'I' || buf[5] == 'T' || buf[5] == 'E');
     case '1': case '2': case '3': case 'n': case 'I': case 'S':
         return mlen == 4 && len >= 5;
-    case 'T': case 'D': case 't':
+    case 'T': case 'D': case 't': case 'N': case 'A':
         return mlen >= 6 && (1u + mlen) <= len;
     default:
         return 0;
@@ -781,10 +782,20 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
-    int is_pg = !is_h2c && !is_mysql && !is_amqp && !is_kafka && enable_postgres && looks_like_pg_v3(buf, len);
+    int is_pg = 0;
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && enable_postgres) {
+        if (fd < 4096 && pg_fds[fd]) {
+            is_pg = 1;
+        } else if (looks_like_pg_v3(buf, len) && is_tcp_socket(fd)) {
+            if (fd < 4096)
+                pg_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
     int is_redis = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
     int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
-    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && capture_plain_http
+    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && capture_plain_http
                        && dir == 'R' && fd < 4096 && http_hdr_fds[fd];
     int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
     if (is_http && dir == 'R' && fd < 4096) {
@@ -795,7 +806,7 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     }
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && !is_http)
         return;
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_tcp_socket(fd))
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_tcp_socket(fd))
         return;
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
@@ -812,6 +823,7 @@ int close(int fd)
         mysql_fds[fd] = 0;
         amqp_fds[fd] = 0;
         kafka_fds[fd] = 0;
+        pg_fds[fd] = 0;
         http_hdr_fds[fd] = 0;
     }
     return real_close ? real_close(fd) : -1;

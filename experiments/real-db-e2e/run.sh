@@ -101,6 +101,54 @@ for srv in order_srvs:
         assert srv_start <= ch_start and ch_end <= srv_end, (
             f"child {ch['name']} [{ch_start}..{ch_end}] outside parent {srv['name']} [{srv_start}..{srv_end}]"
         )
+    pg_by_name = {s["name"]: s for s in children if s["attributes"].get("db.system") == "postgresql"}
+    assert pg_by_name["INSERT orders"]["start_unix_ns"] + pg_by_name["INSERT orders"]["duration_ns"] <= pg_by_name["SELECT orders"]["start_unix_ns"], (
+        "JSONL INSERT must finish before sequential SELECT starts", pg_by_name
+    )
+
+# Also verify the live Jaeger v2 OTLP traces (second run against existing Postgres table!)
+import datetime, urllib.parse
+time.sleep(1.5)
+now = datetime.datetime.now(datetime.timezone.utc)
+qs = urllib.parse.urlencode({
+    "query.service_name": "orders-api-real",
+    "query.start_time_min": (now - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "query.start_time_max": (now + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "query.search_depth": "20",
+})
+j_raw = urllib.request.urlopen(f"http://rust-agent-jaeger:16686/api/v3/traces?{qs}", timeout=5).read().decode()
+j_by_tid = {}
+for line in j_raw.splitlines():
+    if not line.strip():
+        continue
+    for rs in json.loads(line).get("result", {}).get("resourceSpans", []):
+        for ss in rs.get("scopeSpans", []):
+            for sp in ss.get("spans", []):
+                j_by_tid.setdefault(sp["traceId"], []).append(sp)
+order_j_traces = []
+for tid, j_spans in j_by_tid.items():
+    srvs = [s for s in j_spans if s["name"].startswith("GET /orders/")]
+    if srvs:
+        order_j_traces.append((srvs[0], j_spans))
+assert len(order_j_traces) == 3, f"expected 3 Jaeger /orders/ traces, got {len(order_j_traces)}"
+for srv, j_spans in order_j_traces:
+    srv_start = int(srv["startTimeUnixNano"])
+    srv_end = int(srv["endTimeUnixNano"])
+    children = [s for s in j_spans if s["spanId"] != srv["spanId"]]
+    assert sorted(s["name"] for s in children) == ["GET", "INSERT orders", "SELECT orders", "SET"], (
+        srv["name"], [s["name"] for s in children]
+    )
+    for ch in children:
+        ch_start = int(ch["startTimeUnixNano"])
+        ch_end = int(ch["endTimeUnixNano"])
+        assert srv_start <= ch_start and ch_end <= srv_end, (
+            f"Jaeger child {ch['name']} [{ch_start}..{ch_end}] outside parent {srv['name']} [{srv_start}..{srv_end}]"
+        )
+    by_op = {s["name"]: s for s in children}
+    assert int(by_op["INSERT orders"]["endTimeUnixNano"]) <= int(by_op["SELECT orders"]["startTimeUnixNano"]), (
+        f"Jaeger INSERT overlaps SELECT in {srv['name']}: {by_op['INSERT orders']} vs {by_op['SELECT orders']}"
+    )
+print("JAEGER_V2_TIMELINE_VERIFIED_OK")
 print("REAL_DB_E2E_ZERO_CODE_CORRELATION_OK")
 PY
 echo "==> Done! Jaeger v2 UI is live at http://localhost:16686 (service: orders-api-real)"

@@ -233,6 +233,7 @@ fn is_known_pg_tag(tag: u8) -> bool {
         tag,
         b'Q' | b'P' | b'B' | b'E' | b'S' | b'C' | b'D' | b'H' | b'X'
             | b'1' | b'2' | b'3' | b'T' | b'Z' | b'I' | b'n' | b't' | b's' | b'N' | b'A'
+            | b'K' | b'R' | b'v'
     )
 }
 
@@ -498,5 +499,63 @@ mod tests {
         assert_eq!(spans[0].status, "ERROR");
         assert_eq!(spans[0].attributes["db.response.status_code"], "42P01");
         assert_eq!(spans[0].attributes["error.type"], "42P01");
+    }
+
+    #[test]
+    fn decodes_notice_response_before_command_complete_without_queue_shift() {
+        let mut pg = PgDecoder::new("svc".into(), "preload_plain_pg".into());
+        let mut next_id = |n: usize| "2".repeat(n * 2);
+        let mut spans = vec![];
+
+        // CREATE TABLE IF NOT EXISTS on an existing table returns NoticeResponse ('N') + CommandComplete ('C') + ReadyForQuery ('Z')
+        let w1 = Line {
+            dir: 'W',
+            ts: 100,
+            conn: "0x1".into(),
+            payload: pg_msg(b'Q', b"CREATE TABLE IF NOT EXISTS orders (id INT)\0"),
+            wall_ns: 100,
+            parent_ctx: None,
+        };
+        let mut r1_payload = pg_msg(b'N', b"SNOTICE\0C42P07\0Mrelation \"orders\" already exists, skipping\0\0");
+        r1_payload.extend(pg_msg(b'C', b"CREATE TABLE\0"));
+        r1_payload.extend(pg_msg(b'Z', b"I"));
+        let r1 = Line {
+            dir: 'R',
+            ts: 200,
+            conn: "0x1".into(),
+            payload: r1_payload,
+            wall_ns: 200,
+            parent_ctx: None,
+        };
+        let w2 = Line {
+            dir: 'W',
+            ts: 500,
+            conn: "0x1".into(),
+            payload: pg_msg(b'Q', b"SELECT id FROM orders\0"),
+            wall_ns: 500,
+            parent_ctx: None,
+        };
+        let mut r2_payload = pg_msg(b'C', b"SELECT 1\0");
+        r2_payload.extend(pg_msg(b'Z', b"I"));
+        let r2 = Line {
+            dir: 'R',
+            ts: 650,
+            conn: "0x1".into(),
+            payload: r2_payload,
+            wall_ns: 650,
+            parent_ctx: None,
+        };
+
+        pg.process(&w1, &mut spans, &mut next_id);
+        pg.process(&r1, &mut spans, &mut next_id);
+        pg.process(&w2, &mut spans, &mut next_id);
+        pg.process(&r2, &mut spans, &mut next_id);
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(pg.pending_count(), 0);
+        assert_eq!(spans[0].name, "CREATE");
+        assert_eq!(spans[0].duration_ns, 100);
+        assert_eq!(spans[1].name, "SELECT orders");
+        assert_eq!(spans[1].duration_ns, 150);
     }
 }
