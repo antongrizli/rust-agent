@@ -7,8 +7,16 @@ use std::net::TcpListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
 
-const TRACE_ID: &str = "11111111111111111111111111111111";
-const PARENT_SPAN: &str = "1111111111111111";
+const TRACE_ID_LEN: usize = 16;
+
+fn rand_hex(nbytes: usize) -> String {
+    let mut b = vec![0u8; nbytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .unwrap();
+    b[0] |= 1;
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 fn start_mock_redis() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -23,14 +31,14 @@ fn start_mock_redis() -> u16 {
     port
 }
 
-fn start_mock_nats() -> u16 {
+fn start_mock_nats(trace_id: String, parent_span: String) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
         if let Ok((mut s, _)) = l.accept() {
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf);
-            let hdr = format!("NATS/1.0\r\ntraceparent: 00-{TRACE_ID}-{PARENT_SPAN}-01\r\n\r\n");
+            let hdr = format!("NATS/1.0\r\ntraceparent: 00-{trace_id}-{parent_span}-01\r\n\r\n");
             let body = "SECRET_NATS_MODERN";
             let msg = format!(
                 "HMSG modern.events 1 {} {}\r\n{hdr}{body}\r\n",
@@ -45,8 +53,10 @@ fn start_mock_nats() -> u16 {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    let trace_id = rand_hex(TRACE_ID_LEN);
+    let parent_span = rand_hex(8);
     let redis_port = start_mock_redis();
-    let nats_port = start_mock_nats();
+    let nats_port = start_mock_nats(trace_id.clone(), parent_span.clone());
 
     let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -81,7 +91,7 @@ async fn main() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = client
         .get(format!("http://{addr}/modern/42"))
-        .header("traceparent", format!("00-{TRACE_ID}-{PARENT_SPAN}-01"))
+        .header("traceparent", format!("00-{trace_id}-{parent_span}-01"))
         .send()
         .await
         .unwrap()

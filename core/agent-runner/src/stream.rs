@@ -608,6 +608,18 @@ impl LiveDecoder {
             return out;
         }
         let Some(line) = http1::parse_line(raw, wall_ns) else { return out };
+        self.push_parsed_into(line, &mut out);
+        out
+    }
+
+    /// Feed a pre-parsed `http1::Line` (e.g. from binary `TLS1` framing) without string decoding.
+    pub fn push_parsed_line(&mut self, line: http1::Line) -> Vec<SpanRecord> {
+        let mut out = vec![];
+        self.push_parsed_into(line, &mut out);
+        out
+    }
+
+    fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         if line.dir == 'R' {
             let body = line.payload.len().saturating_sub(15);
             if let Some(prev) = self.pending_r.remove(&line.conn) {
@@ -616,9 +628,9 @@ impl LiveDecoder {
                     && body >= 16
                     && prev.payload[..body] == line.payload[..body];
                 if is_dup {
-                    self.dispatch(line, &mut out);
+                    self.dispatch(line, out);
                 } else {
-                    self.dispatch(prev, &mut out);
+                    self.dispatch(prev, out);
                     self.pending_r.insert(line.conn.clone(), line);
                 }
             } else {
@@ -630,11 +642,10 @@ impl LiveDecoder {
         } else {
             let pending: Vec<_> = self.pending_r.drain().map(|(_, v)| v).collect();
             for p in pending {
-                self.dispatch(p, &mut out);
+                self.dispatch(p, out);
             }
-            self.dispatch(line, &mut out);
+            self.dispatch(line, out);
         }
-        out
     }
 
     pub fn finish(&mut self) -> Vec<SpanRecord> {
@@ -676,6 +687,43 @@ impl LiveDecoder {
         }
         out
     }
+}
+
+/// Read one binary `TLS1` frame (`\x1eTL1` + 28B header + optional 48B ctx + raw payload).
+pub fn read_tls1_frame(r: &mut impl std::io::Read, wall_ns: u128) -> std::io::Result<Option<http1::Line>> {
+    let mut hdr = [0u8; 32];
+    r.read_exact(&mut hdr)?;
+    if &hdr[..4] != b"\x1eTL1" {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad TLS1 magic"));
+    }
+    let dir = hdr[4] as char;
+    let has_ctx = hdr[5] != 0;
+    let flags = hdr[6] & 0x01;
+    let ts = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let key = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    let cap_len = u16::from_le_bytes(hdr[28..30].try_into().unwrap()) as usize;
+    if (dir != 'R' && dir != 'W') || cap_len > 4096 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TLS1 header"));
+    }
+    let parent_ctx = if has_ctx {
+        let mut cbuf = [0u8; 48];
+        r.read_exact(&mut cbuf)?;
+        let tid = std::str::from_utf8(&cbuf[..32]).ok().map(|s| s.to_ascii_lowercase());
+        let sid = std::str::from_utf8(&cbuf[32..48]).ok().map(|s| s.to_ascii_lowercase());
+        tid.zip(sid).map(|(t, s)| (t, s, flags))
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; cap_len];
+    r.read_exact(&mut payload)?;
+    Ok(Some(http1::Line {
+        dir,
+        ts,
+        conn: format!("0x{key:x}"),
+        payload,
+        wall_ns,
+        parent_ctx,
+    }))
 }
 
 #[cfg(test)]
@@ -1013,5 +1061,50 @@ mod tests {
         assert_eq!(s2.trace_id, trace2);
         assert_eq!(s2.span_id, srv2);
         assert_eq!(s2.parent_span_id.as_deref(), Some(remote_parent));
+    }
+
+    #[test]
+    fn decodes_binary_tls1_frames_directly_into_live_decoder() {
+        fn enc_tls1(dir: u8, ts: u64, key: u64, ctx: Option<(&str, &str, u8)>, payload: &[u8]) -> Vec<u8> {
+            let mut f = vec![0u8; 32];
+            f[..4].copy_from_slice(b"\x1eTL1");
+            f[4] = dir;
+            f[5] = u8::from(ctx.is_some());
+            f[6] = ctx.map_or(0, |c| c.2);
+            f[8..16].copy_from_slice(&ts.to_le_bytes());
+            f[16..24].copy_from_slice(&key.to_le_bytes());
+            f[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            f[28..30].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            if let Some((t, s, _)) = ctx {
+                f.extend_from_slice(t.as_bytes());
+                f.extend_from_slice(s.as_bytes());
+            }
+            f.extend_from_slice(payload);
+            f
+        }
+        let tid = "cccccccccccccccccccccccccccccccc";
+        let sid = "4444444444444444";
+        let wire = [
+            enc_tls1(b'R', 100, 0x100000004, Some((tid, sid, 1)), b"GET /bin HTTP/1.1\r\n\r\n"),
+            enc_tls1(b'W', 110, 0x100000005, Some((tid, sid, 1)), b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"),
+            enc_tls1(b'R', 120, 0x100000005, None, b"$2\r\nok\r\n"),
+            enc_tls1(b'W', 130, 0x100000004, None, b"HTTP/1.1 200 OK\r\n\r\n"),
+        ]
+        .concat();
+        let mut slice = wire.as_slice();
+        let mut dec = LiveDecoder::new_auto("bin-svc".into(), "preload_plain".into(), false);
+        let mut spans = vec![];
+        while !slice.is_empty() {
+            let line = read_tls1_frame(&mut slice, 1000).unwrap().unwrap();
+            spans.extend(dec.push_parsed_line(line));
+        }
+        spans.extend(dec.finish());
+        assert_eq!(spans.len(), 2);
+        let srv = spans.iter().find(|s| s.kind == "SERVER").unwrap();
+        let redis = spans.iter().find(|s| s.kind == "CLIENT").unwrap();
+        assert_eq!(srv.trace_id, tid);
+        assert_eq!(srv.span_id, sid);
+        assert_eq!(redis.trace_id, tid);
+        assert_eq!(redis.parent_span_id.as_deref(), Some(sid));
     }
 }

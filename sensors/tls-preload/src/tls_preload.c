@@ -43,6 +43,7 @@ static int enable_rabbitmq = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
+static int enable_binary_events = 0;
 static uint8_t h2c_fds[4096];
 static uint8_t mysql_fds[4096];
 static uint8_t kafka_fds[4096];
@@ -245,6 +246,16 @@ static int parse_http1_traceparent(const uint8_t *buf, size_t len, char *tid_out
 
 static int is_http1_request(const uint8_t *buf, size_t len);
 
+#include "tls_rings.h"
+
+static __thread long cached_tid;
+static inline long get_cached_tid(void)
+{
+    if (!cached_tid)
+        cached_tid = (long)syscall(SYS_gettid);
+    return cached_tid;
+}
+
 static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key)
 {
     if (out_fd < 0 || !buf || len == 0)
@@ -279,25 +290,33 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
                tokio_resolve(one_tid, one_sid, &one_flags)) {
         use_one = 1;
     }
+    if (enable_binary_events) {
+        int has_ctx = tls_ctx.active ? 1 : (use_one ? 1 : 0);
+        const char *ctid = tls_ctx.active ? tls_ctx.trace_id : one_tid;
+        const char *csid = tls_ctx.active ? tls_ctx.span_id : one_sid;
+        uint8_t cfl = tls_ctx.active ? tls_ctx.flags : one_flags;
+        if (tls_enqueue_binary(dir, now_mono_ns(), key, buf, len, has_ctx, ctid, csid, cfl))
+            return;
+    }
     size_t cap = len > CAP ? CAP : len;
     char line[CAP * 4 + 192];
     int pos;
     if (tls_ctx.active) {
         pos = snprintf(line, sizeof(line), "%c %llu %ld@%s-%s-%02x %p %zu ",
                        dir, (unsigned long long)now_mono_ns(),
-                       (long)syscall(SYS_gettid),
+                       get_cached_tid(),
                        tls_ctx.trace_id, tls_ctx.span_id, (unsigned)tls_ctx.flags,
                        key, len);
     } else if (use_one) {
         pos = snprintf(line, sizeof(line), "%c %llu %ld@%s-%s-%02x %p %zu ",
                        dir, (unsigned long long)now_mono_ns(),
-                       (long)syscall(SYS_gettid),
+                       get_cached_tid(),
                        one_tid, one_sid, (unsigned)one_flags,
                        key, len);
     } else {
         pos = snprintf(line, sizeof(line), "%c %llu %ld %p %zu ",
                        dir, (unsigned long long)now_mono_ns(),
-                       (long)syscall(SYS_gettid), key, len);
+                       get_cached_tid(), key, len);
     }
     if (pos <= 0 || (size_t)pos >= sizeof(line) - 16)
         return;
@@ -1439,6 +1458,11 @@ static void agent_tls_preload_init(void)
     out_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK, 0600);
     if (out_fd < 0)
         return;
+    const char *bin_ev = getenv("RUST_AGENT_BINARY_EVENTS");
+    if (bin_ev && bin_ev[0] == '1') {
+        enable_binary_events = 1;
+        tls_start_rings();
+    }
     if (enable_crash_handler)
         install_crash_markers();
     if (!enable_rustls)

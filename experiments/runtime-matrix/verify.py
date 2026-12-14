@@ -13,29 +13,31 @@ def load(app):
     return spans, meta
 
 
-def assert_http(spans, path, trace_id, parent_span):
+def assert_http(spans, path):
     srv = [s for s in spans if s["kind"] == "SERVER" and s["attributes"].get("url.path") == path]
     cli = [s for s in spans if s["kind"] == "CLIENT" and s["attributes"].get("url.path") == path]
     # Zero duplicate plain HTTP/1.1 spans!
     assert len(srv) == 1 and len(cli) == 1, (path, [(s["kind"], s["name"], s["attributes"]) for s in spans])
-    assert srv[0]["trace_id"] == trace_id and srv[0].get("parent_span_id") == parent_span, srv[0]
-    assert cli[0]["trace_id"] == trace_id and cli[0]["span_id"] == parent_span, cli[0]
-    return srv[0]
+    tid = cli[0]["trace_id"]
+    assert len(tid) == 32 and tid != "0" * 32, tid
+    assert srv[0]["trace_id"] == tid and srv[0].get("parent_span_id") == cli[0]["span_id"], (srv[0], cli[0])
+    return srv[0], cli[0]
 
 
-def assert_messaging(spans, system, dest, trace_id, expected_pub_parent=None, expected_pub_span=None):
+def assert_messaging(spans, system, dest, trace_id=None, expected_pub_parent=None, require_pub_cons_link=False):
     prod = [s for s in spans if s["kind"] == "PRODUCER" and s["attributes"].get("messaging.system") == system]
     cons = [s for s in spans if s["kind"] == "CONSUMER" and s["attributes"].get("messaging.system") == system]
     assert len(prod) == 1 and len(cons) == 1, (system, [(s["kind"], s["name"]) for s in spans])
     assert prod[0]["attributes"].get("messaging.destination.name") == dest, prod[0]
-    assert prod[0]["trace_id"] == trace_id, prod[0]
+    if trace_id is not None:
+        assert prod[0]["trace_id"] == trace_id, prod[0]
     if expected_pub_parent is not None:
         assert prod[0].get("parent_span_id") == expected_pub_parent, (
             f"{system} PRODUCER not linked to SERVER span! got={prod[0].get('parent_span_id')} want={expected_pub_parent}"
         )
-    if expected_pub_span is not None:
-        assert prod[0]["span_id"] == expected_pub_span, prod[0]
-        assert cons[0]["trace_id"] == trace_id and cons[0].get("parent_span_id") == expected_pub_span, cons[0]
+    if require_pub_cons_link:
+        assert cons[0]["trace_id"] == prod[0]["trace_id"], (prod[0], cons[0])
+        assert cons[0].get("parent_span_id") == prod[0]["span_id"], (prod[0], cons[0])
 
 
 def assert_db(spans, system, op, expected_trace=None, expected_parent=None):
@@ -58,24 +60,24 @@ def main():
     tc = meta["sensors"].get("tokio_corr")
     if app == "tokio-modern":
         assert tc == "enabled", meta["sensors"]
-        srv = assert_http(spans, "/modern/42", "1" * 32, "1" * 16)
-        assert_db(spans, "redis", "GET", expected_trace="1" * 32, expected_parent=srv["span_id"])
-        assert_messaging(spans, "nats", "modern.events", "1" * 32, expected_pub_parent=srv["span_id"])
+        srv, cli = assert_http(spans, "/modern/42")
+        assert_db(spans, "redis", "GET", expected_trace=cli["trace_id"], expected_parent=srv["span_id"])
+        assert_messaging(spans, "nats", "modern.events", cli["trace_id"], expected_pub_parent=srv["span_id"])
     elif app == "tokio-legacy":
         assert tc == "enabled", meta["sensors"]
-        srv = assert_http(spans, "/legacy/7", "2" * 32, "2" * 16)
-        assert_db(spans, "postgresql", "SELECT", expected_trace="2" * 32, expected_parent=srv["span_id"])
+        srv, cli = assert_http(spans, "/legacy/7")
+        assert_db(spans, "postgresql", "SELECT", expected_trace=cli["trace_id"], expected_parent=srv["span_id"])
     elif app == "actix-app":
-        assert_http(spans, "/actix/99", "3" * 32, "3" * 16)
-        assert_messaging(spans, "rabbitmq", "actix.ex", "3" * 32, expected_pub_span="3" * 16)
+        assert_http(spans, "/actix/99")
+        assert_messaging(spans, "rabbitmq", "actix.ex", require_pub_cons_link=True)
     elif app == "smol-app":
         assert tc == "skipped", meta["sensors"]
-        assert_http(spans, "/smol/ping", "4" * 32, "4" * 16)
+        assert_http(spans, "/smol/ping")
         assert_db(spans, "mysql", "SELECT")
     elif app == "std-blocking":
         assert tc == "skipped", meta["sensors"]
-        assert_http(spans, "/std/ping", "5" * 32, "5" * 16)
-        assert_messaging(spans, "kafka", "std.events", "5" * 32, expected_pub_span="5" * 16)
+        assert_http(spans, "/std/ping")
+        assert_messaging(spans, "kafka", "std.events", require_pub_cons_link=True)
     else:
         raise ValueError(app)
     summary = ", ".join(f"{s['kind']}:{s['name']}" for s in spans)

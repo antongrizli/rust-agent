@@ -2,8 +2,14 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-const TRACE_ID: &str = "55555555555555555555555555555555";
-const PUB_SPAN: &str = "5555555555555555";
+fn rand_hex(nbytes: usize) -> String {
+    let mut b = vec![0u8; nbytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .unwrap();
+    b[0] |= 1;
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 fn put_varint(out: &mut Vec<u8>, v: i64) {
     let mut u = ((v << 1) ^ (v >> 63)) as u64;
@@ -52,8 +58,13 @@ fn kafka_frame(body: &[u8]) -> Vec<u8> {
 }
 
 fn main() {
-    let tp = format!("00-{TRACE_ID}-{PUB_SPAN}-01");
-    let batch = kafka_batch(b"SECRET_STD_KEY", b"SECRET_STD_VAL", &tp);
+    let http_trace_id = rand_hex(16);
+    let http_span_id = rand_hex(8);
+    let kafka_trace_id = rand_hex(16);
+    let kafka_pub_span = rand_hex(8);
+    let http_tp = format!("00-{http_trace_id}-{http_span_id}-01");
+    let kafka_tp = format!("00-{kafka_trace_id}-{kafka_pub_span}-01");
+    let batch = kafka_batch(b"SECRET_STD_KEY", b"SECRET_STD_VAL", &kafka_tp);
 
     // 1. Pure std::thread HTTP/1.1 server
     let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -109,7 +120,7 @@ fn main() {
     // HTTP/1.1 client
     let mut hc = TcpStream::connect(http_addr).unwrap();
     let req = format!(
-        "GET /std/ping HTTP/1.1\r\nHost: localhost\r\ntraceparent: {tp}\r\nConnection: close\r\n\r\n"
+        "GET /std/ping HTTP/1.1\r\nHost: localhost\r\ntraceparent: {http_tp}\r\nConnection: close\r\n\r\n"
     );
     hc.write_all(req.as_bytes()).unwrap();
     let mut hresp = String::new();

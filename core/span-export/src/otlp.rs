@@ -69,7 +69,7 @@ pub fn encode_otlp_json_with_resource(
             "name": span_display_name(s),
             "kind": kind,
             "startTimeUnixNano": s.start_unix_ns.to_string(),
-            "endTimeUnixNano": s.end_unix_ns().to_string(),
+            "endTimeUnixNano": s.start_unix_ns.saturating_add(s.duration_ns.max(1)).to_string(),
             "attributes": attrs,
             "status": { "code": status_code }
         });

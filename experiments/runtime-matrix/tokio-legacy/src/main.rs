@@ -6,8 +6,14 @@ use std::net::TcpListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
 
-const TRACE_ID: &str = "22222222222222222222222222222222";
-const PARENT_SPAN: &str = "2222222222222222";
+fn rand_hex(nbytes: usize) -> String {
+    let mut b = vec![0u8; nbytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .unwrap();
+    b[0] |= 1;
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 fn start_mock_pg() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -53,10 +59,12 @@ async fn main() {
         let _ = axum::serve(listener, app).await;
     });
 
+    let trace_id = rand_hex(16);
+    let parent_span = rand_hex(8);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = client
         .get(format!("http://{addr}/legacy/7"))
-        .header("traceparent", format!("00-{TRACE_ID}-{PARENT_SPAN}-01"))
+        .header("traceparent", format!("00-{trace_id}-{parent_span}-01"))
         .send()
         .await
         .unwrap()

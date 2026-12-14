@@ -430,6 +430,7 @@ fn main() -> ExitCode {
         {
             preload_libs.push(tls_preload_lib.display().to_string());
             cmd.env("RUST_AGENT_TLS_EVENTS", &fifo_path);
+            cmd.env("RUST_AGENT_BINARY_EVENTS", "1");
             if let Some(vaddrs) = elf["hook_vaddrs"].as_object()
                 && !vaddrs.is_empty()
             {
@@ -505,27 +506,43 @@ fn main() -> ExitCode {
                 .with_kafka(s_kf)
                 .with_rabbitmq(s_rmq);
                 let mut count = 0usize;
-                let mut r = BufReader::new(rw_read);
+                let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match r.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim_end_matches(['\r', '\n']);
-                            if trimmed == "__RUST_AGENT_EOF__" {
-                                break;
-                            }
-                            if !trimmed.is_empty() {
+                    let first = match r.fill_buf() {
+                        Ok([]) | Err(_) => break,
+                        Ok(buf) => buf[0],
+                    };
+                    let spans = if first == 0x1e {
+                        match stream::read_tls1_frame(&mut r, now_ns()) {
+                            Ok(Some(parsed)) => {
                                 count += 1;
-                                for span in dec.push_line(now_ns(), trimmed) {
-                                    if sampler.should_sample(&span) {
-                                        b_tls.enqueue(span);
-                                    } else {
-                                        so_tls.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
+                                dec.push_parsed_line(parsed)
                             }
+                            _ => break,
+                        }
+                    } else {
+                        line.clear();
+                        match r.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                if trimmed == "__RUST_AGENT_EOF__" {
+                                    break;
+                                }
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                count += 1;
+                                dec.push_line(now_ns(), trimmed)
+                            }
+                        }
+                    };
+                    for span in spans {
+                        if sampler.should_sample(&span) {
+                            b_tls.enqueue(span);
+                        } else {
+                            so_tls.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }

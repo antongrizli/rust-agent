@@ -2,8 +2,14 @@
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 use smol::net::{TcpListener, TcpStream};
 
-const TRACE_ID: &str = "44444444444444444444444444444444";
-const PARENT_SPAN: &str = "4444444444444444";
+fn rand_hex(nbytes: usize) -> String {
+    let mut b = vec![0u8; nbytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .unwrap();
+    b[0] |= 1;
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 fn main() {
     smol::block_on(async {
@@ -33,9 +39,11 @@ fn main() {
         });
 
         // HTTP/1.1 client on smol
+        let trace_id = rand_hex(16);
+        let parent_span = rand_hex(8);
         let mut hc = TcpStream::connect(http_addr).await.unwrap();
         let req = format!(
-            "GET /smol/ping HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-{TRACE_ID}-{PARENT_SPAN}-01\r\nConnection: close\r\n\r\n"
+            "GET /smol/ping HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-{trace_id}-{parent_span}-01\r\nConnection: close\r\n\r\n"
         );
         hc.write_all(req.as_bytes()).await.unwrap();
         let mut hresp = String::new();
