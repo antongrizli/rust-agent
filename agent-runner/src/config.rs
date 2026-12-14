@@ -28,6 +28,7 @@ pub struct SensorsConfig {
     pub tower_events: bool,
     pub metrics: bool,
     pub crash_flush: bool,
+    pub signatures_file: Option<PathBuf>,
 }
 
 impl Default for SensorsConfig {
@@ -44,6 +45,7 @@ impl Default for SensorsConfig {
             tower_events: true,
             metrics: true,
             crash_flush: true,
+            signatures_file: None,
         }
     }
 }
@@ -230,6 +232,9 @@ impl AgentConfig {
             if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
             if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
             if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }
+            if let Some(v) = s.get("signatures_file").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                self.sensors.signatures_file = Some(PathBuf::from(v));
+            }
         }
         Ok(())
     }

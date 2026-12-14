@@ -315,7 +315,12 @@ fn main() -> ExitCode {
 
     let target = o.cmd[0].clone();
 
-    let report = Command::new(tool("sensor-probe")).arg(&target).args(["--format", "json"]).output();
+    let mut probe_cmd = Command::new(tool("sensor-probe"));
+    probe_cmd.arg(&target).args(["--format", "json"]);
+    if let Some(sp) = &sensors.signatures_file {
+        probe_cmd.arg("--signatures").arg(sp);
+    }
+    let report = probe_cmd.output();
     let Some(report) = report.ok().filter(|r| r.status.success()).and_then(|r| serde_json::from_slice::<Value>(&r.stdout).ok()) else {
         eprintln!("rust-agent-run: sensor-probe failed on {target}");
         return ExitCode::from(1);
@@ -393,6 +398,17 @@ fn main() -> ExitCode {
         {
             preload_libs.push(tls_preload_lib.display().to_string());
             cmd.env("RUST_AGENT_TLS_EVENTS", &fifo_path);
+            if let Some(vaddrs) = elf["hook_vaddrs"].as_object()
+                && !vaddrs.is_empty()
+            {
+                let encoded: Vec<String> = vaddrs
+                    .iter()
+                    .filter_map(|(k, v)| v.as_u64().map(|va| format!("{k}={va:x}")))
+                    .collect();
+                if !encoded.is_empty() {
+                    cmd.env("RUST_AGENT_HOOK_OFFSETS", encoded.join(","));
+                }
+            }
             if sensors.traceparent_inject {
                 cmd.env("RUST_AGENT_INJECT_W3C", "1");
             }
@@ -656,6 +672,7 @@ fn main() -> ExitCode {
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush
         },
         "strategies": strategies.iter().map(|s| s.name()).collect::<Vec<_>>(),
+        "hook_sources": elf["hook_sources"],
         "facts": {"pt_interp": facts.pt_interp, "libc_io": facts.libc_io, "libssl": facts.libssl,
             "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers,
             "bpf_ok": facts.bpf_ok, "bpftrace": facts.bpftrace, "ring_uprobe": facts.ring_uprobe},

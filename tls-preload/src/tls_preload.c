@@ -693,6 +693,68 @@ static void install_crash_markers(void)
         sigaction(sigs[i], &sa, NULL);
 }
 
+static uint64_t parse_hook_vaddr(const char *env, const char *key)
+{
+    if (!env || !env[0])
+        return 0;
+    size_t klen = strlen(key);
+    const char *p = env;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            return (uint64_t)strtoull(p + klen + 1, NULL, 16);
+        }
+        const char *comma = strchr(p, ',');
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+static uint8_t *resolve_exec_vaddr(struct dl_phdr_info *info, uint64_t vaddr)
+{
+    if (vaddr == 0)
+        return NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)
+            && vaddr >= ph->p_vaddr && vaddr < ph->p_vaddr + ph->p_filesz) {
+            return (uint8_t *)(info->dlpi_addr + vaddr);
+        }
+    }
+    return NULL;
+}
+
+static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    if (info->dlpi_name && info->dlpi_name[0] != '\0')
+        return 0;
+    const char *env = getenv("RUST_AGENT_HOOK_OFFSETS");
+    if (!env || !env[0])
+        return 1;
+#if defined(__aarch64__)
+    struct phdr_ctx *ctx = (struct phdr_ctx *)data;
+    ctx->enc     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_enc_kernel"));
+    ctx->dec     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_dec_kernel"));
+    ctx->gmult   = resolve_exec_vaddr(info, parse_hook_vaddr(env, "gcm_gmult_clmul"));
+    ctx->cc_seal = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal"));
+    ctx->cc_open = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_open"));
+#elif defined(__x86_64__)
+    struct x86_ctx *ctx = (struct x86_ctx *)data;
+    ctx->enc          = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aesni_gcm_encrypt"));
+    ctx->dec          = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aesni_gcm_decrypt"));
+    ctx->ctr32        = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_hw_ctr32_encrypt_blocks"));
+    ctx->cc_seal_sse  = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal_sse41"));
+    ctx->cc_seal_avx2 = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal_avx2"));
+    ctx->cc_open_sse  = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_open_sse41"));
+    ctx->cc_open_avx2 = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_open_avx2"));
+#else
+    (void)data;
+#endif
+    return 1;
+}
+
 __attribute__((constructor))
 static void agent_tls_preload_init(void)
 {
@@ -722,9 +784,13 @@ static void agent_tls_preload_init(void)
         install_crash_markers();
     if (!enable_rustls)
         return;
+    const char *hook_env = getenv("RUST_AGENT_HOOK_OFFSETS");
 #if defined(__aarch64__)
     struct phdr_ctx ctx = { 0, 0, 0, 0, 0 };
-    dl_iterate_phdr(scan_main_exe, &ctx);
+    if (hook_env && hook_env[0])
+        dl_iterate_phdr(resolve_from_env_cb, &ctx);
+    else
+        dl_iterate_phdr(scan_main_exe, &ctx);
     if ((ctx.enc && ctx.dec) || (ctx.cc_seal && ctx.cc_open)) {
         uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -743,7 +809,10 @@ static void agent_tls_preload_init(void)
     }
 #elif defined(__x86_64__)
     struct x86_ctx ctx = { 0, 0, 0, 0, 0, 0, 0 };
-    dl_iterate_phdr(scan_main_exe_x86, &ctx);
+    if (hook_env && hook_env[0])
+        dl_iterate_phdr(resolve_from_env_cb, &ctx);
+    else
+        dl_iterate_phdr(scan_main_exe_x86, &ctx);
     if (ctx.enc || ctx.dec || ctx.ctr32 || ctx.cc_seal_sse || ctx.cc_seal_avx2 || ctx.cc_open_sse || ctx.cc_open_avx2) {
         uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

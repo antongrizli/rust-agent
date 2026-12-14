@@ -91,7 +91,7 @@ const RING_AARCH64_SIGS: [SigPattern; 6] = [
     },
 ];
 
-const RING_X86_64_SIGS: [SigPattern; 5] = [
+const RING_X86_64_SIGS: [SigPattern; 7] = [
     SigPattern {
         name: "aesni_gcm_encrypt",
         bytes: &[
@@ -137,6 +137,24 @@ const RING_X86_64_SIGS: [SigPattern; 5] = [
         ],
         skip: None,
     },
+    SigPattern {
+        name: "chacha20_poly1305_open_avx2",
+        bytes: &[
+            0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x41, 0x51, 0x48, 0x81, 0xec, 0x40,
+            0x01, 0x00, 0x00, 0x48, 0x8d, 0x6c, 0x24, 0x20, 0x48, 0x83, 0xe5, 0xe0, 0x48, 0x89, 0xd3, 0x4c,
+            0x89, 0x45, 0x20, 0x48, 0x89, 0x5d, 0x28, 0xc5, 0xf8, 0x77, 0x4c, 0x8d,
+        ],
+        skip: None,
+    },
+    SigPattern {
+        name: "aes_hw_ctr32_encrypt_blocks",
+        bytes: &[
+            0x48, 0x83, 0xfa, 0x01, 0x75, 0x4a, 0x49, 0x8b, 0x40, 0x08, 0x49, 0x8b, 0x10, 0x48, 0x89, 0x04,
+            0x24, 0x48, 0x89, 0x54, 0x24, 0x08, 0xf3, 0x0f, 0x6f, 0x14, 0x24, 0xf3, 0x0f, 0x6f, 0x27, 0x8b,
+            0x81, 0xf0, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x6f, 0x01, 0xf3, 0x0f, 0x6f, 0x49, 0x10, 0x66, 0x0f,
+        ],
+        skip: None,
+    },
 ];
 
 #[derive(Debug, Default, Serialize)]
@@ -156,6 +174,92 @@ pub struct ElfInfo {
     pub rust_symbols: BTreeMap<String, usize>,
     pub markers: BTreeMap<String, bool>,
     pub rustls_ring_offsets: BTreeMap<String, u64>,
+    pub hook_vaddrs: BTreeMap<String, u64>,
+    pub hook_sources: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalSig {
+    pub arch: String,
+    pub kind: String,
+    pub bytes: Vec<u8>,
+    pub mask: Vec<u8>,
+}
+
+const CANONICAL_SUFFIXES: [(&str, &str); 13] = [
+    ("_aes_gcm_enc_kernel", "aes_gcm_enc_kernel"),
+    ("_aes_gcm_dec_kernel", "aes_gcm_dec_kernel"),
+    ("_gcm_gmult_clmul", "gcm_gmult_clmul"),
+    ("_gcm_gmult_v8", "gcm_gmult_clmul"),
+    ("_chacha20_poly1305_seal", "chacha20_poly1305_seal"),
+    ("_chacha20_poly1305_open", "chacha20_poly1305_open"),
+    ("_aesni_gcm_encrypt", "aesni_gcm_encrypt"),
+    ("_aesni_gcm_decrypt", "aesni_gcm_decrypt"),
+    ("_aes_hw_ctr32_encrypt_blocks", "aes_hw_ctr32_encrypt_blocks"),
+    ("_chacha20_poly1305_seal_sse41", "chacha20_poly1305_seal_sse41"),
+    ("_chacha20_poly1305_seal_avx2", "chacha20_poly1305_seal_avx2"),
+    ("_chacha20_poly1305_open_sse41", "chacha20_poly1305_open_sse41"),
+    ("_chacha20_poly1305_open_avx2", "chacha20_poly1305_open_avx2"),
+];
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !clean.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let b = u8::from_str_radix(&clean[i..i + 2], 16).map_err(|e| format!("bad hex: {e}"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn encode_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn parse_signatures_json(raw: &str) -> Result<Vec<ExternalSig>, String> {
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(|e| format!("signatures JSON: {e}"))?;
+    let arr = v
+        .as_array()
+        .or_else(|| v.get("signatures").and_then(serde_json::Value::as_array))
+        .ok_or("signatures JSON must be an array or {\"signatures\": [...]}")?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(arch) = item.get("arch").and_then(serde_json::Value::as_str) else { continue };
+        let Some(kind) = item.get("kind").and_then(serde_json::Value::as_str) else { continue };
+        let Some(hex) = item.get("hex").and_then(serde_json::Value::as_str) else { continue };
+        let bytes = decode_hex(hex)?;
+        let mask = match item.get("mask").and_then(serde_json::Value::as_str) {
+            Some(m) => decode_hex(m)?,
+            None => vec![0xff; bytes.len()],
+        };
+        if bytes.len() >= 16 && bytes.len() == mask.len() {
+            out.push(ExternalSig {
+                arch: arch.to_owned(),
+                kind: kind.to_owned(),
+                bytes,
+                mask,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn signatures_to_json(sigs: &[ExternalSig]) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = sigs
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "arch": s.arch,
+                "kind": s.kind,
+                "hex": encode_hex(&s.bytes),
+                "mask": encode_hex(&s.mask),
+            })
+        })
+        .collect();
+    serde_json::json!({ "signatures": items })
 }
 
 fn u16_at(d: &[u8], o: usize) -> Option<u16> {
@@ -245,13 +349,13 @@ fn symbols<'a>(d: &'a [u8], secs: &[Section<'a>], s: &Section<'a>, undefined_onl
     out
 }
 
-fn dynamic(d: &[u8], info: &mut ElfInfo) {
+fn dynamic(d: &[u8], info: &mut ElfInfo) -> Vec<(u64, u64, u64)> {
     let (Some(phoff), Some(phentsize), Some(phnum)) = (u64_at(d, 0x20), u16_at(d, 0x36), u16_at(d, 0x38)) else {
-        return;
+        return vec![];
     };
     let (phoff, phentsize, phnum) = (phoff as usize, phentsize as usize, phnum as usize);
     if phentsize < 56 || phnum > 4096 {
-        return;
+        return vec![];
     }
     let mut loads: Vec<(u64, u64, u64)> = vec![];
     let mut dyn_seg = None;
@@ -272,7 +376,7 @@ fn dynamic(d: &[u8], info: &mut ElfInfo) {
             _ => {}
         }
     }
-    let Some((doff, dsz)) = dyn_seg else { return };
+    let Some((doff, dsz)) = dyn_seg else { return loads };
     let to_off = |va: u64| {
         loads
             .iter()
@@ -296,9 +400,45 @@ fn dynamic(d: &[u8], info: &mut ElfInfo) {
             .filter_map(|n| cstr(d, st.saturating_add(n)).map(str::to_owned))
             .collect();
     }
+    loads
 }
 
+fn symtab_crypto_vaddrs<'a>(d: &'a [u8], secs: &[Section<'a>]) -> BTreeMap<&'static str, u64> {
+    let mut out = BTreeMap::new();
+    for s in secs.iter().filter(|s| s.kind == 2 || s.kind == 11) {
+        let Some(strtab) = secs.get(s.link) else { continue };
+        for i in 0..s.size / 24 {
+            let b = s.offset + i * 24;
+            let (Some(name_off), Some(shndx), Some(value)) =
+                (u32_at(d, b), u16_at(d, b + 6), u64_at(d, b + 8))
+            else {
+                break;
+            };
+            if shndx == 0 || value == 0 {
+                continue;
+            }
+            let Some(name) = cstr(d, strtab.offset.saturating_add(name_off as usize)) else { continue };
+            // Skip Rust-mangled wrappers; match C/asm BoringSSL symbols (ring_core_*, aws_lc_*, etc.).
+            if name.starts_with("_R") || name.starts_with("_ZN") {
+                continue;
+            }
+            for &(suffix, canonical) in &CANONICAL_SUFFIXES {
+                if name.ends_with(suffix) {
+                    out.entry(canonical).or_insert(value);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn parse(d: &[u8]) -> Result<ElfInfo, String> {
+    parse_with_signatures(d, &[])
+}
+
+pub fn parse_with_signatures(d: &[u8], external: &[ExternalSig]) -> Result<ElfInfo, String> {
     if d.get(..4) != Some(b"\x7fELF") || d.get(4) != Some(&2) || d.get(5) != Some(&1) {
         return Err("not an ELF64 little-endian file".into());
     }
@@ -307,7 +447,20 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo, String> {
         machine: u16_at(d, 18).unwrap_or(0),
         ..Default::default()
     };
-    dynamic(d, &mut info);
+    let loads = dynamic(d, &mut info);
+    let va_to_off = |va: u64| -> Option<u64> {
+        loads
+            .iter()
+            .find(|(v, _, f)| va >= *v && va - *v < *f)
+            .map(|(v, o, _)| va - v + o)
+    };
+    let off_to_va = |off: u64| -> Option<u64> {
+        loads
+            .iter()
+            .find(|(_, o, f)| off >= *o && off - *o < *f)
+            .map(|(v, o, _)| off - o + v)
+    };
+
     let secs = sections(d);
     let has = |n: &str| secs.iter().any(|s| s.name == n);
     info.has_symtab = has(".symtab");
@@ -346,6 +499,17 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo, String> {
     for m in MARKERS {
         info.markers.insert(m.into(), contains(scan, m.as_bytes()));
     }
+
+    // Level 1: .symtab / .dynsym canonical suffix resolution (version-independent!).
+    for (kind, va) in symtab_crypto_vaddrs(d, &secs) {
+        if let Some(off) = va_to_off(va) {
+            info.rustls_ring_offsets.insert(kind.into(), off);
+            info.hook_vaddrs.insert(kind.into(), va);
+            info.hook_sources.insert(kind.into(), "symtab".into());
+        }
+    }
+
+    // Level 2: Built-in BoringSSL perlasm masked signatures (for stripped binaries).
     let sigs: &[SigPattern] = match info.machine {
         183 => &RING_AARCH64_SIGS,
         62 => &RING_X86_64_SIGS,
@@ -355,10 +519,141 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo, String> {
         if !info.rustls_ring_offsets.contains_key(sig.name)
             && let Some(off) = find_unique(d, sig.bytes, sig.skip)
         {
-            info.rustls_ring_offsets.insert(sig.name.into(), off as u64);
+            let off = off as u64;
+            info.rustls_ring_offsets.insert(sig.name.into(), off);
+            if let Some(va) = off_to_va(off) {
+                info.hook_vaddrs.insert(sig.name.into(), va);
+            }
+            info.hook_sources.insert(sig.name.into(), "builtin_sig".into());
+        }
+    }
+
+    // Level 3: External signatures.json (updatable without rebuilding the agent).
+    let arch_name = match info.machine {
+        183 => "aarch64",
+        62 => "x86_64",
+        _ => "",
+    };
+    for sig in external.iter().filter(|s| s.arch == arch_name) {
+        if !info.rustls_ring_offsets.contains_key(&sig.kind)
+            && let Some(off) = find_unique_masked(d, &sig.bytes, &sig.mask)
+        {
+            let off = off as u64;
+            info.rustls_ring_offsets.insert(sig.kind.clone(), off);
+            if let Some(va) = off_to_va(off) {
+                info.hook_vaddrs.insert(sig.kind.clone(), va);
+            }
+            info.hook_sources.insert(sig.kind.clone(), "external_sig".into());
         }
     }
     Ok(info)
+}
+
+/// Automatically extracts masked signatures from an unstripped binary (for `signatures.json`).
+pub fn learn_signatures(d: &[u8]) -> Result<Vec<ExternalSig>, String> {
+    if d.get(..4) != Some(b"\x7fELF") || d.get(4) != Some(&2) || d.get(5) != Some(&1) {
+        return Err("not an ELF64 little-endian file".into());
+    }
+    let machine = u16_at(d, 18).unwrap_or(0);
+    let arch = match machine {
+        183 => "aarch64",
+        62 => "x86_64",
+        other => return Err(format!("unsupported ELF machine: {other}")),
+    };
+    let mut dummy = ElfInfo::default();
+    let loads = dynamic(d, &mut dummy);
+    let va_to_off = |va: u64| -> Option<usize> {
+        loads
+            .iter()
+            .find(|(v, _, f)| va >= *v && va - *v < *f)
+            .map(|(v, o, _)| (va - v + o) as usize)
+    };
+    let secs = sections(d);
+    let syms = symtab_crypto_vaddrs(d, &secs);
+    let mut out = Vec::new();
+    for (kind, va) in syms {
+        let Some(off) = va_to_off(va) else { continue };
+        for sig_len in [48usize, 64, 96] {
+            let Some(slice) = d.get(off..off + sig_len) else { break };
+            let mut bytes = slice.to_vec();
+            let mut mask = vec![0xffu8; bytes.len()];
+            if machine == 183 {
+                // Mask AArch64 PC-relative ADRP/ADR instructions (bits [30:24] == 0x10 or 0x90).
+                for chunk in (0..bytes.len()).step_by(4) {
+                    let insn = u32::from_le_bytes(bytes[chunk..chunk + 4].try_into().unwrap());
+                    if (insn & 0x9f00_0000) == 0x9000_0000 || (insn & 0x9f00_0000) == 0x1000_0000 {
+                        for k in 0..4 {
+                            bytes[chunk + k] = 0;
+                            mask[chunk + k] = 0;
+                        }
+                    }
+                }
+            } else if machine == 62 {
+                // Mask x86_64 RIP-relative LEA (48/4c 8d [mod=00, rm=101]) disp32 and 0f 8x rel32 branches.
+                let mut i = 0;
+                while i + 6 < bytes.len() {
+                    if (bytes[i] == 0x48 || bytes[i] == 0x4c)
+                        && bytes[i + 1] == 0x8d
+                        && (bytes[i + 2] & 0xc7) == 0x05
+                        && i + 7 <= bytes.len()
+                    {
+                        for k in 3..7 {
+                            bytes[i + k] = 0;
+                            mask[i + k] = 0;
+                        }
+                        i += 7;
+                    } else if bytes[i] == 0x0f && (bytes[i + 1] & 0xf0) == 0x80 && i + 6 <= bytes.len() {
+                        for k in 2..6 {
+                            bytes[i + k] = 0;
+                            mask[i + k] = 0;
+                        }
+                        i += 6;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if find_unique_masked(d, &bytes, &mask) == Some(off) {
+                out.push(ExternalSig {
+                    arch: arch.to_owned(),
+                    kind: kind.to_owned(),
+                    bytes,
+                    mask,
+                });
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find_unique_masked(hay: &[u8], needle: &[u8], mask: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() != mask.len() {
+        return None;
+    }
+    let anchor = mask.iter().position(|&m| m == 0xff)?;
+    let first = needle[anchor];
+    let mut i = 0;
+    let mut found = None;
+    while i + needle.len() <= hay.len() {
+        let search_start = i + anchor;
+        let search_end = hay.len() - (needle.len() - anchor) + 1;
+        match hay[search_start..search_end].iter().position(|&b| b == first) {
+            None => break,
+            Some(p) => {
+                i += p;
+                let matched = (0..needle.len()).all(|k| (hay[i + k] & mask[k]) == (needle[k] & mask[k]));
+                if matched {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+                i += 1;
+            }
+        }
+    }
+    found
 }
 
 fn find_unique(hay: &[u8], needle: &[u8], skip: Option<(usize, usize)>) -> Option<usize> {

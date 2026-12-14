@@ -6,13 +6,16 @@ use serde_json::json;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: sensor-probe <binary> [--pid N] [--log-sample FILE] [--http-proxy] [--format json|text]");
+    eprintln!(
+        "usage: sensor-probe <binary> [--pid N] [--log-sample FILE] [--signatures FILE] [--learn] [--http-proxy] [--format json|text]"
+    );
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let (mut path, mut pid, mut log, mut proxy, mut text) = (None, None, None, false, false);
+    let (mut path, mut pid, mut log, mut sigs_path, mut learn, mut proxy, mut text) =
+        (None, None, None, None, false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--pid" => match args.next().and_then(|v| v.parse::<u32>().ok()) {
@@ -23,6 +26,11 @@ fn main() -> ExitCode {
                 Some(v) => log = Some(v),
                 None => return usage(),
             },
+            "--signatures" => match args.next() {
+                Some(v) => sigs_path = Some(v),
+                None => return usage(),
+            },
+            "--learn" => learn = true,
             "--http-proxy" => proxy = true,
             "--format" => match args.next().as_deref() {
                 Some("json") => text = false,
@@ -41,7 +49,35 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let elf = match elf::parse(&data) {
+    if learn {
+        match elf::learn_signatures(&data) {
+            Ok(sigs) => {
+                println!("{}", serde_json::to_string_pretty(&elf::signatures_to_json(&sigs)).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("learn {path}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let ext_sigs = if let Some(sp) = sigs_path
+        .or_else(|| std::env::var("RUST_AGENT_SIGNATURES").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::path::Path::new("/etc/rust-agent/signatures.json").is_file().then(|| "/etc/rust-agent/signatures.json".into()))
+    {
+        match std::fs::read_to_string(&sp).and_then(|raw| {
+            elf::parse_signatures_json(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("signatures {sp}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        vec![]
+    };
+    let elf = match elf::parse_with_signatures(&data, &ext_sigs) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{path}: {e}");
