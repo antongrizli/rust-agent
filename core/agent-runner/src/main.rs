@@ -370,6 +370,7 @@ fn main() -> ExitCode {
         libc_io: (sensors.http_plain || sensors.metrics)
             && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         libssl: sensors.tls_openssl && libssl_name.is_some(),
+        boringssl: sensors.tls_openssl && (marker("BoringSSL") || marker("pingora::") || marker("rama::")),
         rustls_ring: sensors.tls_rustls && has_any_ring_sig,
         postgres: sensors.postgres && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         redis: sensors.redis && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),

@@ -35,6 +35,7 @@ pub struct Facts {
     pub pt_interp: bool,
     pub libc_io: bool,
     pub libssl: bool,
+    pub boringssl: bool,
     pub rustls_ring: bool,
     pub postgres: bool,
     pub redis: bool,
@@ -59,7 +60,7 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let preload = f.pt_interp && f.libc_io && f.preload_lib;
     let preload_tls = f.pt_interp
         && f.tls_preload_lib
-        && (f.libssl || f.rustls_ring || f.postgres || f.redis || f.mysql || f.nats || f.kafka || f.rabbitmq || f.mongodb || f.cql || f.websocket || f.grpc);
+        && (f.libssl || f.boringssl || f.rustls_ring || f.postgres || f.redis || f.mysql || f.nats || f.kafka || f.rabbitmq || f.mongodb || f.cql || f.websocket || f.grpc);
     let tower = f.tower_markers && f.tower_bin;
     let openssl_ok = f.bpf_ok && f.libssl && (f.ring_uprobe || f.bpftrace);
     let rustls_ok = f.bpf_ok && f.rustls_ring && f.ring_uprobe;
@@ -168,5 +169,11 @@ mod tests {
         let f = Facts { libssl: true, bpf_ok: true, ..dynamic() };
         assert_eq!(select(&f, Mode::Preload), [Strategy::Preload]);
         assert_eq!(select(&f, Mode::Ebpf), [Strategy::EbpfOpenssl]);
+    }
+
+    #[test]
+    fn boringssl_auto_selects_preload_tls() {
+        let f = Facts { boringssl: true, tls_preload_lib: true, bpf_ok: false, ..dynamic() };
+        assert_eq!(select(&f, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
     }
 }
