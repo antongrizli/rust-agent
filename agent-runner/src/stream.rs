@@ -10,6 +10,8 @@ const MAX_CONNS: usize = 1024;
 
 struct Pending {
     is_server: bool,
+    is_grpc: bool,
+    http_status: Option<u16>,
     wall_ns: u128,
     ts: u64,
     method: String,
@@ -17,6 +19,38 @@ struct Pending {
     proto: &'static str,
     ctx: Option<(String, String, u8)>,
     parent_ctx: Option<(String, String, u8)>,
+}
+
+fn grpc_status_name(code: u16) -> &'static str {
+    match code {
+        0 => "OK",
+        1 => "CANCELLED",
+        2 => "UNKNOWN",
+        3 => "INVALID_ARGUMENT",
+        4 => "DEADLINE_EXCEEDED",
+        5 => "NOT_FOUND",
+        6 => "ALREADY_EXISTS",
+        7 => "PERMISSION_DENIED",
+        8 => "RESOURCE_EXHAUSTED",
+        9 => "FAILED_PRECONDITION",
+        10 => "ABORTED",
+        11 => "OUT_OF_RANGE",
+        12 => "UNIMPLEMENTED",
+        13 => "INTERNAL",
+        14 => "UNAVAILABLE",
+        15 => "DATA_LOSS",
+        16 => "UNAUTHENTICATED",
+        _ => "UNKNOWN",
+    }
+}
+
+fn parse_grpc_path(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.strip_prefix('/')?;
+    let (svc, method) = trimmed.split_once('/')?;
+    if svc.is_empty() || method.is_empty() {
+        return None;
+    }
+    Some((svc, method))
 }
 
 pub struct LiveDecoder {
@@ -119,7 +153,14 @@ impl LiveDecoder {
         format!("{:0w$x}", self.rnd_seq | 1, w = bytes * 2)
     }
 
-    fn build_span(&mut self, p: Pending, end_ts: u64, status_code: Option<u16>, crash_sig: Option<&str>) -> SpanRecord {
+    fn build_span(
+        &mut self,
+        p: Pending,
+        end_ts: u64,
+        status_code: Option<u16>,
+        grpc_status: Option<u16>,
+        crash_sig: Option<&str>,
+    ) -> SpanRecord {
         let ctx = if self.traceparent_extract { &p.ctx } else { &None };
         let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, &p.parent_ctx, p.is_server) {
             (Some((t, s, f)), _, true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
@@ -132,21 +173,51 @@ impl LiveDecoder {
         };
         let mut attributes = BTreeMap::new();
         attributes.insert("agent.https.source".into(), json!(self.source));
-        attributes.insert(
-            "agent.http.duration_boundary".into(),
-            json!(if p.proto == "2" { "response_headers" } else { "response_write_or_read" }),
-        );
-        attributes.insert("http.request.method".into(), json!(p.method));
         attributes.insert("network.protocol.version".into(), json!(p.proto));
-        attributes.insert("url.path".into(), json!(p.path));
-        attributes.insert("url.scheme".into(), json!("https"));
         if let Some(code) = status_code {
             attributes.insert("http.response.status_code".into(), json!(code));
         }
+
+        let name = if p.is_grpc {
+            attributes.insert("rpc.system".into(), json!("grpc"));
+            attributes.insert("agent.http.duration_boundary".into(), json!("grpc_trailers"));
+            if let Some((svc, meth)) = parse_grpc_path(&p.path) {
+                attributes.insert("rpc.service".into(), json!(svc));
+                attributes.insert("rpc.method".into(), json!(meth));
+                format!("{svc}/{meth}")
+            } else {
+                attributes.insert("url.path".into(), json!(p.path));
+                p.path.clone()
+            }
+        } else {
+            attributes.insert(
+                "agent.http.duration_boundary".into(),
+                json!(if p.proto == "2" { "response_headers" } else { "response_write_or_read" }),
+            );
+            attributes.insert("http.request.method".into(), json!(p.method));
+            attributes.insert("url.path".into(), json!(p.path));
+            attributes.insert("url.scheme".into(), json!("https"));
+            p.method
+        };
+
         let (status, outcome) = if let Some(sig) = crash_sig {
             attributes.insert("error.type".into(), json!("process_crash"));
             attributes.insert("process.exit.signal".into(), json!(sig));
             ("ERROR".into(), Some("crash".into()))
+        } else if p.is_grpc {
+            let gcode = grpc_status.unwrap_or_else(|| if status_code.is_some_and(|c| c >= 400) { 2 } else { 0 });
+            attributes.insert("rpc.grpc.status_code".into(), json!(gcode));
+            let is_err = if p.is_server {
+                matches!(gcode, 2 | 4 | 12 | 13 | 14 | 15) || status_code.is_some_and(|c| c >= 500)
+            } else {
+                gcode != 0 || status_code.is_some_and(|c| c >= 400)
+            };
+            if is_err {
+                attributes.insert("error.type".into(), json!(grpc_status_name(gcode)));
+                ("ERROR".into(), Some("grpc_error".into()))
+            } else {
+                ("UNSET".into(), Some("response".into()))
+            }
         } else {
             let err = status_code.is_some_and(|c| c >= 500);
             (if err { "ERROR" } else { "UNSET" }.into(), Some("response".into()))
@@ -158,7 +229,7 @@ impl LiveDecoder {
             parent_span_id,
             trace_flags,
             kind: if p.is_server { "SERVER" } else { "CLIENT" }.into(),
-            name: p.method,
+            name,
             start_unix_ns: p.wall_ns as u64,
             duration_ns: end_ts.saturating_sub(p.ts),
             status,
@@ -175,6 +246,8 @@ impl LiveDecoder {
             }
             let item = Pending {
                 is_server,
+                is_grpc: false,
+                http_status: None,
                 wall_ns: l.wall_ns,
                 ts: l.ts,
                 method,
@@ -204,7 +277,7 @@ impl LiveDecoder {
                 self.h1_by_conn.remove(&(is_server, l.conn.clone()))
             };
             if let Some(p) = p {
-                let sp = self.build_span(p, l.ts, Some(code), None);
+                let sp = self.build_span(p, l.ts, Some(code), None, None);
                 if !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
                     out.push(sp);
                 }
@@ -233,7 +306,7 @@ impl LiveDecoder {
             .h2_decoders
             .entry((l.conn.clone(), l.dir))
             .or_insert_with(http2::Hpack::new);
-        let mut completed: Vec<(Pending, u16)> = vec![];
+        let mut completed: Vec<(Pending, Option<u16>, Option<u16>)> = vec![];
         for frag in frags {
             let key = (l.conn.clone(), l.dir, frag.stream);
             let assembled: Vec<u8>;
@@ -256,12 +329,19 @@ impl LiveDecoder {
             let Some(hdrs) = dec.decode_block(block) else { continue };
             let stream_id = frag.stream;
             let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
+            let (mut is_grpc, mut grpc_status) = (false, None);
             for (k, v) in hdrs {
                 match k.as_str() {
                     ":method" => method = Some(v),
                     ":path" => path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned()),
                     ":status" => status_code = v.parse::<u16>().ok(),
                     "traceparent" => ctx = http2::parse_traceparent(&v),
+                    "content-type" => {
+                        if v.to_ascii_lowercase().starts_with("application/grpc") {
+                            is_grpc = true;
+                        }
+                    }
+                    "grpc-status" => grpc_status = v.trim().parse::<u16>().ok(),
                     _ => {}
                 }
             }
@@ -275,6 +355,8 @@ impl LiveDecoder {
                         (is_server, stream_id),
                         Pending {
                             is_server,
+                            is_grpc,
+                            http_status: None,
                             wall_ns: l.wall_ns,
                             ts: l.ts,
                             method,
@@ -285,15 +367,33 @@ impl LiveDecoder {
                         },
                     );
                 }
-            } else if let Some(code) = status_code {
+            } else if status_code.is_some() || grpc_status.is_some() {
                 let is_server = l.dir == 'W';
-                if let Some(p) = self.h2_pending.remove(&(is_server, stream_id)) {
-                    completed.push((p, code));
+                let finish_grpc = self
+                    .h2_pending
+                    .get(&(is_server, stream_id))
+                    .is_some_and(|p| p.is_grpc);
+                if finish_grpc {
+                    if let Some(p) = self.h2_pending.get_mut(&(is_server, stream_id))
+                        && let Some(code) = status_code
+                    {
+                        p.http_status = Some(code);
+                    }
+                    if grpc_status.is_some() || frag.end_stream {
+                        if let Some(p) = self.h2_pending.remove(&(is_server, stream_id)) {
+                            let hcode = p.http_status.or(status_code);
+                            completed.push((p, hcode, grpc_status));
+                        }
+                    }
+                } else if let Some(code) = status_code
+                    && let Some(p) = self.h2_pending.remove(&(is_server, stream_id))
+                {
+                    completed.push((p, Some(code), None));
                 }
             }
         }
-        for (p, code) in completed {
-            let sp = self.build_span(p, l.ts, Some(code), None);
+        for (p, code, gcode) in completed {
+            let sp = self.build_span(p, l.ts, code, gcode, None);
             if !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
                 out.push(sp);
             }
@@ -400,7 +500,7 @@ impl LiveDecoder {
         let h1_fc: Vec<_> = self.h1_fifo_cli.drain(..).collect();
         let h2_p: Vec<_> = self.h2_pending.drain().map(|(_, v)| v).collect();
         for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
-            out.push(self.build_span(p, end_ts, None, Some(sig_name)));
+            out.push(self.build_span(p, end_ts, None, None, Some(sig_name)));
         }
         if self.postgres_enabled || self.redis_enabled {
             let mut rnd_seq = self.rnd_seq;
@@ -579,5 +679,84 @@ mod tests {
             .unwrap();
         assert_eq!(http_cli.span_id, cli_span);
         assert_eq!(http_cli.parent_span_id.as_deref(), Some(srv_span));
+    }
+
+    #[test]
+    fn decodes_grpc_ok_and_error_trailers_with_async_parent_correlation() {
+        let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| -> Vec<u8> {
+            let len = payload.len();
+            let mut f = vec![
+                ((len >> 16) & 0xff) as u8, ((len >> 8) & 0xff) as u8, (len & 0xff) as u8,
+                kind, flags,
+                ((stream >> 24) & 0x7f) as u8, ((stream >> 16) & 0xff) as u8,
+                ((stream >> 8) & 0xff) as u8, (stream & 0xff) as u8,
+            ];
+            f.extend_from_slice(payload);
+            f
+        };
+        let lit = |k: &str, v: &str| -> Vec<u8> {
+            let mut b = vec![0x00, k.len() as u8];
+            b.extend_from_slice(k.as_bytes());
+            b.push(v.len() as u8);
+            b.extend_from_slice(v.as_bytes());
+            b
+        };
+        let to_esc = |b: &[u8]| -> String { b.iter().map(|c| format!("\\x{c:02x}")).collect() };
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let srv_span = "1111111111111111";
+        let tag = format!("9@{trace_id}-{srv_span}-01");
+
+        // Stream 1: gRPC OK (separate response HEADERS :status 200, then trailers grpc-status: 0)
+        let mut req1_hdr = vec![0x83]; // :method: POST
+        req1_hdr.extend(lit(":path", "/shop.OrderService/CreateOrder"));
+        req1_hdr.extend(lit("content-type", "application/grpc+proto"));
+        let mut w1 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        w1.extend(frame(1, 0x04, 1, &req1_hdr));
+
+        // Stream 3: gRPC UNAVAILABLE (14) in trailers
+        let mut req3_hdr = vec![0x83]; // :method: POST
+        req3_hdr.extend(lit(":path", "/shop.PaymentService/Charge"));
+        req3_hdr.extend(lit("content-type", "application/grpc"));
+        let w3 = frame(1, 0x04, 3, &req3_hdr);
+
+        // Response headers (:status 200, NO END_STREAM) must NOT close the gRPC spans yet!
+        let r1_hdr = frame(1, 0x04, 1, &[0x88]);
+        let r3_hdr = frame(1, 0x04, 3, &[0x88]);
+        // Trailers with END_STREAM (0x05 = END_STREAM | END_HEADERS)
+        let r1_trl = frame(1, 0x05, 1, &lit("grpc-status", "0"));
+        let r3_trl = frame(1, 0x05, 3, &lit("grpc-status", "14"));
+
+        let mut dec = LiveDecoder::new_auto("gateway".into(), "preload_h2c".into(), false);
+        let mut spans = vec![];
+        spans.extend(dec.push_line(10, &format!("W 10 {tag} 0x100000009 {} {}", w1.len(), to_esc(&w1))));
+        spans.extend(dec.push_line(12, &format!("W 12 {tag} 0x100000009 {} {}", w3.len(), to_esc(&w3))));
+        spans.extend(dec.push_line(20, &format!("R 20 9 0x100000009 {} {}", r1_hdr.len(), to_esc(&r1_hdr))));
+        spans.extend(dec.push_line(22, &format!("R 22 9 0x100000009 {} {}", r3_hdr.len(), to_esc(&r3_hdr))));
+        assert!(spans.is_empty(), "gRPC spans must wait for trailers");
+        spans.extend(dec.push_line(30, &format!("R 30 9 0x100000009 {} {}", r1_trl.len(), to_esc(&r1_trl))));
+        spans.extend(dec.push_line(35, &format!("R 35 9 0x100000009 {} {}", r3_trl.len(), to_esc(&r3_trl))));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 2);
+        let ok = spans.iter().find(|s| s.name == "shop.OrderService/CreateOrder").unwrap();
+        assert_eq!(ok.kind, "CLIENT");
+        assert_eq!(ok.status, "UNSET");
+        assert_eq!(ok.trace_id, trace_id);
+        assert_eq!(ok.parent_span_id.as_deref(), Some(srv_span));
+        assert_eq!(ok.attributes["rpc.system"], "grpc");
+        assert_eq!(ok.attributes["rpc.service"], "shop.OrderService");
+        assert_eq!(ok.attributes["rpc.method"], "CreateOrder");
+        assert_eq!(ok.attributes["rpc.grpc.status_code"], 0);
+        assert_eq!(ok.attributes["http.response.status_code"], 200);
+        assert_eq!(ok.duration_ns, 20);
+
+        let err = spans.iter().find(|s| s.name == "shop.PaymentService/Charge").unwrap();
+        assert_eq!(err.kind, "CLIENT");
+        assert_eq!(err.status, "ERROR");
+        assert_eq!(err.attributes["rpc.grpc.status_code"], 14);
+        assert_eq!(err.attributes["error.type"], "UNAVAILABLE");
+        assert_eq!(err.parent_span_id.as_deref(), Some(srv_span));
+        assert_eq!(dec.pending_count(), 0);
     }
 }

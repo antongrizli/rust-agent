@@ -35,8 +35,10 @@ static int enable_plain = 1;
 static int capture_plain_http = 0;
 static int enable_postgres = 1;
 static int enable_redis = 1;
+static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
+static uint8_t h2c_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
 struct agent_tls_ctx {
@@ -466,14 +468,36 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
 {
     if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len < 4)
         return;
-    int is_pg = enable_postgres && looks_like_pg_v3(buf, len);
-    int is_redis = enable_redis && looks_like_redis_resp(dir, buf, len);
-    int is_http = capture_plain_http && looks_like_plain_http(buf, len);
-    if (!is_pg && !is_redis && !is_http)
+    int is_h2c = 0;
+    if (enable_h2c && fd < 4096) {
+        if (h2c_fds[fd]) {
+            is_h2c = 1;
+        } else if (len >= 24 && memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0 && is_tcp_socket(fd)) {
+            h2c_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
+    int is_pg = !is_h2c && enable_postgres && looks_like_pg_v3(buf, len);
+    int is_redis = !is_h2c && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
+    int is_http = !is_h2c && !is_pg && !is_redis && capture_plain_http && looks_like_plain_http(buf, len);
+    if (!is_h2c && !is_pg && !is_redis && !is_http)
         return;
-    if (!is_tcp_socket(fd))
+    if (!is_h2c && !is_tcp_socket(fd))
         return;
     emit_event(dir, buf, len, plain_fd_key(fd));
+}
+
+typedef int (*close_fn)(int);
+static close_fn real_close;
+
+int close(int fd)
+{
+    if (!real_close)
+        real_close = (close_fn)dlsym(RTLD_NEXT, "close");
+    if (fd >= 0 && fd < 4096)
+        h2c_fds[fd] = 0;
+    return real_close ? real_close(fd) : -1;
 }
 
 typedef ssize_t (*send_fn)(int, const void *, size_t, int);
@@ -1088,6 +1112,9 @@ static void agent_tls_preload_init(void)
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;
+    const char *d_grpc = getenv("RUST_AGENT_DISABLE_GRPC");
+    if (d_grpc && d_grpc[0] == '1')
+        enable_h2c = 0;
     const char *d_rustls = getenv("RUST_AGENT_DISABLE_RUSTLS");
     if (d_rustls && d_rustls[0] == '1')
         enable_rustls = 0;
