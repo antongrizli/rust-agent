@@ -1,0 +1,25 @@
+# rust-agent-run • автономный запуск
+
+Запускает приложение под наблюдением, не меняя его бинарник. Сборка в Docker:
+`sh agent-runner/build.sh` → `target/linux-arm64/rust-agent-run`.
+
+```sh
+rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
+    [--meta-out FILE] [--mode auto|preload|tower|ebpf] -- <binary> [args...]
+```
+
+Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
+`libagent_openssl.so` (каталог из `RUST_AGENT_BIN_DIR`; библиотеки можно задать
+`RUST_AGENT_PRELOAD_LIB` и `RUST_AGENT_OPENSSL_LIB`). Для eBPF нужны `bpftrace`,
+tracefs и привилегии (в Docker: `--privileged --pid=host`).
+
+Правила auto: динамический бинарник с libc I/O → `ld_preload`; маркер
+`tower_http::trace::on_response` → `tower_events` (разбор stderr, пересылка
+сохраняется); динамический `libssl` + eBPF → `ebpf_openssl` (uprobes, span
+HTTP/1.1); статический + eBPF → `ebpf_tcp` (счётчики соединений). Для eBPF
+процесс стартует остановленным, зонды подключаются, затем SIGCONT.
+Итог (стратегии, ограничения, счётчики) — одной JSON-строкой в `--meta-out`
+или stderr. Span пишутся в `--spans-out` (по умолчанию rust-agent-spans.jsonl).
+Захваченный открытый текст остаётся в памяти; экспортируются только метод,
+путь без query, статус, длительность, ID трассы. Метод и методика:
+[ebpf-probe](../experiments/ebpf-probe/README.md).

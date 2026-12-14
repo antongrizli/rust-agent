@@ -1,0 +1,3 @@
+kprobe:tcp_v4_connect /pid == __PID__/ { printf("C %llu %d\n", nsecs, tid); }
+kretprobe:inet_csk_accept /pid == __PID__ && retval != 0/ { printf("A %llu %d\n", nsecs, tid); }
+kprobe:tcp_close /pid == __PID__/ { printf("X %llu %d\n", nsecs, tid); }

@@ -42,7 +42,7 @@ pub fn plan(i: &Inputs) -> Plan {
         || i.proc.is_some_and(|p| p.env_flags.iter().any(|f| f.to_ascii_lowercase().ends_with("_proxy")));
     let marker = |m: &str| e.markers.get(m).copied().unwrap_or(false);
     let tower_log = i.log.is_some_and(|l| l.complete_http_events > 0);
-    let tower_static = marker("tower_http::trace::on_response") && marker("tracing_subscriber::fmt");
+    let tower_static = marker("tower_http::trace::on_response");
     let rust_syms: usize = e.rust_symbols.values().sum();
     let tracing_ok = i.host.tracefs_accessible || i.host.perf_event_paranoid.is_some_and(|p| p <= 1);
     let privileged = i.host.perf_event_paranoid.is_some_and(|p| p <= 1);
@@ -67,7 +67,7 @@ pub fn plan(i: &Inputs) -> Plan {
     add("uprobes_rust_symbols",
         if rust_syms == 0 { Unavailable } else if tracing_ok { Conditional } else { RequiresPrivileges },
         "depends on .symtab, degraded by inlining and LTO");
-    add("ebpf_kernel_tcp", if i.host.bpf_fs_accessible { Ready } else { RequiresPrivileges },
+    add("ebpf_kernel_tcp", if i.host.bpf_fs_accessible && i.host.tracefs_accessible { Ready } else { RequiresPrivileges },
         "kernel level, independent of binary build");
     add("perf_eh_frame_unwind",
         if !e.has_eh_frame { Unavailable } else if privileged { Ready } else { RequiresPrivileges },
@@ -113,7 +113,7 @@ mod tests {
     fn log_sample_makes_tower_ready_first() {
         let e = parse(&image(true, &["libc.so.6"])).unwrap();
         let log = LogSample { lines: 3, tower_on_response: 3, complete_http_events: 3, w3c_fields: 3 };
-        let host = HostInfo { bpf_fs_accessible: true, ..Default::default() };
+        let host = HostInfo { bpf_fs_accessible: true, tracefs_accessible: true, ..Default::default() };
         let p = plan(&Inputs { elf: &e, proc: None, host: &host, log: Some(&log), proxy: false });
         assert_eq!(p.recommended_sensors[..2], ["tower_events_w3c", "tower_events"]);
         assert_eq!(status(&p, "ld_preload_https_proxy_leg"), Status::Unavailable); // no libc io imports in synthetic ELF

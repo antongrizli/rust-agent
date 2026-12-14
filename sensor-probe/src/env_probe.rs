@@ -29,12 +29,14 @@ pub struct LogSample {
 
 pub fn host() -> HostInfo {
     let readable = |p: &str| fs::read_dir(p).is_ok();
+    // An unmounted tracefs is an empty directory, so require the control file.
+    let tracefs = |p: &str| Path::new(p).join("uprobe_events").exists();
     HostInfo {
         perf_event_paranoid: fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
             .ok()
             .and_then(|s| s.trim().parse().ok()),
         bpf_fs_accessible: readable("/sys/fs/bpf"),
-        tracefs_accessible: readable("/sys/kernel/debug/tracing") || readable("/sys/kernel/tracing"),
+        tracefs_accessible: tracefs("/sys/kernel/debug/tracing") || tracefs("/sys/kernel/tracing"),
     }
 }
 

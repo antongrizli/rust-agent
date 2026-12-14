@@ -1,0 +1,14 @@
+[package]
+name = "agent-runner"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "rust-agent-run"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
