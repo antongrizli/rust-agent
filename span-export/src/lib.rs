@@ -131,4 +131,25 @@ mod tests {
         assert!(c[1].error);
         assert_eq!(c[1].status_code, Some(503));
     }
+
+    #[test]
+    fn shutdown_with_timeout_does_not_hang_on_stalled_exporter() {
+        struct StalledExporter;
+        impl SpanExporter for StalledExporter {
+            fn name(&self) -> &'static str { "stalled" }
+            fn export_batch(&mut self, _batch: &[SpanRecord]) -> Result<(), String> {
+                thread::sleep(Duration::from_secs(10));
+                Ok(())
+            }
+        }
+        let proc = BatchProcessor::start(
+            Box::new(StalledExporter),
+            BatchConfig { max_batch_size: 1, flush_interval: Duration::from_millis(50), max_queue_size: 8 },
+        );
+        proc.enqueue(sample_span("SERVER", "/slow", 200));
+        thread::sleep(Duration::from_millis(30));
+        let start = std::time::Instant::now();
+        let _ = proc.shutdown_with_timeout(Duration::from_millis(120));
+        assert!(start.elapsed() < Duration::from_millis(600));
+    }
 }

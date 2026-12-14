@@ -11,6 +11,7 @@ use span_export::{
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
@@ -37,6 +38,7 @@ struct Opts {
     otlp_endpoint: String,
     batch_size: usize,
     flush_ms: u64,
+    shutdown_ms: u64,
     inject_w3c: bool,
     cmd: Vec<String>,
 }
@@ -45,7 +47,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
-         \x20      [--batch-size N] [--flush-ms MS] [--inject-w3c] -- <binary> [args...]"
+         \x20      [--batch-size N] [--flush-ms MS] [--shutdown-ms MS] [--inject-w3c] -- <binary> [args...]"
     );
     ExitCode::from(2)
 }
@@ -61,6 +63,7 @@ fn parse() -> Option<Opts> {
         otlp_endpoint: "http://127.0.0.1:4318/v1/traces".into(),
         batch_size: 32,
         flush_ms: 200,
+        shutdown_ms: 2000,
         inject_w3c: false,
         cmd: vec![],
     };
@@ -80,12 +83,26 @@ fn parse() -> Option<Opts> {
             "--otlp-endpoint" => o.otlp_endpoint = a.next()?,
             "--batch-size" => o.batch_size = a.next()?.parse().ok()?,
             "--flush-ms" => o.flush_ms = a.next()?.parse().ok()?,
+            "--shutdown-ms" => o.shutdown_ms = a.next()?.parse().ok()?,
             "--inject-w3c" => o.inject_w3c = true,
             "--" => { o.cmd = a.collect(); break; }
             _ => return None,
         }
     }
     (!o.cmd.is_empty()).then_some(o)
+}
+
+fn sig_name(sig: i32) -> &'static str {
+    match sig {
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        15 => "SIGTERM",
+        _ => "SIGNAL",
+    }
 }
 
 fn now_ns() -> u128 {
@@ -272,7 +289,7 @@ fn main() -> ExitCode {
     let ebpf = has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) || has(Strategy::EbpfTcp);
     let mut notes: Vec<String> = vec![];
 
-    let mut tls_tail: Option<(Arc<AtomicBool>, thread::JoinHandle<usize>)> = None;
+    let mut tls_fifo: Option<(fs::File, thread::JoinHandle<(usize, LiveDecoder)>)> = None;
 
     let mut cmd = if ebpf {
         let mut c = Command::new("sh");
@@ -285,15 +302,18 @@ fn main() -> ExitCode {
     };
     let mut preload_libs: Vec<String> = vec![];
     if has(Strategy::PreloadTls) {
-        let ev_file = tmp.join("tls-events.log");
-        let _ = fs::write(&ev_file, "");
-        preload_libs.push(tls_preload_lib.display().to_string());
-        cmd.env("RUST_AGENT_TLS_EVENTS", &ev_file);
-        if o.inject_w3c {
-            cmd.env("RUST_AGENT_INJECT_W3C", "1");
-        }
-            let done = Arc::new(AtomicBool::new(false));
-            let d2 = done.clone();
+        let fifo_path = tmp.join("tls.fifo");
+        let _ = fs::remove_file(&fifo_path);
+        let mk_ok = Command::new("mkfifo").arg(&fifo_path).status().is_ok_and(|s| s.success());
+        if mk_ok
+            && let Ok(rw_read) = fs::OpenOptions::new().read(true).write(true).open(&fifo_path)
+            && let Ok(rw_wake) = rw_read.try_clone()
+        {
+            preload_libs.push(tls_preload_lib.display().to_string());
+            cmd.env("RUST_AGENT_TLS_EVENTS", &fifo_path);
+            if o.inject_w3c {
+                cmd.env("RUST_AGENT_INJECT_W3C", "1");
+            }
             let b_tls = batcher.clone();
             let (srv_role, svc, is_rustls) = (o.server, o.service.clone(), !facts.libssl);
             let handle = thread::spawn(move || {
@@ -304,20 +324,17 @@ fn main() -> ExitCode {
                     is_rustls,
                 );
                 let mut count = 0usize;
-                let Ok(f) = fs::File::open(&ev_file) else { return 0 };
-                let mut r = BufReader::new(f);
+                let mut r = BufReader::new(rw_read);
                 let mut line = String::new();
                 loop {
                     line.clear();
                     match r.read_line(&mut line) {
-                        Ok(0) => {
-                            if d2.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(15));
-                        }
+                        Ok(0) | Err(_) => break,
                         Ok(_) => {
                             let trimmed = line.trim_end_matches(['\r', '\n']);
+                            if trimmed == "__RUST_AGENT_EOF__" {
+                                break;
+                            }
                             if !trimmed.is_empty() {
                                 count += 1;
                                 for span in dec.push_line(now_ns(), trimmed) {
@@ -325,16 +342,15 @@ fn main() -> ExitCode {
                                 }
                             }
                         }
-                        Err(_) => break,
                     }
                 }
-                for span in dec.finish() {
-                    b_tls.enqueue(span);
-                }
-                count
+                (count, dec)
             });
-            tls_tail = Some((done, handle));
+            tls_fifo = Some((rw_wake, handle));
+        } else {
+            notes.push("tls_fifo_setup_failed".into());
         }
+    }
         if has(Strategy::Preload) {
             let cfg = tmp.join("agent.json");
             let conf = json!({"enabled": true, "service_name": o.service,
@@ -464,12 +480,33 @@ fn main() -> ExitCode {
         signal("CONT", pid);
     }
 
-    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    let status = child.wait().ok();
+    let exit_sig = status.and_then(|s| s.signal());
+    let code = match (status.and_then(|s| s.code()), exit_sig) {
+        (Some(c), _) => c,
+        (None, Some(sig)) => 128 + sig,
+        _ => 1,
+    };
     let _ = tee.join();
-    if let Some((done, h)) = tls_tail {
-        done.store(true, Ordering::SeqCst);
-        let n = h.join().unwrap_or(0);
-        notes.push(format!("preload_tls_events={n}"));
+    let mut crash_spans = 0usize;
+    if let Some((mut wake, h)) = tls_fifo {
+        let _ = writeln!(wake, "__RUST_AGENT_EOF__");
+        let _ = wake.flush();
+        if let Ok((n, mut dec)) = h.join() {
+            let fatal_sig = exit_sig.or_else(|| dec.crash_signal()).filter(|s| *s != 15 && *s != 2);
+            let tail_spans = if let Some(sig) = fatal_sig {
+                let s = dec.drain_in_flight_on_crash(sig_name(sig));
+                crash_spans = s.iter().filter(|x| x.outcome.as_deref() == Some("crash")).count();
+                notes.push(format!("crash_signal={}", sig_name(sig)));
+                s
+            } else {
+                dec.finish()
+            };
+            for span in tail_spans {
+                batcher.enqueue(span);
+            }
+            notes.push(format!("preload_tls_events={n}"));
+        }
     }
     let mut tcp = Value::Null;
     if let Some(p) = probe {
@@ -486,7 +523,7 @@ fn main() -> ExitCode {
     if let Some(r) = tower_reader { let _ = r.join(); }
 
     let stats = match Arc::try_unwrap(batcher) {
-        Ok(b) => b.shutdown(),
+        Ok(b) => b.shutdown_with_timeout(Duration::from_millis(o.shutdown_ms)),
         Err(arc) => arc.stats(),
     };
     let total = if o.exporter == ExporterKind::Jsonl || o.exporter == ExporterKind::OneAgent {
@@ -502,7 +539,7 @@ fn main() -> ExitCode {
         "facts": {"pt_interp": facts.pt_interp, "libc_io": facts.libc_io, "libssl": facts.libssl,
             "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers,
             "bpf_ok": facts.bpf_ok, "bpftrace": facts.bpftrace, "ring_uprobe": facts.ring_uprobe},
-        "ebpf_spans": stats.exported, "spans_file_lines": total,
+        "ebpf_spans": stats.exported, "spans_file_lines": total, "crash_spans": crash_spans,
         "export_stats": {"enqueued": stats.enqueued, "exported": stats.exported,
             "dropped": stats.dropped, "batches": stats.batches, "errors": stats.errors},
         "ebpf_tcp": tcp, "notes": notes, "limitations": limitations, "exit_code": code

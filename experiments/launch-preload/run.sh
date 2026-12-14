@@ -3,12 +3,11 @@
 set -eu
 cd "$(dirname "$0")/../.."
 . ./docker-platform.sh
+sh tls-preload/build.sh >&2
 sh sensor-probe/build.sh >&2
 sh agent-runner/build.sh >&2
 docker run --rm --platform "$platform" -v "$PWD:/src:ro" -v "${target_volume}":/target \
     -w /tmp "$image" sh -ec '
-    gcc -O2 -Wall -shared -fPIC /src/experiments/launch-preload/src/tls_preload.c \
-        -ldl -o /target/http-events/release/libtls_preload.so
     test -x /target/http-events/release/https-openssl
     test -x /target/http-events/release/https-rustls
     test -x /target/http-events/release/aws-lc-fixture

@@ -57,10 +57,13 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
         out.push(Strategy::Preload);
     }
     // Unprivileged launch-time TLS preload when eBPF is unavailable (or explicit preload mode).
-    if preload_tls && (mode == Mode::Preload || (mode == Mode::Auto && !openssl_ok && !rustls_ok)) {
+    let tls_capture = preload_tls && (mode == Mode::Preload || (mode == Mode::Auto && !openssl_ok && !rustls_ok));
+    if tls_capture {
         out.push(Strategy::PreloadTls);
     }
-    if matches!(mode, Mode::Auto | Mode::Tower) && tower {
+    let ebpf_tls = matches!(mode, Mode::Auto | Mode::Ebpf) && (openssl_ok || rustls_ok);
+    // Avoid duplicate spans in Auto mode when TLS plaintext capture is already active.
+    if (mode == Mode::Tower || (mode == Mode::Auto && !tls_capture && !ebpf_tls)) && tower {
         out.push(Strategy::Tower);
     }
     match mode {
@@ -139,6 +142,13 @@ mod tests {
         assert_eq!(select(&f, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
         let ssl = Facts { libssl: true, tls_preload_lib: true, bpf_ok: false, ..dynamic() };
         assert_eq!(select(&ssl, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
+    }
+
+    #[test]
+    fn auto_avoids_duplicate_tower_when_tls_capture_active() {
+        let f = Facts { rustls_ring: true, tls_preload_lib: true, tower_markers: true, bpf_ok: false, ..dynamic() };
+        assert_eq!(select(&f, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
+        assert_eq!(select(&f, Mode::Tower), [Strategy::Tower]);
     }
 
     #[test]

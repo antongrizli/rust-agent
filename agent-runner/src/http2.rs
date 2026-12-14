@@ -148,7 +148,7 @@ fn decode_huffman(tree: &[HuffNode], data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-struct Hpack {
+pub(crate) struct Hpack {
     tree: Vec<HuffNode>,
     dyn_table: VecDeque<(String, String)>,
     dyn_size: usize,
@@ -156,7 +156,7 @@ struct Hpack {
 }
 
 impl Hpack {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { tree: build_huff_tree(), dyn_table: VecDeque::new(), dyn_size: 0, max_size: 4096 }
     }
 
@@ -222,7 +222,7 @@ impl Hpack {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn decode_block(&mut self, buf: &[u8]) -> Option<Vec<(String, String)>> {
+    pub(crate) fn decode_block(&mut self, buf: &[u8]) -> Option<Vec<(String, String)>> {
         let mut pos = 0;
         let mut out = vec![];
         while pos < buf.len() {
@@ -251,7 +251,7 @@ impl Hpack {
     }
 }
 
-fn parse_traceparent(v: &str) -> Option<(String, String, u8)> {
+pub(crate) fn parse_traceparent(v: &str) -> Option<(String, String, u8)> {
     let v = v.trim().to_ascii_lowercase();
     let v = v.get(..55)?;
     let f: Vec<&str> = v.split('-').collect();
@@ -266,6 +266,7 @@ fn parse_traceparent(v: &str) -> Option<(String, String, u8)> {
 }
 
 /// Remove the pre-tail-XOR duplicate emitted by ring_gmult when a record has a partial trailing block.
+#[allow(dead_code)]
 pub fn dedup_ring_reads(lines: &[Line]) -> Vec<&Line> {
     let mut out: Vec<Option<&Line>> = Vec::with_capacity(lines.len());
     let mut last_read: HashMap<&str, usize> = HashMap::new();
@@ -288,6 +289,7 @@ pub fn dedup_ring_reads(lines: &[Line]) -> Vec<&Line> {
     out.into_iter().flatten().collect()
 }
 
+#[allow(dead_code)]
 struct Pending {
     wall_ns: u128,
     ts: u64,
@@ -296,7 +298,7 @@ struct Pending {
     ctx: Option<(String, String, u8)>,
 }
 
-fn looks_like_h2_record(mut b: &[u8]) -> bool {
+pub(crate) fn looks_like_h2_record(mut b: &[u8]) -> bool {
     if b.starts_with(PREFACE) {
         return true;
     }
@@ -324,7 +326,7 @@ fn looks_like_h2_record(mut b: &[u8]) -> bool {
     }
 }
 
-fn extract_headers_frames(mut b: &[u8]) -> Vec<(u32, &[u8])> {
+pub(crate) fn extract_headers_frames(mut b: &[u8]) -> Vec<(u32, &[u8])> {
     if b.starts_with(PREFACE) {
         b = &b[PREFACE.len()..];
     }
@@ -359,6 +361,7 @@ fn extract_headers_frames(mut b: &[u8]) -> Vec<(u32, &[u8])> {
     frames
 }
 
+#[allow(dead_code)]
 pub fn spans(
     lines: &[Line],
     server: bool,

@@ -145,12 +145,22 @@ impl BatchProcessor {
         self.counters.snapshot()
     }
 
-    pub fn shutdown(mut self) -> BatchStats {
+    pub fn shutdown(self) -> BatchStats {
+        self.shutdown_with_timeout(Duration::from_secs(5))
+    }
+
+    /// Flushes buffered spans up to `timeout`; never blocks process exit past the deadline.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> BatchStats {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Msg::Shutdown);
+            let _ = tx.try_send(Msg::Shutdown);
         }
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = h.join();
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv_timeout(timeout);
         }
         self.counters.snapshot()
     }
@@ -159,10 +169,15 @@ impl BatchProcessor {
 impl Drop for BatchProcessor {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Msg::Shutdown);
+            let _ = tx.try_send(Msg::Shutdown);
         }
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = h.join();
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv_timeout(Duration::from_millis(200));
         }
     }
 }

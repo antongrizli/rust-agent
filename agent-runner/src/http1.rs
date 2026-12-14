@@ -49,6 +49,7 @@ pub fn parse_line(l: &str, wall_ns: u128) -> Option<Line> {
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
 
+#[allow(dead_code)]
 struct Pending {
     wall_ns: u128,
     ts: u64,
@@ -57,7 +58,7 @@ struct Pending {
     ctx: Option<(String, String, u8)>,
 }
 
-fn request(p: &[u8]) -> Option<(String, String)> {
+pub(crate) fn request(p: &[u8]) -> Option<(String, String)> {
     let line = std::str::from_utf8(p.split(|b| *b == b'\r').next()?).ok()?;
     let mut t = line.split(' ');
     let (m, target, v) = (t.next()?, t.next()?, t.next().unwrap_or("HTTP/1.1"));
@@ -67,14 +68,14 @@ fn request(p: &[u8]) -> Option<(String, String)> {
     Some((m.to_owned(), target.split(['?', '#']).next()?.to_owned()))
 }
 
-fn status(p: &[u8]) -> Option<u16> {
+pub(crate) fn status(p: &[u8]) -> Option<u16> {
     let line = std::str::from_utf8(p.split(|b| *b == b'\r').next()?).ok()?;
     let mut t = line.split(' ');
     t.next().filter(|v| v.starts_with("HTTP/1."))?;
     t.next()?.parse().ok()
 }
 
-fn traceparent(p: &[u8]) -> Option<(String, String, u8)> {
+pub(crate) fn traceparent(p: &[u8]) -> Option<(String, String, u8)> {
     let text = String::from_utf8_lossy(p).to_ascii_lowercase();
     let v = text.split("traceparent:").nth(1)?.trim_start();
     let v = v.get(..55)?;
@@ -94,6 +95,7 @@ pub fn spans(lines: &[Line], server: bool, service: &str, rnd: &mut dyn FnMut(us
     spans_with_source(lines, server, service, "ebpf_ssl_uprobe", false, rnd)
 }
 
+#[allow(dead_code)]
 pub fn spans_with_source(
     lines: &[Line],
     server: bool,
