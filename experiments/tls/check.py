@@ -31,7 +31,7 @@ def check(backend, role, version, mode, invalid=False, case=None):
                     script.write(len(message).to_bytes(2, "big") + message)
     if mode != "control":
         library = "libagent_openssl.so" if mode == "openssl" else "release/librust_agent_preload.so"
-        env.update(LD_PRELOAD="/target/stage2/" + library, RUST_AGENT_CONFIG="/src/preload/tls.json")
+        env.update(LD_PRELOAD="/target/stage2/" + library, RUST_AGENT_CONFIG="/src/sensors/preload/tls.json")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()

@@ -5,8 +5,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 . ./docker-platform.sh
-sh sensor-probe/build.sh >&2
-sh agent-runner/build.sh >&2
+sh tools/sensor-probe/build.sh >&2
+sh core/agent-runner/build.sh >&2
 docker run --rm --platform "$platform" -v "$PWD:/src" -w /src/experiments/async-correlation \
     -v "${target_volume}":/target -v rust-agent-registry:/usr/local/cargo/registry \
     -e CARGO_TARGET_DIR=/target/async-corr "$image" sh -ec '

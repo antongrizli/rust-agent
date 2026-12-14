@@ -5,7 +5,7 @@
 Пример запуска из корня проекта после сборки и копирования библиотеки на хост Linux
 
 ```sh
-RUST_AGENT_CONFIG="$PWD/preload/tls.json" \
+RUST_AGENT_CONFIG="$PWD/sensors/preload/tls.json" \
 LD_PRELOAD="$PWD/target/linux-arm64/librust_agent_preload.so" ./application
 ```
 
@@ -86,7 +86,7 @@ TLS-сервера на 1.3 проверяется в прямой матриц�
 
 Прокси в тесте обслуживает только фиксированные сообщения loopback.
 Для реального приложения необходим существующий TLS-прокси с выделенным
-HTTP-портом и [настройка сенсоров](../../preload/https-proxy.json).
+HTTP-портом и [настройка сенсоров](../../sensors/preload/https-proxy.json).
 Прямой HTTPS, CONNECT, HTTP/2 и HTTP/3 эта настройка не разбирает.
 
 ## Этап 3.4. Прямой TLS без посредника

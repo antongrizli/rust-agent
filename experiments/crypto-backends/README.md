@@ -14,7 +14,7 @@ Docker Linux ARM64 (LinuxKit 7.0.14, `--privileged --pid=host --network none --t
 1. **`aws-lc-rs` (крипто-бэкенд `rustls 0.23+` по умолчанию):** в `aws-lc-sys 0.48.0`
    ядра `aes_gcm_enc_kernel` и `aes_gcm_dec_kernel` имеют побайтно ту же
    64-байтовую сигнатуру AArch64, что и в `ring 0.17.14` (общее наследие
-   BoringSSL `aesv8-gcm-armv8.S`). В [sensor-probe/src/elf.rs](../../sensor-probe/src/elf.rs)
+   BoringSSL `aesv8-gcm-armv8.S`). В [tools/sensor-probe/src/elf.rs](../../tools/sensor-probe/src/elf.rs)
    добавлена 48-байтовая сигнатура `aws_lc_0_48_0_gcm_gmult_v8` для захвата
    хвостового блока `< 16` байт.
 2. **OpenSSL (`libssl.so.3`) переведён с `bpftrace` на нативный `libbpf`:**

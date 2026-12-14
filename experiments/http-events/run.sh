@@ -7,8 +7,8 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     -e CARGO_TARGET_DIR=/target/http-events "$image" sh -ec '
     cargo build --release --locked --manifest-path experiments/events/Cargo.toml --lib --target-dir /target
     cargo build --release --locked -p rust-agent-preload --target-dir /target/stage2
-    cargo test --release --locked --manifest-path tower-events/Cargo.toml >&2
-    cargo build --release --locked --manifest-path tower-events/Cargo.toml
+    cargo test --release --locked --manifest-path sensors/tower-events/Cargo.toml >&2
+    cargo build --release --locked --manifest-path sensors/tower-events/Cargo.toml
     cargo build --release --locked --manifest-path experiments/http-events/Cargo.toml
     RUSTFLAGS="--cfg tokio_unstable --cfg hyper_unstable_tracing" cargo build --release --locked \
         --manifest-path experiments/http-events/Cargo.toml --target-dir /target/runtime-trace --features runtime-trace'

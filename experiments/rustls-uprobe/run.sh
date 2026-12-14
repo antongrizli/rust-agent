@@ -3,8 +3,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 . ./docker-platform.sh
-sh sensor-probe/build.sh >&2
-sh agent-runner/build.sh >&2
+sh tools/sensor-probe/build.sh >&2
+sh core/agent-runner/build.sh >&2
 docker build -q --platform "$platform" -t "rust-agent-ebpf-dev:$arch" experiments/rustls-uprobe >&2
 docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     -v "${target_volume}":/target -v rust-agent-registry:/usr/local/cargo/registry \
@@ -13,7 +13,7 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
         -c experiments/rustls-uprobe/ebpf/ring_uprobe.bpf.c -o /target/http-events/release/ring_uprobe.bpf.o
     gcc -O2 -Wall experiments/rustls-uprobe/ebpf/ring_uprobe.c -lbpf -lelf -lz \
         -o /target/http-events/release/ring-uprobe
-    cargo build --release --locked --manifest-path tower-events/Cargo.toml
+    cargo build --release --locked --manifest-path sensors/tower-events/Cargo.toml
     cargo build --release --locked -p rust-agent-preload --target-dir /target/stage2
     cp /target/stage2/release/librust_agent_preload.so /target/http-events/release/librust_agent_preload.so
     cargo build --release --locked --manifest-path experiments/tls/Cargo.toml --features rustls --target-dir /target/stage2-rustls

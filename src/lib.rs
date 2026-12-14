@@ -1,16 +1,16 @@
+//! `rust-agent`: core tracing primitives (`core`) and framework/DB/RPC/messaging integrations (`helpers`).
+
+pub mod core;
+pub mod helpers;
+
+// Top-level re-exports for ergonomic imports and backward compatibility.
+pub use crate::core::{attributes, bridge, context, scope, span};
 #[cfg(feature = "actix-web")]
-pub mod actix;
-pub mod attributes;
+pub use crate::helpers::actix;
 #[cfg(feature = "axum")]
-pub mod axum;
-pub mod bridge;
-pub mod context;
-pub mod grpc;
-pub mod messaging;
-pub mod postgres;
+pub use crate::helpers::axum;
 #[cfg(feature = "reqwest")]
-pub mod reqwest;
-pub mod scope;
-pub mod span;
+pub use crate::helpers::reqwest;
 #[cfg(feature = "tracing")]
-pub mod tracing_bridge;
+pub use crate::helpers::tracing_bridge;
+pub use crate::helpers::{grpc, messaging, postgres};

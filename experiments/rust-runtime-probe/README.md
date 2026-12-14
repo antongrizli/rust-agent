@@ -3,7 +3,7 @@
 Воспроизведение из корня проекта (Docker Linux ARM64):
 
 ```sh
-sh sensor-probe/build.sh
+sh tools/sensor-probe/build.sh
 sh experiments/rust-runtime-probe/run.sh > experiments/rust-runtime-probe/results.jsonl
 ```
 
@@ -55,7 +55,7 @@ Reqwest 0.13.5, Tokio 1.54.2, h2 0.4.21, rustls 0.23.49, tower-http 0.6.11.
   Это номер внутри соединения, не связан между процессами и не связывает
   входящий и исходящий вызовы.
 * W3C: работает только если приложение само публикует traceparent
-  (см. [tower-events](../../tower-events/README.md)).
+  (см. [tower-events](../../sensors/tower-events/README.md)).
 
 ## Linux-механизмы (только чтение, без повышения привилегий)
 
@@ -69,7 +69,7 @@ Reqwest 0.13.5, Tokio 1.54.2, h2 0.4.21, rustls 0.23.49, tower-http 0.6.11.
 
 ## Автовыбор: `sensor-probe`
 
-[sensor-probe](../../sensor-probe/README.md) читает ELF, процесс и пример журнала
+[sensor-probe](../../tools/sensor-probe/README.md) читает ELF, процесс и пример журнала
 и выдаёт статус каждого сенсора (`ready`, `candidate`, `conditional`,
 `requires_privileges`, `unavailable`) и упорядоченный список рекомендаций.
 

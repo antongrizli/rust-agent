@@ -8,7 +8,7 @@ from messages import exchanges  # noqa: E402
 TOOLS = Path("/target/http-events/release")
 RUNNER = TOOLS / "rust-agent-run"
 RRP = Path("/target/rrp")
-BT = Path("/src/agent-runner/bpf")
+BT = Path("/src/core/agent-runner/bpf")
 ENV = dict(os.environ, RUST_AGENT_BIN_DIR=str(TOOLS), BPFTRACE_STRLEN="200")
 BINS = [RRP / b for b in ("release", "lto-fat", "stripped", "static-crt")] + \
        [Path("/tmp/https-openssl"), Path("/tmp/https-openssl-stripped")]

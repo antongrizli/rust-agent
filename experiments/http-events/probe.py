@@ -82,7 +82,7 @@ def run(mode, proto, preload):
     if preload == "registry":
         env["LD_PRELOAD"] = REGISTRY
     elif preload == "agent":
-        env.update(LD_PRELOAD=AGENT, RUST_AGENT_CONFIG="/src/preload/tls.json")
+        env.update(LD_PRELOAD=AGENT, RUST_AGENT_CONFIG="/src/sensors/preload/tls.json")
     with tempfile.TemporaryFile() as logs:
         server = subprocess.Popen([APP, mode, "server"], stdout=subprocess.PIPE, stderr=logs, env=env)
         try:

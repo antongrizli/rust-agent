@@ -34,6 +34,10 @@ tokio-postgres = "0.7"
 tower = { version = "0.5", features = ["util"] }
 
 [workspace]
-members = ["preload"]
+members = ["sensors/preload"]
 exclude = ["experiments"]
 resolver = "3"
+
+[[example]]
+name = "hybrid_async_pg"
+required-features = ["axum", "postgres", "reqwest", "tracing"]

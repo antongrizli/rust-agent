@@ -3,12 +3,12 @@
 set -eu
 cd "$(dirname "$0")/../.."
 . ./docker-platform.sh
-sh sensor-probe/build.sh >&2
-sh agent-runner/build.sh >&2
+sh tools/sensor-probe/build.sh >&2
+sh core/agent-runner/build.sh >&2
 docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     -v "${target_volume}":/target -v rust-agent-registry:/usr/local/cargo/registry \
     -e CARGO_TARGET_DIR=/target/http-events "$image" sh -ec '
-    cargo build --release --locked --manifest-path tower-events/Cargo.toml
+    cargo build --release --locked --manifest-path sensors/tower-events/Cargo.toml
     cargo build --release --locked -p rust-agent-preload --target-dir /target/stage2
     cargo build --release --locked -p rust-agent-preload --features openssl-metrics --target-dir /target/stage2-ssl
     cargo build --release --locked --manifest-path experiments/tls/Cargo.toml --features openssl --target-dir /target/stage2-tls

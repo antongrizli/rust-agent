@@ -90,4 +90,4 @@ records — фактический выход адаптера. Числа ни�
 [регистрация subscriber](https://docs.rs/tracing/latest/tracing/subscriber/fn.set_global_default.html),
 [флаги Hyper](https://docs.rs/hyper/1.13.1/hyper/),
 [идентификатор задачи Tokio](https://docs.rs/tokio/latest/tokio/task/struct.Id.html).
-[Контракт входных событий и запуск адаптера](../../tower-events/README.md).
+[Контракт входных событий и запуск адаптера](../../sensors/tower-events/README.md).

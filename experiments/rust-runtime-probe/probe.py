@@ -63,7 +63,7 @@ def run(build, mode, proto, preload):
     app = BINS / build
     env = {"TASK_IDS": "1"}
     if preload:
-        env.update(LD_PRELOAD=AGENT, RUST_AGENT_CONFIG="/src/preload/tls.json")
+        env.update(LD_PRELOAD=AGENT, RUST_AGENT_CONFIG="/src/sensors/preload/tls.json")
     log = tempfile.NamedTemporaryFile(delete=False)
     server = subprocess.Popen([app, mode, "server"], stdout=subprocess.PIPE, stderr=log, env=env)
     try:
