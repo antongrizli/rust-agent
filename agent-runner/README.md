@@ -5,8 +5,15 @@
 
 ```sh
 rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
-    [--meta-out FILE] [--mode auto|preload|tower|ebpf] -- <binary> [args...]
+    [--meta-out FILE] [--mode auto|preload|tower|ebpf] \
+    [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL] \
+    [--batch-size N] [--flush-ms MS] [--attach-pid PID] [-- <binary> [args...]]
 ```
+
+Выгрузка спанов выполняется непрерывно порциями через общую библиотеку
+[span-export](../span-export/README.md) (`BatchProcessor` + `SpanExporter`:
+`jsonl`, `otlp` HTTP `/v1/traces`, `oneagent` SDK адаптер). Режим `--attach-pid`
+подключается к уже работающему процессу без перезапуска.
 
 Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
 `libagent_openssl.so`, а для `rustls` — `ring-uprobe` и `ring_uprobe.bpf.o`

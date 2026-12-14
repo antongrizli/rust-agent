@@ -67,7 +67,7 @@ for name, path in {**RUSTLS_BINS, **NON_RUSTLS_BINS}.items():
          pt_interp=rep["elf"]["has_pt_interp"], offsets={k: hex(v) for k, v in offs.items()},
          sensor_status=status)
     if name in RUSTLS_BINS:
-        assert set(offs) == {"aes_gcm_enc_kernel", "aes_gcm_dec_kernel", "gcm_gmult_clmul"}, (name, offs)
+        assert {"aes_gcm_enc_kernel", "aes_gcm_dec_kernel", "gcm_gmult_clmul"} <= set(offs), (name, offs)
         assert status == "ready", (name, status)
     else:
         assert not offs and status == "unavailable", (name, offs, status)

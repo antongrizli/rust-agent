@@ -1,0 +1,3 @@
+{"explicit_w3c": {"correct": 12, "wrong": 0}, "kind": "correlation_benchmark", "nearest_timestamp": {"correct": 2, "wrong": 10}, "os_tid": {"correct": 1, "unmatched": 0, "wrong": 11}, "requests": 12, "tokio_task_id": {"correct": 6, "unmatched": 6, "wrong": 0}}
+{"export_stats": {"batches": 4, "dropped": 0, "enqueued": 13, "errors": 0, "exported": 13}, "kind": "continuous_otlp_export", "mid_run_batches": 4, "mid_run_spans": 13, "strategies": ["ebpf_rustls_ring"]}
+{"export_stats": {"batches": 3, "dropped": 0, "enqueued": 13, "errors": 0, "exported": 13}, "kind": "attach_pid_oneagent", "mid_run_records": 13, "strategies": ["ebpf_rustls_ring"], "total_records": 13}

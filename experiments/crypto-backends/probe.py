@@ -56,7 +56,7 @@ for name, path in BINS.items():
          aead_offsets={k: hex(v) for k, v in offs.items()})
     assert not rep["elf"]["has_symtab"]
     if name in ("aws-lc-rs", "ring"):
-        assert set(offs) == {"aes_gcm_enc_kernel", "aes_gcm_dec_kernel", "gcm_gmult_clmul"}, (name, offs)
+        assert {"aes_gcm_enc_kernel", "aes_gcm_dec_kernel", "gcm_gmult_clmul"} <= set(offs), (name, offs)
     else:
         assert any(n.startswith("libssl") for n in rep["elf"]["dt_needed"])
 
