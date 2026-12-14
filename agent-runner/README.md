@@ -9,14 +9,17 @@ rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
 ```
 
 Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
-`libagent_openssl.so` (каталог из `RUST_AGENT_BIN_DIR`; библиотеки можно задать
-`RUST_AGENT_PRELOAD_LIB` и `RUST_AGENT_OPENSSL_LIB`). Для eBPF нужны `bpftrace`,
-tracefs и привилегии (в Docker: `--privileged --pid=host`).
+`libagent_openssl.so`, а для `rustls` — `ring-uprobe` и `ring_uprobe.bpf.o`
+(каталог из `RUST_AGENT_BIN_DIR`; библиотеки можно задать
+`RUST_AGENT_PRELOAD_LIB` и `RUST_AGENT_OPENSSL_LIB`). Для eBPF нужны `bpftrace`
+или `ring-uprobe`, tracefs и привилегии (в Docker: `--privileged --pid=host`).
 
 Правила auto: динамический бинарник с libc I/O → `ld_preload`; маркер
 `tower_http::trace::on_response` → `tower_events` (разбор stderr, пересылка
 сохраняется); динамический `libssl` + eBPF → `ebpf_openssl` (uprobes, span
-HTTP/1.1); статический + eBPF → `ebpf_tcp` (счётчики соединений). Для eBPF
+HTTP/1.1); сигнатуры `ring` AES-GCM + `ring-uprobe` → `ebpf_rustls_ring`
+(uprobes по смещению, работает на stripped и static-crt); статический без
+сигнатур + eBPF → `ebpf_tcp` (счётчики соединений). Для eBPF
 процесс стартует остановленным, зонды подключаются, затем SIGCONT.
 Итог (стратегии, ограничения, счётчики) — одной JSON-строкой в `--meta-out`
 или stderr. Span пишутся в `--spans-out` (по умолчанию rust-agent-spans.jsonl).

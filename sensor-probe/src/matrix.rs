@@ -67,20 +67,27 @@ pub fn plan(i: &Inputs) -> Plan {
     add("uprobes_rust_symbols",
         if rust_syms == 0 { Unavailable } else if tracing_ok { Conditional } else { RequiresPrivileges },
         "depends on .symtab, degraded by inlining and LTO");
-    add("ebpf_kernel_tcp", if i.host.bpf_fs_accessible && i.host.tracefs_accessible { Ready } else { RequiresPrivileges },
+    let bpf_ok = i.host.bpf_fs_accessible && i.host.tracefs_accessible;
+    let ring_sig = e.rustls_ring_offsets.contains_key("aes_gcm_enc_kernel")
+        && e.rustls_ring_offsets.contains_key("aes_gcm_dec_kernel");
+    add("ebpf_rustls_ring_sig",
+        if !ring_sig { Unavailable } else if bpf_ok { Ready } else { RequiresPrivileges },
+        "AArch64 ring AES-GCM code-signature uprobe; works without symbols");
+    add("ebpf_kernel_tcp", if bpf_ok { Ready } else { RequiresPrivileges },
         "kernel level, independent of binary build");
     add("perf_eh_frame_unwind",
         if !e.has_eh_frame { Unavailable } else if privileged { Ready } else { RequiresPrivileges },
         "sampling only, no request identity");
-    let order = ["tower_events_w3c", "tower_events", "ld_preload_https_proxy_leg",
-        "ld_preload_http1_plaintext", "ld_preload_tcp_tls_meta", "ebpf_kernel_tcp"];
+    let order = ["tower_events_w3c", "tower_events", "ebpf_rustls_ring_sig",
+        "ld_preload_https_proxy_leg", "ld_preload_http1_plaintext", "ld_preload_tcp_tls_meta",
+        "ebpf_kernel_tcp"];
     let recommended = order
         .iter()
         .copied()
         .filter(|n| s.iter().any(|x| x.name == *n && x.status == Ready))
         .collect();
     let mut limitations = vec![];
-    if !tower_log {
+    if !tower_log && !(ring_sig && bpf_ok) {
         limitations.push("direct_https_request_boundaries_unavailable_without_tower_events");
     }
     limitations.push("in_process_server_to_client_async_correlation");

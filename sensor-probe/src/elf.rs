@@ -23,6 +23,27 @@ const MARKERS: [&str; 12] = [
     "runtime.spawn",
 ];
 
+const RING_AARCH64_SIGS: [(&str, [u8; 64]); 2] = [
+    (
+        "aes_gcm_enc_kernel",
+        [
+            0xfd, 0x7b, 0xb8, 0xa9, 0xfd, 0x03, 0x00, 0x91, 0xf3, 0x53, 0x01, 0xa9, 0xf0, 0x03, 0x04, 0xaa,
+            0xe8, 0x03, 0x05, 0xaa, 0xf5, 0x5b, 0x02, 0xa9, 0xf7, 0x63, 0x03, 0xa9, 0xe8, 0x27, 0x04, 0x6d,
+            0xea, 0x2f, 0x05, 0x6d, 0xec, 0x37, 0x06, 0x6d, 0xee, 0x3f, 0x07, 0x6d, 0x11, 0xf1, 0x40, 0xb9,
+            0x13, 0x11, 0x11, 0x8b, 0x6d, 0x3a, 0x40, 0xa9, 0x7f, 0x02, 0xdf, 0x3c, 0x04, 0x0c, 0x41, 0x8b,
+        ],
+    ),
+    (
+        "aes_gcm_dec_kernel",
+        [
+            0xfd, 0x7b, 0xb8, 0xa9, 0xfd, 0x03, 0x00, 0x91, 0xf3, 0x53, 0x01, 0xa9, 0xf0, 0x03, 0x04, 0xaa,
+            0xe8, 0x03, 0x05, 0xaa, 0xf5, 0x5b, 0x02, 0xa9, 0xf7, 0x63, 0x03, 0xa9, 0xe8, 0x27, 0x04, 0x6d,
+            0xea, 0x2f, 0x05, 0x6d, 0xec, 0x37, 0x06, 0x6d, 0xee, 0x3f, 0x07, 0x6d, 0x11, 0xf1, 0x40, 0xb9,
+            0x13, 0x11, 0x11, 0x8b, 0x6d, 0x3a, 0x40, 0xa9, 0x7f, 0x02, 0xdf, 0x3c, 0x25, 0xfc, 0x43, 0xd3,
+        ],
+    ),
+];
+
 #[derive(Debug, Default, Serialize)]
 pub struct ElfInfo {
     pub machine: u16,
@@ -39,6 +60,7 @@ pub struct ElfInfo {
     pub libc_io_imports: Vec<String>,
     pub rust_symbols: BTreeMap<String, usize>,
     pub markers: BTreeMap<String, bool>,
+    pub rustls_ring_offsets: BTreeMap<String, u64>,
 }
 
 fn u16_at(d: &[u8], o: usize) -> Option<u16> {
@@ -229,7 +251,36 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo, String> {
     for m in MARKERS {
         info.markers.insert(m.into(), contains(scan, m.as_bytes()));
     }
+    if info.machine == 183 {
+        for (name, sig) in &RING_AARCH64_SIGS {
+            if let Some(off) = find_unique(d, sig) {
+                info.rustls_ring_offsets.insert((*name).into(), off as u64);
+            }
+        }
+    }
     Ok(info)
+}
+
+fn find_unique(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut i = 0;
+    let mut found = None;
+    while i + needle.len() <= hay.len() {
+        match hay[i..hay.len() - needle.len() + 1].iter().position(|b| *b == first) {
+            None => break,
+            Some(p) => {
+                i += p;
+                if &hay[i..i + needle.len()] == needle {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+                i += 1;
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -322,6 +373,24 @@ pub mod tests {
         for n in [5, 20, 70, 130, img.len() - 3] {
             let _ = parse(&img[..n]);
         }
+    }
+
+    #[test]
+    fn finds_unique_ring_signatures() {
+        let mut img = image(false, &[]);
+        assert!(parse(&img).unwrap().rustls_ring_offsets.is_empty());
+        let enc_off = img.len() as u64;
+        img.extend_from_slice(&RING_AARCH64_SIGS[0].1);
+        let dec_off = img.len() as u64;
+        img.extend_from_slice(&RING_AARCH64_SIGS[1].1);
+        let info = parse(&img).unwrap();
+        assert_eq!(info.rustls_ring_offsets.get("aes_gcm_enc_kernel"), Some(&enc_off));
+        assert_eq!(info.rustls_ring_offsets.get("aes_gcm_dec_kernel"), Some(&dec_off));
+        // Duplicate enc signature must be rejected as ambiguous.
+        img.extend_from_slice(&RING_AARCH64_SIGS[0].1);
+        let dup = parse(&img).unwrap();
+        assert!(!dup.rustls_ring_offsets.contains_key("aes_gcm_enc_kernel"));
+        assert_eq!(dup.rustls_ring_offsets.get("aes_gcm_dec_kernel"), Some(&dec_off));
     }
 
     #[cfg(target_os = "linux")]

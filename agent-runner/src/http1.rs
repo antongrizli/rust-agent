@@ -1,7 +1,7 @@
 //! Turns plaintext captured at the TLS boundary into span records.
 //! Only method, path without query, status and trace ids leave this module.
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub struct Line {
     pub dir: char,
@@ -89,17 +89,38 @@ fn traceparent(p: &[u8]) -> Option<(String, String, u8)> {
     Some((f[1].into(), f[2].into(), u8::from_str_radix(f[3], 16).ok()?))
 }
 
+#[cfg(test)]
 pub fn spans(lines: &[Line], server: bool, service: &str, rnd: &mut dyn FnMut(usize) -> String) -> Vec<Value> {
+    spans_with_source(lines, server, service, "ebpf_ssl_uprobe", false, rnd)
+}
+
+pub fn spans_with_source(
+    lines: &[Line],
+    server: bool,
+    service: &str,
+    source: &str,
+    fifo_pairing: bool,
+    rnd: &mut dyn FnMut(usize) -> String,
+) -> Vec<Value> {
     let (req_dir, res_dir) = if server { ('R', 'W') } else { ('W', 'R') };
     let mut pending: HashMap<&str, Pending> = HashMap::new();
+    let mut queue: VecDeque<Pending> = VecDeque::new();
     let mut out = vec![];
     for l in lines {
         if l.dir == req_dir {
             if let Some((method, path)) = request(&l.payload) {
-                pending.insert(&l.conn, Pending { wall_ns: l.wall_ns, ts: l.ts, method, path, ctx: traceparent(&l.payload) });
+                let item = Pending { wall_ns: l.wall_ns, ts: l.ts, method, path, ctx: traceparent(&l.payload) };
+                if fifo_pairing {
+                    queue.push_back(item);
+                } else {
+                    pending.insert(&l.conn, item);
+                }
             }
         } else if l.dir == res_dir {
-            let (Some(code), Some(p)) = (status(&l.payload), pending.remove(l.conn.as_str())) else { continue };
+            let Some(code) = status(&l.payload) else { continue };
+            let Some(p) = (if fifo_pairing { queue.pop_front() } else { pending.remove(l.conn.as_str()) }) else {
+                continue;
+            };
             let (trace, span, parent, flags) = match (&p.ctx, server) {
                 (Some((t, s, f)), true) => (t.clone(), rnd(8), Some(s.clone()), *f),
                 (Some((t, s, f)), false) => (t.clone(), s.clone(), None, *f),
@@ -111,7 +132,7 @@ pub fn spans(lines: &[Line], server: bool, service: &str, rnd: &mut dyn FnMut(us
                 "start_unix_ns": p.wall_ns as u64, "duration_ns": l.ts.saturating_sub(p.ts),
                 "status": if code >= 500 { "ERROR" } else { "UNSET" }, "outcome": "response",
                 "attributes": {
-                    "agent.https.source": "ebpf_ssl_uprobe",
+                    "agent.https.source": source,
                     "agent.http.duration_boundary": "response_write_or_read",
                     "http.request.method": p.method, "http.response.status_code": code,
                     "network.protocol.version": "1.1", "url.path": p.path, "url.scheme": "https"
@@ -163,6 +184,27 @@ mod tests {
         assert_eq!(s[0]["span_id"], "000000000000000b");
         assert!(s[0].get("parent_span_id").is_none());
         assert_eq!(s[0]["kind"], "CLIENT");
+    }
+
+    #[test]
+    fn fifo_pairing_matches_separate_rustls_keys() {
+        let req1 = r"GET /orders/1?token=SECRET HTTP/1.1\x0d\x0atraceparent: 00-00000000000000000000000000000001-0000000000000001-01\x0d\x0a";
+        let req2 = r"GET /orders/2?token=SECRET HTTP/1.1\x0d\x0atraceparent: 00-00000000000000000000000000000002-0000000000000002-01\x0d\x0a";
+        let lines = [
+            Line { dir: 'R', ts: 10, conn: "0xdec".into(), payload: decode(req1), wall_ns: 10 },
+            Line { dir: 'W', ts: 25, conn: "0xenc".into(), payload: decode(r"HTTP/1.1 200 OK\x0d\x0a"), wall_ns: 25 },
+            Line { dir: 'R', ts: 40, conn: "0xdec".into(), payload: decode(req2), wall_ns: 40 },
+            Line { dir: 'W', ts: 70, conn: "0xenc".into(), payload: decode(r"HTTP/1.1 503 Busy\x0d\x0a"), wall_ns: 70 },
+        ];
+        let mut n = 0;
+        let mut rnd = |b: usize| { n += 1; format!("{:0w$x}", n, w = b * 2) };
+        let s = spans_with_source(&lines, true, "svc", "ebpf_rustls_ring_uprobe", true, &mut rnd);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0]["attributes"]["agent.https.source"], "ebpf_rustls_ring_uprobe");
+        assert_eq!(s[0]["attributes"]["http.response.status_code"], 200);
+        assert_eq!(s[1]["attributes"]["http.response.status_code"], 503);
+        assert_eq!(s[1]["duration_ns"], 30);
+        assert!(!serde_json::to_string(&s).unwrap().contains("SECRET"));
     }
 
     #[test]

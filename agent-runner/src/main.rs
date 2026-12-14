@@ -134,6 +134,51 @@ fn start_bpf(script: &str, pid: u32, lib: &str, dir: &Path) -> Option<Bpf> {
     None
 }
 
+fn start_ring_uprobe(bin: &Path, bpf_obj: &Path, pid: u32, target: &str, enc: u64, dec: u64) -> Option<Bpf> {
+    let mut child = Command::new(bin)
+        .arg(bpf_obj)
+        .arg(pid.to_string())
+        .arg(target)
+        .arg(format!("{enc:x}"))
+        .arg(format!("{dec:x}"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .ok()?;
+    let out = child.stdout.take()?;
+    let lines: Captured = Arc::default();
+    let ready = Arc::new(AtomicBool::new(false));
+    let (l2, r2) = (lines.clone(), ready.clone());
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if line == "READY" {
+                r2.store(true, Ordering::SeqCst);
+            } else if !line.is_empty() {
+                l2.lock().unwrap().push((now_ns(), line));
+            }
+        }
+    });
+    for _ in 0..400 {
+        if ready.load(Ordering::SeqCst) {
+            return Some(Bpf { child, lines, reader });
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    None
+}
+
+fn stop_ring_uprobe(mut b: Bpf) -> Vec<(u128, String)> {
+    thread::sleep(Duration::from_millis(150));
+    signal("TERM", b.child.id());
+    let _ = b.child.wait();
+    let _ = b.reader.join();
+    std::mem::take(&mut *b.lines.lock().unwrap())
+}
+
 fn stop_bpf(mut b: Bpf) -> Vec<(u128, String)> {
     thread::sleep(Duration::from_millis(400));
     for sig in ["INT", "INT", "INT", "KILL"] {
@@ -166,15 +211,22 @@ fn main() -> ExitCode {
     let needed = elf["dt_needed"].as_array().cloned().unwrap_or_default();
     let libssl_name = needed.iter().filter_map(Value::as_str).find(|n| n.starts_with("libssl")).map(str::to_owned);
     let marker = |m: &str| elf["markers"][m].as_bool().unwrap_or(false);
+    let ring_offs = &elf["rustls_ring_offsets"];
+    let enc_off = ring_offs["aes_gcm_enc_kernel"].as_u64();
+    let dec_off = ring_offs["aes_gcm_dec_kernel"].as_u64();
+    let ring_bin = tool("ring-uprobe");
+    let ring_obj = tool("ring_uprobe.bpf.o");
     let facts = Facts {
         pt_interp: elf["has_pt_interp"].as_bool().unwrap_or(false),
         libc_io: elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         libssl: libssl_name.is_some(),
+        rustls_ring: enc_off.is_some() && dec_off.is_some(),
         tower_markers: marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
         tower_bin: tool("tower-events").exists(),
         bpftrace: in_path("bpftrace"),
+        ring_uprobe: ring_bin.exists() && ring_obj.exists(),
     };
     let strategies = select(&facts, o.mode);
     let tmp = env::temp_dir().join(format!("rust-agent-run-{}", std::process::id()));
@@ -184,7 +236,7 @@ fn main() -> ExitCode {
         Err(e) => { eprintln!("rust-agent-run: {}: {e}", o.spans_out); return ExitCode::from(1); }
     };
     let has = |s: Strategy| strategies.contains(&s);
-    let ebpf = has(Strategy::EbpfOpenssl) || has(Strategy::EbpfTcp);
+    let ebpf = has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) || has(Strategy::EbpfTcp);
 
     let mut cmd = if ebpf {
         let mut c = Command::new("sh");
@@ -262,10 +314,14 @@ fn main() -> ExitCode {
                 Some(l) => bpf = start_bpf(include_str!("../bpf/ssl_http.bt"), pid, &l.display().to_string(), &tmp),
                 None => notes.push("libssl_not_found".into()),
             }
+        } else if has(Strategy::EbpfRustls) {
+            if let (Some(e), Some(d)) = (enc_off, dec_off) {
+                bpf = start_ring_uprobe(&ring_bin, &ring_obj, pid, target, e, d);
+            }
         } else {
             bpf = start_bpf(include_str!("../bpf/tcp_kprobe.bt"), pid, "", &tmp);
         }
-        if bpf.is_none() { notes.push("bpftrace_attach_failed".into()); }
+        if bpf.is_none() { notes.push("ebpf_attach_failed".into()); }
         signal("CONT", pid);
     }
 
@@ -274,15 +330,20 @@ fn main() -> ExitCode {
     let mut tcp = Value::Null;
     let mut written = 0;
     if let Some(b) = bpf {
-        let lines = stop_bpf(b);
-        if has(Strategy::EbpfOpenssl) {
+        let lines = if has(Strategy::EbpfRustls) { stop_ring_uprobe(b) } else { stop_bpf(b) };
+        if has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) {
             let parsed: Vec<_> = lines.iter().filter_map(|(w, l)| http1::parse_line(l, *w)).collect();
             let mut rnd = |n: usize| rand_hex(n);
-            let spans = http1::spans(&parsed, o.server, &o.service, &mut rnd);
+            let (source, fifo) = if has(Strategy::EbpfRustls) {
+                ("ebpf_rustls_ring_uprobe", true)
+            } else {
+                ("ebpf_ssl_uprobe", false)
+            };
+            let spans = http1::spans_with_source(&parsed, o.server, &o.service, source, fifo, &mut rnd);
             let mut f = spans_file.lock().unwrap();
             for s in &spans { let _ = writeln!(f, "{s}"); }
             written += spans.len();
-            notes.push(format!("ssl_events={}", parsed.len()));
+            notes.push(format!("{}_events={}", if fifo { "rustls" } else { "ssl" }, parsed.len()));
         } else {
             let n = |c: char| lines.iter().filter(|(_, l)| l.starts_with(c)).count();
             tcp = json!({"connect": n('C'), "accept": n('A'), "close": n('X')});
@@ -298,7 +359,8 @@ fn main() -> ExitCode {
     let meta = json!({"agent_runner": true, "binary": target, "role": if o.server {"server"} else {"client"},
         "strategies": strategies.iter().map(|s| s.name()).collect::<Vec<_>>(),
         "facts": {"pt_interp": facts.pt_interp, "libc_io": facts.libc_io, "libssl": facts.libssl,
-            "tower_markers": facts.tower_markers, "bpf_ok": facts.bpf_ok, "bpftrace": facts.bpftrace},
+            "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers,
+            "bpf_ok": facts.bpf_ok, "bpftrace": facts.bpftrace, "ring_uprobe": facts.ring_uprobe},
         "ebpf_spans": written, "spans_file_lines": total, "ebpf_tcp": tcp, "notes": notes,
         "limitations": limitations, "exit_code": code});
     match &o.meta_out {

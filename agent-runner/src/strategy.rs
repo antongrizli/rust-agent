@@ -4,6 +4,7 @@ pub enum Strategy {
     Preload,
     Tower,
     EbpfOpenssl,
+    EbpfRustls,
     EbpfTcp,
 }
 
@@ -13,6 +14,7 @@ impl Strategy {
             Strategy::Preload => "ld_preload",
             Strategy::Tower => "tower_events",
             Strategy::EbpfOpenssl => "ebpf_openssl",
+            Strategy::EbpfRustls => "ebpf_rustls_ring",
             Strategy::EbpfTcp => "ebpf_tcp",
         }
     }
@@ -31,18 +33,20 @@ pub struct Facts {
     pub pt_interp: bool,
     pub libc_io: bool,
     pub libssl: bool,
+    pub rustls_ring: bool,
     pub tower_markers: bool,
     pub bpf_ok: bool,
     pub preload_lib: bool,
     pub tower_bin: bool,
     pub bpftrace: bool,
+    pub ring_uprobe: bool,
 }
 
 pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let preload = f.pt_interp && f.libc_io && f.preload_lib;
     let tower = f.tower_markers && f.tower_bin;
-    let ebpf = f.bpf_ok && f.bpftrace;
-    let ebpf_kind = if f.libssl { Strategy::EbpfOpenssl } else { Strategy::EbpfTcp };
+    let rustls_ok = f.bpf_ok && f.rustls_ring && f.ring_uprobe;
+    let bpftrace_ok = f.bpf_ok && f.bpftrace;
     let mut out = vec![];
     if matches!(mode, Mode::Auto | Mode::Preload) && preload {
         out.push(Strategy::Preload);
@@ -50,14 +54,27 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     if matches!(mode, Mode::Auto | Mode::Tower) && tower {
         out.push(Strategy::Tower);
     }
-    if ebpf {
-        match mode {
-            Mode::Ebpf => out.push(ebpf_kind),
-            // Automatic mode adds eBPF for TLS plaintext, or where preload cannot load.
-            Mode::Auto if f.libssl => out.push(Strategy::EbpfOpenssl),
-            Mode::Auto if !f.pt_interp => out.push(Strategy::EbpfTcp),
-            _ => {}
+    match mode {
+        Mode::Ebpf => {
+            if f.libssl && bpftrace_ok {
+                out.push(Strategy::EbpfOpenssl);
+            } else if rustls_ok {
+                out.push(Strategy::EbpfRustls);
+            } else if bpftrace_ok {
+                out.push(Strategy::EbpfTcp);
+            }
         }
+        Mode::Auto => {
+            // Automatic mode adds eBPF for TLS plaintext, or where preload cannot load.
+            if f.libssl && bpftrace_ok {
+                out.push(Strategy::EbpfOpenssl);
+            } else if rustls_ok {
+                out.push(Strategy::EbpfRustls);
+            } else if !f.pt_interp && bpftrace_ok {
+                out.push(Strategy::EbpfTcp);
+            }
+        }
+        _ => {}
     }
     out
 }
@@ -96,6 +113,15 @@ mod tests {
         assert_eq!(select(&f, Mode::Auto), [Strategy::EbpfTcp]);
         let f = Facts { bpf_ok: false, ..f };
         assert!(select(&f, Mode::Auto).is_empty());
+    }
+
+    #[test]
+    fn rustls_signatures_enable_ring_uprobe_on_stripped_and_static() {
+        let f = Facts { rustls_ring: true, ring_uprobe: true, bpf_ok: true, ..dynamic() };
+        assert_eq!(select(&f, Mode::Auto), [Strategy::Preload, Strategy::EbpfRustls]);
+        assert_eq!(select(&f, Mode::Ebpf), [Strategy::EbpfRustls]);
+        let static_f = Facts { pt_interp: false, libc_io: false, ..f };
+        assert_eq!(select(&static_f, Mode::Auto), [Strategy::EbpfRustls]);
     }
 
     #[test]

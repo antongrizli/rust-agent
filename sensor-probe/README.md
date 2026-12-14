@@ -7,7 +7,8 @@ target/linux-arm64/sensor-probe <binary> [--pid N] [--log-sample FILE] [--http-p
 ```
 
 * Бинарник: PT_INTERP, DT_NEEDED, секции, импорты libc, символы Rust,
-  строки callsite в `.rodata`.
+  строки callsite в `.rodata`, а также 64-байтовые сигнатуры AArch64
+  `ring` AES-GCM (`rustls_ring_offsets`, работают на stripped и static-crt).
 * `--pid`: библиотеки из maps, имена (не значения) переменных прокси/LD_PRELOAD,
   число потоков Tokio.
 * `--log-sample`: до 1000 строк NDJSON, строки свыше 64 КиБ пропускаются.
