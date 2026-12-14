@@ -445,24 +445,38 @@ struct Stream {
     body: Body,
 }
 impl Stream {
-    fn header(&mut self, bytes: &mut &[u8]) -> Result<bool, ()> {
-        if self.buf.is_empty() {
-            self.buf.reserve(384)
+    // Borrow complete headers directly. Only fragmented headers need scratch storage.
+    fn header<'a, 'b: 'a>(
+        buf: &'a mut Vec<u8>,
+        bytes: &mut &'b [u8],
+    ) -> Result<Option<&'a [u8]>, ()> {
+        const END: &[u8] = b"\r\n\r\n";
+        if buf.is_empty() && bytes.first().is_some_and(|b| !b.is_ascii_alphabetic()) {
+            return Err(());
         }
-        while let Some((&b, tail)) = bytes.split_first() {
-            if self.buf.is_empty() && !b.is_ascii_alphabetic() {
+        let room = LIMIT - buf.len();
+        let chunk = &bytes[..bytes.len().min(room)];
+        // A delimiter straddling the boundary precedes any in the new chunk.
+        let end = (1..=buf.len().min(3))
+            .rev()
+            .find(|&n| buf.ends_with(&END[..n]) && chunk.starts_with(&END[n..]))
+            .map(|n| END.len() - n)
+            .or_else(|| memchr::memmem::find(chunk, END).map(|pos| pos + END.len()));
+        let Some(n) = end else {
+            if chunk.len() == room {
                 return Err(());
             }
-            *bytes = tail;
-            self.buf.push(b);
-            if self.buf.ends_with(b"\r\n\r\n") {
-                return Ok(true);
-            }
-            if self.buf.len() >= LIMIT {
-                return Err(());
-            }
+            buf.extend_from_slice(chunk);
+            *bytes = &[];
+            return Ok(None);
+        };
+        let (head, rest) = bytes.split_at(n);
+        *bytes = rest;
+        if buf.is_empty() {
+            return Ok(Some(head));
         }
-        Ok(false)
+        buf.extend_from_slice(head);
+        Ok(Some(buf))
     }
     fn clear(&mut self) {
         self.buf.fill(0);
@@ -572,16 +586,16 @@ impl Exchange {
                     m.first.get_or_insert(elapsed);
                 }
             }
-            if !stream.header(&mut data)? {
+            let Some(header) = Stream::header(&mut stream.buf, &mut data)? else {
                 break;
-            }
+            };
             if request {
                 if self.pending.len() >= DEPTH {
                     return Err(());
                 }
                 let mut raw = [httparse::EMPTY_HEADER; 96];
                 let mut r = httparse::Request::new(&mut raw);
-                if !r.parse(&stream.buf).map_err(|_| ())?.is_complete() || r.version != Some(1) {
+                if !r.parse(header).map_err(|_| ())?.is_complete() || r.version != Some(1) {
                     return Err(());
                 }
                 let method = Method::from_bytes(r.method.ok_or(())?.as_bytes()).map_err(|_| ())?;
@@ -661,7 +675,7 @@ impl Exchange {
                         fields,
                         endpoints: self.endpoints,
                         request: Size {
-                            wire: stream.buf.len() as u64,
+                            wire: header.len() as u64,
                             body: 0,
                         },
                         response: Size::default(),
@@ -685,7 +699,7 @@ impl Exchange {
                 let p = self.pending.front_mut().ok_or(())?;
                 let mut raw = [httparse::EMPTY_HEADER; 96];
                 let mut r = httparse::Response::new(&mut raw);
-                if !r.parse(&stream.buf).map_err(|_| ())?.is_complete() || r.version != Some(1) {
+                if !r.parse(header).map_err(|_| ())?.is_complete() || r.version != Some(1) {
                     return Err(());
                 }
                 let code = r.code.ok_or(())?;
@@ -693,7 +707,7 @@ impl Exchange {
                     return Err(());
                 }
                 if let Some(e) = &mut p.event {
-                    e.response.wire += stream.buf.len() as u64
+                    e.response.wire += header.len() as u64
                 }
                 if code < 200 && code != 101 {
                     stream.clear();

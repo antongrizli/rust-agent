@@ -232,3 +232,42 @@ fn invalid_framing_and_pipeline_limit() {
 fn decoded(row: Record<WireAttrs>) -> Record {
     serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap()
 }
+
+#[test]
+fn header_split_at_every_byte_preserves_tail() {
+    let head = b"GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    let tail = b"\r\nGET /next HTTP/1.1\r\n\r\n";
+    let wire = [head.as_slice(), tail].concat();
+    for split in 0..head.len() {
+        let mut buf = Vec::new();
+        let mut first = &wire[..split];
+        assert_eq!(Stream::header(&mut buf, &mut first), Ok(None));
+        assert!(first.is_empty());
+        let mut rest = &wire[split..];
+        let h = Stream::header(&mut buf, &mut rest).unwrap().unwrap();
+        assert_eq!(h, head);
+        assert_eq!(rest, tail);
+        if split == 0 {
+            assert_eq!(h.as_ptr(), wire.as_ptr());
+            assert_eq!(buf.capacity(), 0);
+        }
+    }
+}
+
+#[test]
+fn header_limit_includes_terminator() {
+    for size in [LIMIT - 1, LIMIT, LIMIT + 1] {
+        let mut bytes = vec![b'x'; size];
+        bytes[size - 4..].copy_from_slice(b"\r\n\r\n");
+        for split in [0, size - 3] {
+            let mut buf = Vec::new();
+            assert_eq!(Stream::header(&mut buf, &mut &bytes[..split]), Ok(None));
+            let result = Stream::header(&mut buf, &mut &bytes[split..]);
+            if size > LIMIT {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result, Ok(Some(bytes.as_slice())));
+            }
+        }
+    }
+}

@@ -229,12 +229,14 @@ os.execv(sys.argv[1],sys.argv[1:])
 
 
 async def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--compare":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--compare", "--compare-sample10"):
+        cfg = {"sample_rate": .1} if sys.argv[1] == "--compare-sample10" else None
         modes = [("control", None), ("before", sys.argv[2]), ("after", LIB)]
         for trial in range(6):
             order = modes[trial % 3:] + modes[:trial % 3]
             for label, library in (order if trial < 3 else reversed(order)):
-                measures = await run("ordinary", bool(library), 3000, bench=True, library=library)
+                measures = await run("ordinary", bool(library), 3000, bench=True,
+                                     library=library, config=cfg if library else None)
                 print(json.dumps(dict(trial=trial, mode=label, measures=measures)))
         return
     if sys.argv[1:] == ["--transport"]:

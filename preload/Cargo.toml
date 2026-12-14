@@ -12,6 +12,7 @@ rust-agent = { path = ".." }
 libc = "0.2"
 http = "1"
 httparse = "1"
+memchr = "2"
 serde_json = "1"
 url = "2"
 serde = { version = "1", features = ["derive"] }
