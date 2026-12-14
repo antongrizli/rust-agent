@@ -1,6 +1,6 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
-use crate::{http1, http2, mysql, postgres, redis};
+use crate::{http1, http2, mysql, nats, postgres, redis};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -66,6 +66,8 @@ pub struct LiveDecoder {
     redis: redis::RedisDecoder,
     mysql_enabled: bool,
     mysql: mysql::MysqlDecoder,
+    nats_enabled: bool,
+    nats: nats::NatsDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_by_conn: HashMap<(bool, String), Pending>,
@@ -86,6 +88,7 @@ impl LiveDecoder {
         let pg = postgres::PgDecoder::new(service.clone(), source.clone());
         let redis = redis::RedisDecoder::new(service.clone(), source.clone());
         let mysql = mysql::MysqlDecoder::new(service.clone(), source.clone());
+        let nats = nats::NatsDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -99,6 +102,8 @@ impl LiveDecoder {
             redis,
             mysql_enabled: true,
             mysql,
+            nats_enabled: true,
+            nats,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_by_conn: HashMap::new(),
@@ -138,6 +143,11 @@ impl LiveDecoder {
 
     pub fn with_mysql(mut self, enabled: bool) -> Self {
         self.mysql_enabled = enabled;
+        self
+    }
+
+    pub fn with_nats(mut self, enabled: bool) -> Self {
+        self.nats_enabled = enabled;
         self
     }
 
@@ -416,7 +426,7 @@ impl LiveDecoder {
             self.process_h1(&line, out);
             self.process_h2(&line, out);
         }
-        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled {
+        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.nats_enabled {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
                 rnd_seq = rnd_seq.wrapping_add(1);
@@ -438,6 +448,9 @@ impl LiveDecoder {
             }
             if self.mysql_enabled {
                 self.mysql.process(&line, out, &mut next_id);
+            }
+            if self.nats_enabled {
+                self.nats.process(&line, out, &mut next_id);
             }
             self.rnd_seq = rnd_seq;
         }

@@ -15,6 +15,8 @@ pub enum Kind {
     Server,
     Client,
     Internal,
+    Producer,
+    Consumer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +267,7 @@ fn build(
             let is_error = match pending.kind {
                 Kind::Server => code >= 500,
                 Kind::Client => code >= 400,
-                Kind::Internal => false,
+                Kind::Internal | Kind::Producer | Kind::Consumer => false,
             };
             if is_error {
                 pending

@@ -36,6 +36,7 @@
     "postgres": true,
     "redis": true,
     "mysql": true,
+    "nats": true,
     "grpc": true,
     "tower_events": true,
     "metrics": true,

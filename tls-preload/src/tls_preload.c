@@ -36,6 +36,7 @@ static int capture_plain_http = 0;
 static int enable_postgres = 1;
 static int enable_redis = 1;
 static int enable_mysql = 1;
+static int enable_nats = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -465,6 +466,26 @@ static int looks_like_mysql_cmd(const uint8_t *buf, size_t len)
     return 0;
 }
 
+static int looks_like_nats(char dir, const uint8_t *buf, size_t len)
+{
+    if (len < 7)
+        return 0;
+    int match = 0;
+    if (dir == 'W') {
+        match = (memcmp(buf, "PUB ", 4) == 0 || memcmp(buf, "HPUB ", 5) == 0);
+    } else if (dir == 'R') {
+        match = (memcmp(buf, "MSG ", 4) == 0 || memcmp(buf, "HMSG ", 5) == 0);
+    }
+    if (!match)
+        return 0;
+    size_t scan = len < 256 ? len : 256;
+    for (size_t i = 4; i + 1 < scan; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n')
+            return 1;
+    }
+    return 0;
+}
+
 static int looks_like_plain_http(const uint8_t *buf, size_t len)
 {
     if (is_http1_request(buf, len))
@@ -516,8 +537,9 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     }
     int is_pg = !is_h2c && !is_mysql && enable_postgres && looks_like_pg_v3(buf, len);
     int is_redis = !is_h2c && !is_mysql && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
-    int is_http = !is_h2c && !is_mysql && !is_pg && !is_redis && capture_plain_http && looks_like_plain_http(buf, len);
-    if (!is_h2c && !is_mysql && !is_pg && !is_redis && !is_http)
+    int is_nats = !is_h2c && !is_mysql && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
+    int is_http = !is_h2c && !is_mysql && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len);
+    if (!is_h2c && !is_mysql && !is_pg && !is_redis && !is_nats && !is_http)
         return;
     if (!is_h2c && !is_mysql && !is_tcp_socket(fd))
         return;
@@ -1154,6 +1176,9 @@ static void agent_tls_preload_init(void)
     const char *d_mysql = getenv("RUST_AGENT_DISABLE_MYSQL");
     if (d_mysql && d_mysql[0] == '1')
         enable_mysql = 0;
+    const char *d_nats = getenv("RUST_AGENT_DISABLE_NATS");
+    if (d_nats && d_nats[0] == '1')
+        enable_nats = 0;
     const char *d_grpc = getenv("RUST_AGENT_DISABLE_GRPC");
     if (d_grpc && d_grpc[0] == '1')
         enable_h2c = 0;

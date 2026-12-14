@@ -2,6 +2,7 @@ mod config;
 mod http1;
 mod http2;
 mod mysql;
+mod nats;
 mod postgres;
 mod redis;
 mod sampler;
@@ -366,6 +367,7 @@ fn main() -> ExitCode {
         postgres: sensors.postgres && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         redis: sensors.redis && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         mysql: sensors.mysql && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        nats: sensors.nats && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         grpc: sensors.grpc && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
@@ -439,7 +441,7 @@ fn main() -> ExitCode {
             if !sensors.tls_openssl {
                 cmd.env("RUST_AGENT_DISABLE_OPENSSL", "1");
             }
-            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.grpc {
+            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
             }
             if !sensors.postgres {
@@ -451,6 +453,9 @@ fn main() -> ExitCode {
             if !sensors.mysql {
                 cmd.env("RUST_AGENT_DISABLE_MYSQL", "1");
             }
+            if !sensors.nats {
+                cmd.env("RUST_AGENT_DISABLE_NATS", "1");
+            }
             if !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_GRPC", "1");
             }
@@ -460,13 +465,14 @@ fn main() -> ExitCode {
             let b_tls = batcher.clone();
             let so_tls = sampled_out.clone();
             let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
-            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my) = (
+            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na) = (
                 sensors.http_server,
                 sensors.http_client,
                 sensors.traceparent_extract,
                 sensors.postgres,
                 sensors.redis,
                 sensors.mysql,
+                sensors.nats,
             );
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
@@ -477,7 +483,8 @@ fn main() -> ExitCode {
                 .with_sensors(s_srv, s_cli, s_tp)
                 .with_postgres(s_pg)
                 .with_redis(s_rd)
-                .with_mysql(s_my);
+                .with_mysql(s_my)
+                .with_nats(s_na);
                 let mut count = 0usize;
                 let mut r = BufReader::new(rw_read);
                 let mut line = String::new();
@@ -721,7 +728,7 @@ fn main() -> ExitCode {
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
-            "redis": sensors.redis, "mysql": sensors.mysql, "grpc": sensors.grpc, "tower_events": sensors.tower_events,
+            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "grpc": sensors.grpc, "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush
         },
         "sampler": {
