@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
+#[derive(Clone)]
 pub struct Line {
     pub dir: char,
     pub ts: u64,
@@ -54,6 +55,13 @@ fn parse_tid_ctx(tok: &str) -> Option<(String, String, u8)> {
     }
     let flags = u8::from_str_radix(fl, 16).ok()?;
     Some((tid.to_ascii_lowercase(), sid.to_ascii_lowercase(), flags))
+}
+
+pub fn is_request_prefix(b: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"GET ", b"POST ", b"PUT ", b"DELETE ", b"PATCH ", b"HEAD ", b"OPTIONS ",
+    ];
+    PREFIXES.iter().any(|p| b.starts_with(p)) && !b.contains(&b'\n')
 }
 
 pub fn parse_line(l: &str, wall_ns: u128) -> Option<Line> {

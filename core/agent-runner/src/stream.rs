@@ -78,6 +78,7 @@ pub struct LiveDecoder {
     amqp: amqp::AmqpDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
+    h1_partial_req: HashMap<String, http1::Line>,
     h1_by_conn: HashMap<(bool, String), Pending>,
     h1_fifo_srv: VecDeque<Pending>,
     h1_fifo_cli: VecDeque<Pending>,
@@ -121,6 +122,7 @@ impl LiveDecoder {
             amqp,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
+            h1_partial_req: HashMap::new(),
             h1_by_conn: HashMap::new(),
             h1_fifo_srv: VecDeque::new(),
             h1_fifo_cli: VecDeque::new(),
@@ -302,6 +304,36 @@ impl LiveDecoder {
     }
 
     fn process_h1(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>) {
+        // Reassemble HTTP/1.1 request lines split across two read() calls
+        // (e.g. hyper_util::server::conn::auto 24-byte peek cutting off "POST /v1/auth/login HTTP").
+        let merged_storage;
+        let l = if l.dir == 'R' {
+            if let Some(mut prev) = self.h1_partial_req.remove(&l.conn) {
+                prev.payload.extend_from_slice(&l.payload);
+                if http1::request(&prev.payload).is_none()
+                    && prev.payload.len() < 4096
+                    && !prev.payload.contains(&b'\n')
+                {
+                    self.h1_partial_req.insert(l.conn.clone(), prev);
+                    return;
+                }
+                merged_storage = prev;
+                &merged_storage
+            } else if http1::request(&l.payload).is_none()
+                && l.payload.len() <= 64
+                && http1::is_request_prefix(&l.payload)
+            {
+                if self.h1_partial_req.len() >= MAX_CONNS {
+                    self.h1_partial_req.clear();
+                }
+                self.h1_partial_req.insert(l.conn.clone(), l.clone());
+                return;
+            } else {
+                l
+            }
+        } else {
+            l
+        };
         if let Some((method, path)) = http1::request(&l.payload) {
             let is_server = l.dir == 'R';
             if (is_server && !self.http_server) || (!is_server && !self.http_client) {
