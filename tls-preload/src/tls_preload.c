@@ -35,10 +35,12 @@ static int enable_plain = 1;
 static int capture_plain_http = 0;
 static int enable_postgres = 1;
 static int enable_redis = 1;
+static int enable_mysql = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
 static uint8_t h2c_fds[4096];
+static uint8_t mysql_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
 struct agent_tls_ctx {
@@ -439,6 +441,30 @@ static int looks_like_redis_resp(char dir, const uint8_t *buf, size_t len)
     return 0;
 }
 
+static int looks_like_mysql_cmd(const uint8_t *buf, size_t len)
+{
+    if (len < 6)
+        return 0;
+    uint32_t plen = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16);
+    uint8_t seq = buf[3];
+    uint8_t cmd = buf[4];
+    if (seq != 0 || plen < 2 || plen > 16u * 1024u * 1024u)
+        return 0;
+    if (cmd == 0x03 || cmd == 0x16) {
+        /* COM_QUERY / COM_STMT_PREPARE: printable SQL text after command byte */
+        return plen >= 5 && buf[5] >= 0x09 && buf[5] < 0x7f;
+    }
+    if (cmd == 0x17) {
+        /* COM_STMT_EXECUTE: min 10 bytes (cmd + stmt_id + flags + iter_count) */
+        return plen >= 10 && (4u + plen) <= len;
+    }
+    if (cmd == 0x19) {
+        /* COM_STMT_CLOSE: exact 5 bytes (cmd + stmt_id) */
+        return plen == 5 && len >= 9;
+    }
+    return 0;
+}
+
 static int looks_like_plain_http(const uint8_t *buf, size_t len)
 {
     if (is_http1_request(buf, len))
@@ -478,12 +504,22 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
-    int is_pg = !is_h2c && enable_postgres && looks_like_pg_v3(buf, len);
-    int is_redis = !is_h2c && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
-    int is_http = !is_h2c && !is_pg && !is_redis && capture_plain_http && looks_like_plain_http(buf, len);
-    if (!is_h2c && !is_pg && !is_redis && !is_http)
+    int is_mysql = 0;
+    if (!is_h2c && enable_mysql && fd < 4096) {
+        if (mysql_fds[fd]) {
+            is_mysql = 1;
+        } else if (dir == 'W' && looks_like_mysql_cmd(buf, len) && is_tcp_socket(fd)) {
+            mysql_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
+    int is_pg = !is_h2c && !is_mysql && enable_postgres && looks_like_pg_v3(buf, len);
+    int is_redis = !is_h2c && !is_mysql && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
+    int is_http = !is_h2c && !is_mysql && !is_pg && !is_redis && capture_plain_http && looks_like_plain_http(buf, len);
+    if (!is_h2c && !is_mysql && !is_pg && !is_redis && !is_http)
         return;
-    if (!is_h2c && !is_tcp_socket(fd))
+    if (!is_h2c && !is_mysql && !is_tcp_socket(fd))
         return;
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
@@ -495,8 +531,10 @@ int close(int fd)
 {
     if (!real_close)
         real_close = (close_fn)dlsym(RTLD_NEXT, "close");
-    if (fd >= 0 && fd < 4096)
+    if (fd >= 0 && fd < 4096) {
         h2c_fds[fd] = 0;
+        mysql_fds[fd] = 0;
+    }
     return real_close ? real_close(fd) : -1;
 }
 
@@ -1113,6 +1151,9 @@ static void agent_tls_preload_init(void)
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;
+    const char *d_mysql = getenv("RUST_AGENT_DISABLE_MYSQL");
+    if (d_mysql && d_mysql[0] == '1')
+        enable_mysql = 0;
     const char *d_grpc = getenv("RUST_AGENT_DISABLE_GRPC");
     if (d_grpc && d_grpc[0] == '1')
         enable_h2c = 0;

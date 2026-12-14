@@ -38,6 +38,7 @@ pub struct Facts {
     pub rustls_ring: bool,
     pub postgres: bool,
     pub redis: bool,
+    pub mysql: bool,
     pub grpc: bool,
     pub tower_markers: bool,
     pub bpf_ok: bool,
@@ -50,7 +51,7 @@ pub struct Facts {
 
 pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let preload = f.pt_interp && f.libc_io && f.preload_lib;
-    let preload_tls = f.pt_interp && f.tls_preload_lib && (f.libssl || f.rustls_ring || f.postgres || f.redis || f.grpc);
+    let preload_tls = f.pt_interp && f.tls_preload_lib && (f.libssl || f.rustls_ring || f.postgres || f.redis || f.mysql || f.grpc);
     let tower = f.tower_markers && f.tower_bin;
     let openssl_ok = f.bpf_ok && f.libssl && (f.ring_uprobe || f.bpftrace);
     let rustls_ok = f.bpf_ok && f.rustls_ring && f.ring_uprobe;

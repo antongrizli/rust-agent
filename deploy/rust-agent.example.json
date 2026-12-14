@@ -35,6 +35,7 @@
     "http_plain": true,
     "postgres": true,
     "redis": true,
+    "mysql": true,
     "grpc": true,
     "tower_events": true,
     "metrics": true,

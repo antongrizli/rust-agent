@@ -28,6 +28,7 @@ pub struct SensorsConfig {
     pub http_plain: bool,
     pub postgres: bool,
     pub redis: bool,
+    pub mysql: bool,
     pub grpc: bool,
     pub tower_events: bool,
     pub metrics: bool,
@@ -48,6 +49,7 @@ impl Default for SensorsConfig {
             http_plain: true,
             postgres: true,
             redis: true,
+            mysql: true,
             grpc: true,
             tower_events: true,
             metrics: true,
@@ -240,6 +242,7 @@ impl AgentConfig {
             if let Some(v) = s.get("http_plain").and_then(Value::as_bool) { self.sensors.http_plain = v; }
             if let Some(v) = s.get("postgres").and_then(Value::as_bool) { self.sensors.postgres = v; }
             if let Some(v) = s.get("redis").and_then(Value::as_bool) { self.sensors.redis = v; }
+            if let Some(v) = s.get("mysql").and_then(Value::as_bool) { self.sensors.mysql = v; }
             if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
             if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
             if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }

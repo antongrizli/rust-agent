@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+actix-web = { version = "4", default-features = false, features = ["macros"], optional = true }
 axum = { version = "0.8", optional = true }
 http = "1"
 libc = "0.2"
@@ -19,11 +20,12 @@ url = "2"
 
 [features]
 default = []
+actix-web = ["dep:actix-web"]
 axum = ["dep:axum"]
 postgres = ["dep:tokio-postgres"]
 reqwest = ["dep:reqwest"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
-full = ["axum", "postgres", "reqwest", "tracing"]
+full = ["actix-web", "axum", "postgres", "reqwest", "tracing"]
 
 [dev-dependencies]
 axum = "0.8"
