@@ -71,11 +71,11 @@ flowchart LR
   ([async-correlation](experiments/async-correlation/README.md)). Агент
   осознанно оставляет `parent_span_id = null` на исходящем `CLIENT` (0% ложных
   связей), но точно коррелирует `CLIENT → удалённый SERVER` по W3C.
-* **Трамплины `rustls` в `libtls_preload.so`:** реализованы для AArch64 (`ring`
-  и `aws-lc-rs` AES-GCM); требуют `mprotect(..., RWX)` на этапе `.init_array`
-  (на системах со строгим SELinux `execmod` для `rustls` нужен eBPF-fallback,
-  для OpenSSL `dlsym` `mprotect` не нужен). Для `x86_64` и `ChaCha20-Poly1305`
-  сигнатуры уже добавлены в `sensor-probe`, трамплины `x86_64` — следующий шаг.
+* **Трамплины `rustls` в `libtls_preload.so`:** реализованы и проверены для
+  **AArch64** (`ring` и `aws-lc-rs` AES-GCM + `ChaCha20-Poly1305`) и **`x86_64`**
+  (`aesni_gcm_encrypt`/`decrypt` + `ChaCha20-Poly1305` SSE4.1/AVX2); требуют
+  `mprotect(..., RWX)` на этапе `.init_array` (для OpenSSL `dlsym` `mprotect`
+  не нужен).
 * **HTTP/1.1 под высокой конкуренцией в `rustls`:** ключи `enc` и `dec` разные,
   пары сопоставляются по FIFO; для **HTTP/2** этого ограничения нет (точное
   сопоставление по `stream_id`).

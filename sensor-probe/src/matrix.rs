@@ -68,9 +68,14 @@ pub fn plan(i: &Inputs) -> Plan {
         if rust_syms == 0 { Unavailable } else if tracing_ok { Conditional } else { RequiresPrivileges },
         "depends on .symtab, degraded by inlining and LTO");
     let bpf_ok = i.host.bpf_fs_accessible && i.host.tracefs_accessible;
-    let ring_sig = e.rustls_ring_offsets.contains_key("aes_gcm_enc_kernel")
-        && e.rustls_ring_offsets.contains_key("aes_gcm_dec_kernel")
-        && e.rustls_ring_offsets.contains_key("gcm_gmult_clmul");
+    let ring_sig = (e.rustls_ring_offsets.contains_key("aes_gcm_enc_kernel")
+        && e.rustls_ring_offsets.contains_key("aes_gcm_dec_kernel"))
+        || (e.rustls_ring_offsets.contains_key("chacha20_poly1305_seal")
+            && e.rustls_ring_offsets.contains_key("chacha20_poly1305_open"))
+        || (e.rustls_ring_offsets.contains_key("aesni_gcm_encrypt")
+            && e.rustls_ring_offsets.contains_key("aesni_gcm_decrypt"))
+        || (e.rustls_ring_offsets.contains_key("chacha20_poly1305_seal_sse41")
+            && e.rustls_ring_offsets.contains_key("chacha20_poly1305_open_sse41"));
     add("ebpf_rustls_ring_sig",
         if !ring_sig { Unavailable } else if bpf_ok { Ready } else { RequiresPrivileges },
         "AArch64 ring AES-GCM code-signature uprobe; works without symbols");

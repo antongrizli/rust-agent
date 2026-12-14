@@ -1,0 +1,6 @@
+{"arch": "arm64", "captured_requests": 2, "captured_responses": 2, "label": "chacha20_poly1305", "negotiated_cipher": "ECDHE-RSA-CHACHA20-POLY1305", "total_events": 6}
+{"arch": "arm64", "label": "runner_chacha20_spans", "negotiated_cipher": "ECDHE-RSA-CHACHA20-POLY1305", "spans": 2, "strategies": ["ld_preload", "ld_preload_tls"]}
+{"arch": "arm64", "kind": "sha256_unchanged"}
+{"arch": "amd64", "captured_requests": 2, "captured_responses": 2, "label": "chacha20_poly1305", "negotiated_cipher": "ECDHE-RSA-CHACHA20-POLY1305", "total_events": 6}
+{"arch": "amd64", "captured_requests": 2, "captured_responses": 2, "label": "aes128_gcm", "negotiated_cipher": "ECDHE-RSA-AES128-GCM-SHA256", "total_events": 5}
+{"arch": "amd64", "kind": "sha256_unchanged"}

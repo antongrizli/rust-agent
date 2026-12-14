@@ -230,14 +230,30 @@ static const uint8_t SIG_GMULT_AWSLC[48] = {
     0x73,0x56,0x79,0x4f,0x31,0x0a,0x20,0x4e,0x23,0x42,0x11,0x6e,0x80,0xe2,0xe3,0x0e,
     0x31,0x1e,0x23,0x6e,0x82,0xe2,0xe3,0x4e,0xa1,0xe2,0xf1,0x0e,0x11,0x40,0x02,0x6e
 };
+static const uint8_t SIG_CHACHA_SEAL[64] = {
+    0xfd,0x7b,0xbb,0xa9,0xfd,0x03,0x00,0x91,0xe8,0x27,0x01,0x6d,0xea,0x2f,0x02,0x6d,
+    0xec,0x37,0x03,0x6d,0xee,0x3f,0x04,0x6d,0x00,0x00,0x00,0x00,0x6b,0x01,0x02,0x91,
+    0x78,0x21,0x40,0x4c,0xbc,0x60,0x40,0x4c,0x2f,0x00,0x80,0xd2,0x08,0x00,0x80,0xd2,
+    0x09,0x00,0x80,0xd2,0x0a,0x00,0x80,0xd2,0xac,0x1c,0x40,0xf9,0x8c,0x01,0x02,0x8b
+};
+static const uint8_t SIG_CHACHA_OPEN[64] = {
+    0xfd,0x7b,0xbb,0xa9,0xfd,0x03,0x00,0x91,0xe8,0x27,0x01,0x6d,0xea,0x2f,0x02,0x6d,
+    0xec,0x37,0x03,0x6d,0xee,0x3f,0x04,0x6d,0x00,0x00,0x00,0x00,0x6b,0x01,0x02,0x91,
+    0x78,0x21,0x40,0x4c,0xbc,0x60,0x40,0x4c,0x2f,0x00,0x80,0xd2,0x08,0x00,0x80,0xd2,
+    0x09,0x00,0x80,0xd2,0x0a,0x00,0x80,0xd2,0x9f,0x1c,0x08,0x4e,0x5f,0x1c,0x18,0x4e
+};
 
 typedef uint64_t (*gcm_kernel_fn)(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                                   uint64_t *xi, uint8_t *ivec, const void *key, const void *htable);
 typedef void (*gcm_gmult_fn)(uint64_t *xi, const void *htable);
+typedef void (*chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
+                          const uint8_t *ad, size_t ad_len, void *data);
 
 static gcm_kernel_fn orig_enc;
 static gcm_kernel_fn orig_dec;
 static gcm_gmult_fn orig_gmult;
+static chacha_fn orig_chacha_seal;
+static chacha_fn orig_chacha_open;
 
 /* Thread-local decrypt state (zero locks) to emit decrypted tail bytes on gcm_gmult. */
 static __thread struct {
@@ -287,11 +303,32 @@ static void hook_gmult(uint64_t *xi, const void *htable)
     orig_gmult(xi, htable);
 }
 
-static uint8_t *find_unique(uint8_t *base, size_t size, const uint8_t *sig, size_t sig_len)
+static void hook_chacha_seal(uint8_t *out, const uint8_t *in, size_t len,
+                             const uint8_t *ad, size_t ad_len, void *data)
+{
+    if (len > 0)
+        emit_event('W', in, len, data);
+    orig_chacha_seal(out, in, len, ad, ad_len, data);
+}
+
+static void hook_chacha_open(uint8_t *out, const uint8_t *in, size_t len,
+                             const uint8_t *ad, size_t ad_len, void *data)
+{
+    orig_chacha_open(out, in, len, ad, ad_len, data);
+    if (len > 0)
+        emit_event('R', out, len, data);
+}
+
+static uint8_t *find_unique_masked(uint8_t *base, size_t size, const uint8_t *sig, size_t sig_len,
+                                   size_t skip_s, size_t skip_e)
 {
     uint8_t *found = NULL;
     for (size_t i = 0; i + sig_len <= size; i += 4) {
-        if (memcmp(base + i, sig, sig_len) == 0) {
+        int ok = (skip_s == skip_e)
+            ? (memcmp(base + i, sig, sig_len) == 0)
+            : (memcmp(base + i, sig, skip_s) == 0 &&
+               memcmp(base + i + skip_e, sig + skip_e, sig_len - skip_e) == 0);
+        if (ok) {
             if (found)
                 return NULL;
             found = base + i;
@@ -327,6 +364,8 @@ struct phdr_ctx {
     uint8_t *enc;
     uint8_t *dec;
     uint8_t *gmult;
+    uint8_t *cc_seal;
+    uint8_t *cc_open;
 };
 
 static int scan_main_exe(struct dl_phdr_info *info, size_t size, void *data)
@@ -340,13 +379,168 @@ static int scan_main_exe(struct dl_phdr_info *info, size_t size, void *data)
         if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
             uint8_t *seg = (uint8_t *)(info->dlpi_addr + ph->p_vaddr);
             if (!ctx->enc)
-                ctx->enc = find_unique(seg, ph->p_filesz, SIG_ENC, sizeof(SIG_ENC));
+                ctx->enc = find_unique_masked(seg, ph->p_filesz, SIG_ENC, sizeof(SIG_ENC), 0, 0);
             if (!ctx->dec)
-                ctx->dec = find_unique(seg, ph->p_filesz, SIG_DEC, sizeof(SIG_DEC));
+                ctx->dec = find_unique_masked(seg, ph->p_filesz, SIG_DEC, sizeof(SIG_DEC), 0, 0);
             if (!ctx->gmult)
-                ctx->gmult = find_unique(seg, ph->p_filesz, SIG_GMULT_RING, sizeof(SIG_GMULT_RING));
+                ctx->gmult = find_unique_masked(seg, ph->p_filesz, SIG_GMULT_RING, sizeof(SIG_GMULT_RING), 0, 0);
             if (!ctx->gmult)
-                ctx->gmult = find_unique(seg, ph->p_filesz, SIG_GMULT_AWSLC, sizeof(SIG_GMULT_AWSLC));
+                ctx->gmult = find_unique_masked(seg, ph->p_filesz, SIG_GMULT_AWSLC, sizeof(SIG_GMULT_AWSLC), 0, 0);
+            if (!ctx->cc_seal)
+                ctx->cc_seal = find_unique_masked(seg, ph->p_filesz, SIG_CHACHA_SEAL, sizeof(SIG_CHACHA_SEAL), 24, 28);
+            if (!ctx->cc_open)
+                ctx->cc_open = find_unique_masked(seg, ph->p_filesz, SIG_CHACHA_OPEN, sizeof(SIG_CHACHA_OPEN), 24, 28);
+        }
+    }
+    return 1;
+}
+#elif defined(__x86_64__)
+static const uint8_t SIG_X86_AESNI_ENC[48] = {
+    0x48,0x31,0xc0,0x48,0x81,0xfa,0x20,0x01,0x00,0x00,0x0f,0x82,0x1c,0x04,0x00,0x00,
+    0x55,0x48,0x89,0xe5,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0xc5,0xf8,0x77,
+    0xc4,0xc1,0x7a,0x6f,0x08,0x48,0x83,0xc4,0x80,0x41,0x8b,0x58,0x0c,0x4c,0x8d,0x1d
+};
+static const uint8_t SIG_X86_AESNI_DEC[48] = {
+    0x48,0x31,0xc0,0x48,0x83,0xfa,0x60,0x0f,0x82,0x1b,0x01,0x00,0x00,0x55,0x48,0x89,
+    0xe5,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0xc5,0xf8,0x77,0x4c,0x8b,0x65,
+    0x10,0xc4,0xc1,0x7a,0x6f,0x08,0x48,0x83,0xc4,0x80,0x41,0x8b,0x58,0x0c,0x4c,0x8d
+};
+static const uint8_t SIG_X86_CC_SEAL_SSE[48] = {
+    0x55,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x41,0x51,0x48,0x81,0xec,0x40,
+    0x01,0x00,0x00,0x48,0x8d,0x6c,0x24,0x20,0x48,0x83,0xe5,0xe0,0x49,0x8b,0x59,0x38,
+    0x48,0x01,0xd3,0x4c,0x89,0x45,0x20,0x48,0x89,0x5d,0x28,0x48,0x89,0xd3,0x48,0x81
+};
+static const uint8_t SIG_X86_CC_SEAL_AVX2[48] = {
+    0x55,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x41,0x51,0x48,0x81,0xec,0x40,
+    0x01,0x00,0x00,0x48,0x8d,0x6c,0x24,0x20,0x48,0x83,0xe5,0xe0,0x49,0x8b,0x59,0x38,
+    0x48,0x01,0xd3,0x4c,0x89,0x45,0x20,0x48,0x89,0x5d,0x28,0x48,0x89,0xd3,0xc5,0xf8
+};
+static const uint8_t SIG_X86_CC_OPEN_SSE[48] = {
+    0x55,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x41,0x51,0x48,0x81,0xec,0x40,
+    0x01,0x00,0x00,0x48,0x8d,0x6c,0x24,0x20,0x48,0x83,0xe5,0xe0,0x48,0x89,0xd3,0x4c,
+    0x89,0x45,0x20,0x48,0x89,0x5d,0x28,0x48,0x81,0xfb,0x80,0x00,0x00,0x00,0x0f,0x86
+};
+static const uint8_t SIG_X86_CC_OPEN_AVX2[44] = {
+    0x55,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x41,0x51,0x48,0x81,0xec,0x40,
+    0x01,0x00,0x00,0x48,0x8d,0x6c,0x24,0x20,0x48,0x83,0xe5,0xe0,0x48,0x89,0xd3,0x4c,
+    0x89,0x45,0x20,0x48,0x89,0x5d,0x28,0xc5,0xf8,0x77,0xc5,0xfd
+};
+
+typedef size_t (*x86_aesni_fn)(const uint8_t *in, uint8_t *out, size_t len,
+                               const void *key, uint8_t *ivec, uint64_t *xi, const void *htable);
+typedef void (*x86_chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
+                              const uint8_t *ad, size_t ad_len, void *data);
+
+static x86_aesni_fn orig_x86_enc;
+static x86_aesni_fn orig_x86_dec;
+static x86_chacha_fn orig_x86_cc_seal_sse;
+static x86_chacha_fn orig_x86_cc_seal_avx2;
+static x86_chacha_fn orig_x86_cc_open_sse;
+static x86_chacha_fn orig_x86_cc_open_avx2;
+
+static size_t hook_x86_enc(const uint8_t *in, uint8_t *out, size_t len,
+                           const void *key, uint8_t *ivec, uint64_t *xi, const void *htable)
+{
+    if (len > 0)
+        emit_event('W', in, len, key);
+    if (len < 0x120)
+        return 0;
+    return orig_x86_enc(in, out, len, key, ivec, xi, htable);
+}
+
+static size_t hook_x86_dec(const uint8_t *in, uint8_t *out, size_t len,
+                           const void *key, uint8_t *ivec, uint64_t *xi, const void *htable)
+{
+    if (len < 0x60)
+        return 0;
+    size_t r = orig_x86_dec(in, out, len, key, ivec, xi, htable);
+    if (r > 0)
+        emit_event('R', out, r, key);
+    return r;
+}
+
+static void hook_x86_cc_seal_sse(uint8_t *out, const uint8_t *in, size_t len,
+                                 const uint8_t *ad, size_t ad_len, void *data)
+{
+    if (len > 0) emit_event('W', in, len, data);
+    orig_x86_cc_seal_sse(out, in, len, ad, ad_len, data);
+}
+static void hook_x86_cc_seal_avx2(uint8_t *out, const uint8_t *in, size_t len,
+                                  const uint8_t *ad, size_t ad_len, void *data)
+{
+    if (len > 0) emit_event('W', in, len, data);
+    orig_x86_cc_seal_avx2(out, in, len, ad, ad_len, data);
+}
+static void hook_x86_cc_open_sse(uint8_t *out, const uint8_t *in, size_t len,
+                                 const uint8_t *ad, size_t ad_len, void *data)
+{
+    orig_x86_cc_open_sse(out, in, len, ad, ad_len, data);
+    if (len > 0) emit_event('R', out, len, data);
+}
+static void hook_x86_cc_open_avx2(uint8_t *out, const uint8_t *in, size_t len,
+                                  const uint8_t *ad, size_t ad_len, void *data)
+{
+    orig_x86_cc_open_avx2(out, in, len, ad, ad_len, data);
+    if (len > 0) emit_event('R', out, len, data);
+}
+
+static uint8_t *find_unique_x86(uint8_t *base, size_t size, const uint8_t *sig, size_t sig_len)
+{
+    uint8_t *found = NULL;
+    for (size_t i = 0; i + sig_len <= size; i++) {
+        if (memcmp(base + i, sig, sig_len) == 0) {
+            if (found) return NULL;
+            found = base + i;
+        }
+    }
+    return found;
+}
+
+/* 14-byte x86_64 absolute indirect jump: ff 25 00 00 00 00 <8-byte addr> */
+static void write_jump14_x86(uint8_t *at, void *target)
+{
+    static const uint8_t jmp[6] = { 0xff, 0x25, 0x00, 0x00, 0x00, 0x00 };
+    uint64_t addr = (uint64_t)(uintptr_t)target;
+    memcpy(at, jmp, 6);
+    memcpy(at + 6, &addr, 8);
+}
+
+static void *install_x86_trampoline(uint8_t *target_fn, size_t copy_off, size_t copy_len,
+                                    void *hook_fn, uint8_t *tramp_slot)
+{
+    if (copy_len > 0)
+        memcpy(tramp_slot, target_fn + copy_off, copy_len);
+    write_jump14_x86(tramp_slot + copy_len, target_fn + copy_off + copy_len);
+    long ps = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)target_fn & ~((uintptr_t)ps - 1);
+    size_t span = ((uintptr_t)(target_fn + 16) - page + (size_t)ps - 1) & ~((size_t)ps - 1);
+    if (mprotect((void *)page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        return NULL;
+    write_jump14_x86(target_fn, hook_fn);
+    mprotect((void *)page, span, PROT_READ | PROT_EXEC);
+    return tramp_slot;
+}
+
+struct x86_ctx {
+    uint8_t *enc, *dec, *cc_seal_sse, *cc_seal_avx2, *cc_open_sse, *cc_open_avx2;
+};
+
+static int scan_main_exe_x86(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    if (info->dlpi_name && info->dlpi_name[0] != '\0')
+        return 0;
+    struct x86_ctx *c = (struct x86_ctx *)data;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
+            uint8_t *seg = (uint8_t *)(info->dlpi_addr + ph->p_vaddr);
+            if (!c->enc) c->enc = find_unique_x86(seg, ph->p_filesz, SIG_X86_AESNI_ENC, 48);
+            if (!c->dec) c->dec = find_unique_x86(seg, ph->p_filesz, SIG_X86_AESNI_DEC, 48);
+            if (!c->cc_seal_sse) c->cc_seal_sse = find_unique_x86(seg, ph->p_filesz, SIG_X86_CC_SEAL_SSE, 48);
+            if (!c->cc_seal_avx2) c->cc_seal_avx2 = find_unique_x86(seg, ph->p_filesz, SIG_X86_CC_SEAL_AVX2, 48);
+            if (!c->cc_open_sse) c->cc_open_sse = find_unique_x86(seg, ph->p_filesz, SIG_X86_CC_OPEN_SSE, 48);
+            if (!c->cc_open_avx2) c->cc_open_avx2 = find_unique_x86(seg, ph->p_filesz, SIG_X86_CC_OPEN_AVX2, 44);
         }
     }
     return 1;
@@ -397,16 +591,43 @@ static void agent_tls_preload_init(void)
         return;
     install_crash_markers();
 #if defined(__aarch64__)
-    struct phdr_ctx ctx = { 0, 0, 0 };
+    struct phdr_ctx ctx = { 0, 0, 0, 0, 0 };
     dl_iterate_phdr(scan_main_exe, &ctx);
-    if (ctx.enc && ctx.dec) {
+    if ((ctx.enc && ctx.dec) || (ctx.cc_seal && ctx.cc_open)) {
         uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (tramp != MAP_FAILED) {
-            orig_enc = (gcm_kernel_fn)install_trampoline(ctx.enc, (void *)hook_enc, tramp);
-            orig_dec = (gcm_kernel_fn)install_trampoline(ctx.dec, (void *)hook_dec, tramp + 64);
-            if (ctx.gmult)
-                orig_gmult = (gcm_gmult_fn)install_trampoline(ctx.gmult, (void *)hook_gmult, tramp + 128);
+            if (ctx.enc && ctx.dec) {
+                orig_enc = (gcm_kernel_fn)install_trampoline(ctx.enc, (void *)hook_enc, tramp);
+                orig_dec = (gcm_kernel_fn)install_trampoline(ctx.dec, (void *)hook_dec, tramp + 64);
+                if (ctx.gmult)
+                    orig_gmult = (gcm_gmult_fn)install_trampoline(ctx.gmult, (void *)hook_gmult, tramp + 128);
+            }
+            if (ctx.cc_seal && ctx.cc_open) {
+                orig_chacha_seal = (chacha_fn)install_trampoline(ctx.cc_seal, (void *)hook_chacha_seal, tramp + 192);
+                orig_chacha_open = (chacha_fn)install_trampoline(ctx.cc_open, (void *)hook_chacha_open, tramp + 256);
+            }
+        }
+    }
+#elif defined(__x86_64__)
+    struct x86_ctx ctx = { 0, 0, 0, 0, 0, 0 };
+    dl_iterate_phdr(scan_main_exe_x86, &ctx);
+    if (ctx.enc || ctx.dec || ctx.cc_seal_sse || ctx.cc_seal_avx2 || ctx.cc_open_sse || ctx.cc_open_avx2) {
+        uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tramp != MAP_FAILED) {
+            if (ctx.enc)
+                orig_x86_enc = (x86_aesni_fn)install_x86_trampoline(ctx.enc, 16, 0, (void *)hook_x86_enc, tramp);
+            if (ctx.dec)
+                orig_x86_dec = (x86_aesni_fn)install_x86_trampoline(ctx.dec, 13, 4, (void *)hook_x86_dec, tramp + 64);
+            if (ctx.cc_seal_sse)
+                orig_x86_cc_seal_sse = (x86_chacha_fn)install_x86_trampoline(ctx.cc_seal_sse, 0, 19, (void *)hook_x86_cc_seal_sse, tramp + 128);
+            if (ctx.cc_seal_avx2)
+                orig_x86_cc_seal_avx2 = (x86_chacha_fn)install_x86_trampoline(ctx.cc_seal_avx2, 0, 19, (void *)hook_x86_cc_seal_avx2, tramp + 192);
+            if (ctx.cc_open_sse)
+                orig_x86_cc_open_sse = (x86_chacha_fn)install_x86_trampoline(ctx.cc_open_sse, 0, 19, (void *)hook_x86_cc_open_sse, tramp + 256);
+            if (ctx.cc_open_avx2)
+                orig_x86_cc_open_avx2 = (x86_chacha_fn)install_x86_trampoline(ctx.cc_open_avx2, 0, 19, (void *)hook_x86_cc_open_avx2, tramp + 320);
         }
     }
 #endif

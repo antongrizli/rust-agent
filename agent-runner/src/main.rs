@@ -254,13 +254,20 @@ fn main() -> ExitCode {
     let enc_off = ring_offs["aes_gcm_enc_kernel"].as_u64();
     let dec_off = ring_offs["aes_gcm_dec_kernel"].as_u64();
     let gmult_off = ring_offs["gcm_gmult_clmul"].as_u64();
+    let has_any_ring_sig = (enc_off.is_some() && dec_off.is_some())
+        || (ring_offs["chacha20_poly1305_seal"].as_u64().is_some()
+            && ring_offs["chacha20_poly1305_open"].as_u64().is_some())
+        || (ring_offs["aesni_gcm_encrypt"].as_u64().is_some()
+            && ring_offs["aesni_gcm_decrypt"].as_u64().is_some())
+        || (ring_offs["chacha20_poly1305_seal_sse41"].as_u64().is_some()
+            && ring_offs["chacha20_poly1305_open_sse41"].as_u64().is_some());
     let ring_bin = tool("ring-uprobe");
     let ring_obj = tool("ring_uprobe.bpf.o");
     let facts = Facts {
         pt_interp: elf["has_pt_interp"].as_bool().unwrap_or(false),
         libc_io: elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         libssl: libssl_name.is_some(),
-        rustls_ring: enc_off.is_some() && dec_off.is_some() && gmult_off.is_some(),
+        rustls_ring: has_any_ring_sig,
         tower_markers: marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
