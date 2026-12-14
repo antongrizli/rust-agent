@@ -3,6 +3,7 @@ mod http1;
 mod http2;
 mod postgres;
 mod redis;
+mod sampler;
 mod strategy;
 mod stream;
 
@@ -18,10 +19,11 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use sampler::SamplerKind;
 use strategy::{Facts, Mode, Strategy, select};
 use stream::LiveDecoder;
 
@@ -54,7 +56,8 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
-         \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS] [--inject-w3c] -- <binary> [args...]"
+         \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS]\n\
+         \x20      [--sampler KIND] [--sampler-arg RATIO] [--inject-w3c] -- <binary> [args...]"
     );
     ExitCode::from(2)
 }
@@ -72,6 +75,8 @@ fn parse() -> Result<Opts, String> {
     let mut cli_batch_size: Option<usize> = None;
     let mut cli_flush_ms: Option<u64> = None;
     let mut cli_shutdown_ms: Option<u64> = None;
+    let mut cli_sampler: Option<SamplerKind> = None;
+    let mut cli_sampler_arg: Option<f64> = None;
     let mut cli_inject_w3c = false;
     let mut cmd = vec![];
 
@@ -99,6 +104,11 @@ fn parse() -> Result<Opts, String> {
             "--batch-size" => cli_batch_size = Some(a.next().ok_or("missing --batch-size")?.parse().map_err(|_| "invalid --batch-size")?),
             "--flush-ms" => cli_flush_ms = Some(a.next().ok_or("missing --flush-ms")?.parse().map_err(|_| "invalid --flush-ms")?),
             "--shutdown-ms" => cli_shutdown_ms = Some(a.next().ok_or("missing --shutdown-ms")?.parse().map_err(|_| "invalid --shutdown-ms")?),
+            "--sampler" => {
+                let v = a.next().ok_or("missing --sampler value")?;
+                cli_sampler = Some(SamplerKind::parse(&v).ok_or_else(|| format!("invalid --sampler: {v}"))?);
+            }
+            "--sampler-arg" => cli_sampler_arg = Some(a.next().ok_or("missing --sampler-arg")?.parse().map_err(|_| "invalid --sampler-arg")?),
             "--inject-w3c" => cli_inject_w3c = true,
             "--" => { cmd = a.collect(); break; }
             other => return Err(format!("unknown option: {other}")),
@@ -123,6 +133,8 @@ fn parse() -> Result<Opts, String> {
     if let Some(v) = cli_batch_size { cfg.batch_size = v; }
     if let Some(v) = cli_flush_ms { cfg.flush_ms = v; }
     if let Some(v) = cli_shutdown_ms { cfg.shutdown_ms = v; }
+    if let Some(v) = cli_sampler { cfg.sampler.kind = v; }
+    if let Some(v) = cli_sampler_arg { cfg.sampler.ratio = v.clamp(0.0, 1.0); }
     if cli_inject_w3c { cfg.sensors.traceparent_inject = true; }
     match role {
         Role::Server => cfg.sensors.http_client = false,
@@ -352,6 +364,7 @@ fn main() -> ExitCode {
         rustls_ring: sensors.tls_rustls && has_any_ring_sig,
         postgres: sensors.postgres && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         redis: sensors.redis && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        grpc: sensors.grpc && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
@@ -374,6 +387,8 @@ fn main() -> ExitCode {
         },
     ));
 
+    let sampler = o.cfg.sampler;
+    let sampled_out = Arc::new(AtomicU64::new(0));
     let tmp = env::temp_dir().join(format!("rust-agent-run-{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let has = |s: Strategy| strategies.contains(&s);
@@ -422,7 +437,7 @@ fn main() -> ExitCode {
             if !sensors.tls_openssl {
                 cmd.env("RUST_AGENT_DISABLE_OPENSSL", "1");
             }
-            if !sensors.http_plain && !sensors.postgres && !sensors.redis {
+            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
             }
             if !sensors.postgres {
@@ -431,10 +446,14 @@ fn main() -> ExitCode {
             if !sensors.redis {
                 cmd.env("RUST_AGENT_DISABLE_REDIS", "1");
             }
+            if !sensors.grpc {
+                cmd.env("RUST_AGENT_DISABLE_GRPC", "1");
+            }
             if !sensors.crash_flush {
                 cmd.env("RUST_AGENT_DISABLE_CRASH_HANDLER", "1");
             }
             let b_tls = batcher.clone();
+            let so_tls = sampled_out.clone();
             let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
             let (s_srv, s_cli, s_tp, s_pg, s_rd) = (
                 sensors.http_server,
@@ -467,7 +486,11 @@ fn main() -> ExitCode {
                             if !trimmed.is_empty() {
                                 count += 1;
                                 for span in dec.push_line(now_ns(), trimmed) {
-                                    b_tls.enqueue(span);
+                                    if sampler.should_sample(&span) {
+                                        b_tls.enqueue(span);
+                                    } else {
+                                        so_tls.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }
@@ -648,7 +671,11 @@ fn main() -> ExitCode {
                 dec.finish()
             };
             for span in tail_spans {
-                batcher.enqueue(span);
+                if sampler.should_sample(&span) {
+                    batcher.enqueue(span);
+                } else {
+                    sampled_out.fetch_add(1, Ordering::Relaxed);
+                }
             }
             notes.push(format!("preload_tls_events={n}"));
         }
@@ -686,8 +713,15 @@ fn main() -> ExitCode {
             "http_server": sensors.http_server, "http_client": sensors.http_client,
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
-            "http_plain": sensors.http_plain, "tower_events": sensors.tower_events,
+            "http_plain": sensors.http_plain, "postgres": sensors.postgres,
+            "redis": sensors.redis, "grpc": sensors.grpc, "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush
+        },
+        "sampler": {
+            "kind": sampler.kind.as_str(),
+            "ratio": sampler.ratio,
+            "always_sample_errors": sampler.always_sample_errors,
+            "sampled_out": sampled_out.load(Ordering::Relaxed)
         },
         "strategies": strategies.iter().map(|s| s.name()).collect::<Vec<_>>(),
         "hook_sources": elf["hook_sources"],

@@ -525,8 +525,7 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
             size_t mod_len = 0;
             uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
             if (mod) {
-                if (capture_plain_http && is_tcp_socket(fd))
-                    emit_event('W', mod, mod_len, plain_fd_key(fd));
+                maybe_emit_plain('W', fd, mod, mod_len);
                 ssize_t r = real_send(fd, mod, mod_len, flags);
                 free(mod);
                 return (r == (ssize_t)mod_len) ? (ssize_t)len : r;
@@ -556,12 +555,14 @@ ssize_t write(int fd, const void *buf, size_t len)
     if (!real_write_fn)
         return raw_write(fd, buf, len);
     if (enable_plain && len > 0 && fd >= 3 && fd != out_fd) {
-        if (inject_w3c && is_http1_request((const uint8_t *)buf, len) && is_tcp_socket(fd)) {
+        if (inject_w3c && (is_http1_request((const uint8_t *)buf, len)
+            || (enable_h2c && fd < 4096 && (h2c_fds[fd]
+                || (len >= 24 && memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0))))
+            && is_tcp_socket(fd)) {
             size_t mod_len = 0;
             uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
             if (mod) {
-                if (capture_plain_http)
-                    emit_event('W', mod, mod_len, plain_fd_key(fd));
+                maybe_emit_plain('W', fd, mod, mod_len);
                 ssize_t r = real_write_fn(fd, mod, mod_len);
                 free(mod);
                 return (r == (ssize_t)mod_len) ? (ssize_t)len : r;

@@ -1,5 +1,6 @@
 //! Agent configuration: JSON config file + standard OpenTelemetry OTEL_* env vars + auto-detection.
 //! Precedence: defaults < config file < OTEL_* env vars < explicit CLI flags.
+use crate::sampler::{Sampler, SamplerKind};
 use crate::strategy::Mode;
 use serde_json::Value;
 use span_export::{parse_otel_headers, parse_otel_resource_attributes};
@@ -27,6 +28,7 @@ pub struct SensorsConfig {
     pub http_plain: bool,
     pub postgres: bool,
     pub redis: bool,
+    pub grpc: bool,
     pub tower_events: bool,
     pub metrics: bool,
     pub crash_flush: bool,
@@ -46,6 +48,7 @@ impl Default for SensorsConfig {
             http_plain: true,
             postgres: true,
             redis: true,
+            grpc: true,
             tower_events: true,
             metrics: true,
             crash_flush: true,
@@ -90,6 +93,7 @@ pub struct AgentConfig {
     pub flush_ms: u64,
     pub max_queue_size: usize,
     pub shutdown_ms: u64,
+    pub sampler: Sampler,
     pub sensors: SensorsConfig,
     pub config_source: Option<String>,
 }
@@ -106,6 +110,7 @@ impl Default for AgentConfig {
             flush_ms: 200,
             max_queue_size: 2048,
             shutdown_ms: 2000,
+            sampler: Sampler::default(),
             sensors: SensorsConfig::default(),
             config_source: None,
         }
@@ -235,11 +240,23 @@ impl AgentConfig {
             if let Some(v) = s.get("http_plain").and_then(Value::as_bool) { self.sensors.http_plain = v; }
             if let Some(v) = s.get("postgres").and_then(Value::as_bool) { self.sensors.postgres = v; }
             if let Some(v) = s.get("redis").and_then(Value::as_bool) { self.sensors.redis = v; }
+            if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
             if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
             if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
             if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }
             if let Some(v) = s.get("signatures_file").and_then(Value::as_str).filter(|p| !p.is_empty()) {
                 self.sensors.signatures_file = Some(PathBuf::from(v));
+            }
+        }
+        if let Some(sm) = root.get("sampler").and_then(Value::as_object) {
+            if let Some(k) = sm.get("kind").and_then(Value::as_str) {
+                self.sampler.kind = SamplerKind::parse(k).ok_or_else(|| format!("unknown sampler.kind: {k}"))?;
+            }
+            if let Some(r) = sm.get("ratio").and_then(Value::as_f64) {
+                self.sampler.ratio = r.clamp(0.0, 1.0);
+            }
+            if let Some(e) = sm.get("always_sample_errors").and_then(Value::as_bool) {
+                self.sampler.always_sample_errors = e;
             }
         }
         Ok(())
@@ -319,6 +336,12 @@ impl AgentConfig {
         }
         if let Some(n) = get("OTEL_BSP_MAX_QUEUE_SIZE").and_then(|s| s.parse::<usize>().ok()) {
             self.max_queue_size = n;
+        }
+        if let Some(k) = get("OTEL_TRACES_SAMPLER").and_then(|s| SamplerKind::parse(&s)) {
+            self.sampler.kind = k;
+        }
+        if let Some(r) = get("OTEL_TRACES_SAMPLER_ARG").and_then(|s| s.parse::<f64>().ok()) {
+            self.sampler.ratio = r.clamp(0.0, 1.0);
         }
     }
 

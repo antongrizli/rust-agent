@@ -19,6 +19,11 @@
       "shutdown_timeout_ms": 2000
     }
   },
+  "sampler": {
+    "kind": "parentbased_traceidratio",
+    "ratio": 1.0,
+    "always_sample_errors": true
+  },
   "sensors": {
     "mode": "auto",
     "http_server": true,
@@ -30,6 +35,7 @@
     "http_plain": true,
     "postgres": true,
     "redis": true,
+    "grpc": true,
     "tower_events": true,
     "metrics": true,
     "crash_flush": true
