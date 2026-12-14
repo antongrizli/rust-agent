@@ -23,6 +23,7 @@ pub struct RedisDecoder {
     service: String,
     source: String,
     pending: HashMap<String, VecDeque<PendingCmd>>,
+    r_bufs: HashMap<String, Vec<u8>>,
 }
 
 impl RedisDecoder {
@@ -31,6 +32,7 @@ impl RedisDecoder {
             service,
             source,
             pending: HashMap::new(),
+            r_bufs: HashMap::new(),
         }
     }
 
@@ -118,9 +120,21 @@ impl RedisDecoder {
                 .get(&l.conn)
                 .is_some_and(|q| !q.is_empty());
             if !has_pending {
+                self.r_bufs.remove(&l.conn);
                 return;
             }
-            let replies = parse_resp_replies(&l.payload);
+            if self.r_bufs.len() >= MAX_CONNS && !self.r_bufs.contains_key(&l.conn) {
+                self.r_bufs.clear();
+            }
+            let rbuf = self.r_bufs.entry(l.conn.clone()).or_default();
+            rbuf.extend_from_slice(&l.payload);
+            let (replies, consumed) = parse_resp_replies(rbuf, l.payload.len() >= 3800);
+            if consumed > 0 {
+                rbuf.drain(..consumed);
+            }
+            if rbuf.len() > 65536 {
+                rbuf.clear();
+            }
             for err_code in replies {
                 let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front) else {
                     break;
@@ -247,21 +261,26 @@ fn parse_resp_commands(buf: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-/// Parses top-level RESP2/RESP3 replies, returning `None` for OK or `Some(err_code)` for `-ERR...`.
-fn parse_resp_replies(buf: &[u8]) -> Vec<Option<String>> {
+/// Parses top-level RESP2/RESP3 replies, returning `(replies, bytes_consumed)`.
+fn parse_resp_replies(buf: &[u8], truncated: bool) -> (Vec<Option<String>>, usize) {
     let mut out = vec![];
     let mut pos = 0;
     while pos < buf.len() {
-        let Some((next_pos, err)) = skip_resp_value(buf, pos, 0) else {
+        let Some((next_pos, err)) = skip_resp_value(buf, pos, 0, truncated) else {
             break;
         };
         out.push(err);
         pos = next_pos;
     }
-    out
+    (out, pos)
 }
 
-fn skip_resp_value(buf: &[u8], pos: usize, depth: usize) -> Option<(usize, Option<String>)> {
+fn skip_resp_value(
+    buf: &[u8],
+    pos: usize,
+    depth: usize,
+    truncated: bool,
+) -> Option<(usize, Option<String>)> {
     if pos >= buf.len() || depth > 8 {
         return None;
     }
@@ -281,8 +300,11 @@ fn skip_resp_value(buf: &[u8], pos: usize, depth: usize) -> Option<(usize, Optio
             }
             let end = (nl + 2).checked_add(len as usize)?.checked_add(2)?;
             if end > buf.len() {
-                // Truncated large bulk string: consume remaining captured bytes as 1 reply.
-                return Some((buf.len(), None));
+                if truncated {
+                    // Truncated large bulk string (>4KB capture cap): consume remaining bytes as 1 reply.
+                    return Some((buf.len(), None));
+                }
+                return None;
             }
             Some((end, None))
         }
@@ -293,7 +315,7 @@ fn skip_resp_value(buf: &[u8], pos: usize, depth: usize) -> Option<(usize, Optio
             }
             let mut cur = nl + 2;
             for _ in 0..cnt {
-                let (nxt, _) = skip_resp_value(buf, cur, depth + 1)?;
+                let (nxt, _) = skip_resp_value(buf, cur, depth + 1, truncated)?;
                 cur = nxt;
             }
             Some((cur, None))

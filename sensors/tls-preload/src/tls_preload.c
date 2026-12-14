@@ -49,6 +49,7 @@ static uint8_t mysql_fds[4096];
 static uint8_t kafka_fds[4096];
 static uint8_t amqp_fds[4096];
 static uint8_t pg_fds[4096];
+static uint8_t redis_fds[4096];
 static uint8_t http_hdr_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
@@ -793,11 +794,21 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && len < 4)
+    int is_redis = 0;
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && enable_redis) {
+        if (fd < 4096 && redis_fds[fd]) {
+            is_redis = 1;
+        } else if (len >= 4 && looks_like_redis_resp(dir, buf, len) && is_tcp_socket(fd)) {
+            if (fd < 4096)
+                redis_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && len < 4)
         return;
-    int is_redis = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
     int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
-    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && capture_plain_http
+    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && capture_plain_http
                        && dir == 'R' && fd < 4096 && http_hdr_fds[fd];
     int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
     if (is_http && dir == 'R' && fd < 4096) {
@@ -808,7 +819,7 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     }
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && !is_http)
         return;
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_tcp_socket(fd))
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_tcp_socket(fd))
         return;
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
@@ -826,6 +837,7 @@ int close(int fd)
         amqp_fds[fd] = 0;
         kafka_fds[fd] = 0;
         pg_fds[fd] = 0;
+        redis_fds[fd] = 0;
         http_hdr_fds[fd] = 0;
     }
     return real_close ? real_close(fd) : -1;
