@@ -222,6 +222,35 @@ impl PgDecoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
+        if l.dir == 'W' && l.payload.starts_with(b"PGPQ ") {
+            let text = String::from_utf8_lossy(&l.payload[5..]);
+            let mut parts = text.splitn(3, ' ');
+            let Some(dur_ns) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { return };
+            let Some(pq_status) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { return };
+            let raw_sql = parts.next().unwrap_or("");
+            let sql = sanitize_sql(raw_sql);
+            if sql.is_empty() {
+                return;
+            }
+            let (operation, table) = parse_sql_meta(&sql);
+            let pending = PendingQuery {
+                wall_ns: l.wall_ns.saturating_sub(dur_ns as u128),
+                ts: l.ts.saturating_sub(dur_ns),
+                sql,
+                operation,
+                table,
+                is_ping: false,
+                wait_for_ready: false,
+                error_code: None,
+                last_data_ts: None,
+                parent_ctx: l.parent_ctx.clone(),
+            };
+            let err_code = if pq_status >= 5 { Some("PGRES_FATAL_ERROR") } else { None };
+            let mut sp = self.build_span(pending, l.ts, err_code, None, next_id);
+            sp.attributes.insert("agent.db.driver".into(), json!("libpq"));
+            out.push(sp);
+            return;
+        }
         let frames = if l.dir == 'W' {
             if self.w_bufs.len() >= MAX_CONNS && !self.w_bufs.contains_key(&l.conn) {
                 self.w_bufs.clear();
@@ -862,5 +891,51 @@ mod tests {
         assert_eq!(pg.pending_count(), 0);
         assert_eq!(spans[1].name, "CREATE");
         assert_eq!(spans[1].duration_ns, 200);
+    }
+
+    #[test]
+    fn decodes_diesel_libpq_ffi_events_with_sanitization_and_parent_ctx() {
+        let mut pg = PgDecoder::new("diesel-svc".into(), "preload_ffi".into());
+        let mut next_id = |n: usize| "5".repeat(n * 2);
+        let mut spans = vec![];
+        let ctx = Some(("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(), "5555555555555555".into(), 1));
+
+        pg.process(
+            &Line {
+                dir: 'W',
+                ts: 100_000,
+                conn: "0x1".into(),
+                payload: b"PGPQ 25000 2 SELECT id FROM posts WHERE author = 'alice'".to_vec(),
+                wall_ns: 100_000,
+                parent_ctx: ctx.clone(),
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        pg.process(
+            &Line {
+                dir: 'W',
+                ts: 200_000,
+                conn: "0x1".into(),
+                payload: b"PGPQ 10000 7 INSERT INTO posts (title) VALUES ('dup')".to_vec(),
+                wall_ns: 200_000,
+                parent_ctx: ctx,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].name, "SELECT posts");
+        assert_eq!(spans[0].status, "UNSET");
+        assert_eq!(spans[0].duration_ns, 25000);
+        assert_eq!(spans[0].attributes["db.system"], "postgresql");
+        assert_eq!(spans[0].attributes["agent.db.driver"], "libpq");
+        assert_eq!(spans[0].parent_span_id.as_deref(), Some("5555555555555555"));
+        assert!(!spans[0].attributes["db.query.text"].as_str().unwrap().contains("alice"));
+
+        assert_eq!(spans[1].name, "INSERT posts");
+        assert_eq!(spans[1].status, "ERROR");
+        assert_eq!(spans[1].attributes["error.type"], "PGRES_FATAL_ERROR");
     }
 }

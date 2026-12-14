@@ -1107,6 +1107,156 @@ int sqlite3_exec(void *db, const char *sql, int (*cb)(void *, int, char **, char
     return rc;
 }
 
+/* ---------- 1d. Diesel / libpq C ABI interposition (Unix socket & static-TLS dedup) ---------- */
+#define PQ_SLOTS 128
+#define PQ_SQL_CAP 256
+
+struct pq_stmt_slot {
+    void *conn;
+    char name[64];
+    char sql[PQ_SQL_CAP];
+};
+
+static pthread_mutex_t pq_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct pq_stmt_slot pq_slots[PQ_SLOTS];
+
+typedef int (*pq_socket_fn)(const void *);
+typedef int (*pq_result_status_fn)(const void *);
+typedef void *(*pq_exec_fn)(void *, const char *);
+typedef void *(*pq_exec_params_fn)(void *, const char *, int, const unsigned int *, const char *const *, const int *, const int *, int);
+typedef void *(*pq_prepare_fn)(void *, const char *, const char *, int, const unsigned int *);
+typedef void *(*pq_exec_prepared_fn)(void *, const char *, int, const char *const *, const int *, const int *, int);
+
+static pq_socket_fn real_PQsocket;
+static pq_result_status_fn real_PQresultStatus;
+static pq_exec_fn real_PQexec;
+static pq_exec_params_fn real_PQexecParams;
+static pq_prepare_fn real_PQprepare;
+static pq_exec_prepared_fn real_PQexecPrepared;
+
+static int pq_already_captured_on_wire(void *conn)
+{
+    if (!conn)
+        return 0;
+    if (!real_PQsocket)
+        real_PQsocket = (pq_socket_fn)dlsym(RTLD_NEXT, "PQsocket");
+    if (!real_PQsocket)
+        return 0;
+    int sock = real_PQsocket(conn);
+    return (sock >= 0 && sock < 4096 && pg_fds[sock]) ? 1 : 0;
+}
+
+static void pq_emit_span(void *conn, uint64_t dur_ns, void *res, const char *sql)
+{
+    if (!enable_postgres || out_fd < 0 || !sql || !sql[0])
+        return;
+    if (pq_already_captured_on_wire(conn))
+        return;
+    if (!real_PQresultStatus)
+        real_PQresultStatus = (pq_result_status_fn)dlsym(RTLD_NEXT, "PQresultStatus");
+    int st = (res && real_PQresultStatus) ? real_PQresultStatus(res) : 7;
+    char clean[PQ_SQL_CAP];
+    size_t n = strnlen(sql, PQ_SQL_CAP - 1);
+    memcpy(clean, sql, n);
+    clean[n] = '\0';
+    for (size_t k = 0; k < n; k++) {
+        if (clean[k] == '\r' || clean[k] == '\n')
+            clean[k] = ' ';
+    }
+    char rec[PQ_SQL_CAP + 64];
+    int m = snprintf(rec, sizeof(rec), "PGPQ %llu %d %s",
+                     (unsigned long long)dur_ns, st, clean);
+    if (m > 0) {
+        size_t len = (size_t)m >= sizeof(rec) ? sizeof(rec) - 1 : (size_t)m;
+        emit_event('W', (const uint8_t *)rec, len, conn);
+    }
+}
+
+void *PQprepare(void *conn, const char *stmtName, const char *query, int nParams, const unsigned int *paramTypes)
+{
+    if (!real_PQprepare)
+        real_PQprepare = (pq_prepare_fn)dlsym(RTLD_NEXT, "PQprepare");
+    if (!real_PQprepare)
+        return NULL;
+    void *res = real_PQprepare(conn, stmtName, query, nParams, paramTypes);
+    if (enable_postgres && conn && stmtName && query && query[0]) {
+        pthread_mutex_lock(&pq_mu);
+        int slot = -1;
+        for (int i = 0; i < PQ_SLOTS; i++) {
+            if (pq_slots[i].conn == conn && strncmp(pq_slots[i].name, stmtName, sizeof(pq_slots[i].name) - 1) == 0) {
+                slot = i;
+                break;
+            }
+            if (slot < 0 && pq_slots[i].conn == NULL)
+                slot = i;
+        }
+        if (slot < 0)
+            slot = (int)(((uintptr_t)conn >> 4) & (PQ_SLOTS - 1));
+        pq_slots[slot].conn = conn;
+        snprintf(pq_slots[slot].name, sizeof(pq_slots[slot].name), "%s", stmtName);
+        snprintf(pq_slots[slot].sql, sizeof(pq_slots[slot].sql), "%s", query);
+        pthread_mutex_unlock(&pq_mu);
+    }
+    return res;
+}
+
+void *PQexec(void *conn, const char *query)
+{
+    if (!real_PQexec)
+        real_PQexec = (pq_exec_fn)dlsym(RTLD_NEXT, "PQexec");
+    if (!real_PQexec)
+        return NULL;
+    uint64_t t0 = enable_postgres ? now_mono_ns() : 0;
+    void *res = real_PQexec(conn, query);
+    if (enable_postgres) {
+        uint64_t t1 = now_mono_ns();
+        pq_emit_span(conn, t1 >= t0 ? t1 - t0 : 0, res, query);
+    }
+    return res;
+}
+
+void *PQexecParams(void *conn, const char *command, int nParams, const unsigned int *paramTypes,
+                   const char *const *paramValues, const int *paramLengths, const int *paramFormats, int resultFormat)
+{
+    if (!real_PQexecParams)
+        real_PQexecParams = (pq_exec_params_fn)dlsym(RTLD_NEXT, "PQexecParams");
+    if (!real_PQexecParams)
+        return NULL;
+    uint64_t t0 = enable_postgres ? now_mono_ns() : 0;
+    void *res = real_PQexecParams(conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat);
+    if (enable_postgres) {
+        uint64_t t1 = now_mono_ns();
+        pq_emit_span(conn, t1 >= t0 ? t1 - t0 : 0, res, command);
+    }
+    return res;
+}
+
+void *PQexecPrepared(void *conn, const char *stmtName, int nParams, const char *const *paramValues,
+                     const int *paramLengths, const int *paramFormats, int resultFormat)
+{
+    if (!real_PQexecPrepared)
+        real_PQexecPrepared = (pq_exec_prepared_fn)dlsym(RTLD_NEXT, "PQexecPrepared");
+    if (!real_PQexecPrepared)
+        return NULL;
+    uint64_t t0 = enable_postgres ? now_mono_ns() : 0;
+    void *res = real_PQexecPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat);
+    if (enable_postgres && conn && stmtName) {
+        uint64_t t1 = now_mono_ns();
+        char sql_copy[PQ_SQL_CAP] = {0};
+        pthread_mutex_lock(&pq_mu);
+        for (int i = 0; i < PQ_SLOTS; i++) {
+            if (pq_slots[i].conn == conn && strncmp(pq_slots[i].name, stmtName, sizeof(pq_slots[i].name) - 1) == 0) {
+                memcpy(sql_copy, pq_slots[i].sql, sizeof(sql_copy));
+                break;
+            }
+        }
+        pthread_mutex_unlock(&pq_mu);
+        if (sql_copy[0])
+            pq_emit_span(conn, t1 >= t0 ? t1 - t0 : 0, res, sql_copy);
+    }
+    return res;
+}
+
 typedef int (*close_fn)(int);
 static close_fn real_close;
 
