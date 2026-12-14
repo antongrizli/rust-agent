@@ -508,14 +508,24 @@ fn main() -> ExitCode {
                 let mut count = 0usize;
                 let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();
+                let mut clock_anchor: Option<(u64, u128)> = None;
+                let mut map_wall_ns = |mono_ts: u64| -> u128 {
+                    let (m0, w0) = *clock_anchor.get_or_insert_with(|| (mono_ts, now_ns()));
+                    if mono_ts >= m0 {
+                        w0.saturating_add((mono_ts - m0) as u128)
+                    } else {
+                        w0.saturating_sub((m0 - mono_ts) as u128)
+                    }
+                };
                 loop {
                     let first = match r.fill_buf() {
                         Ok([]) | Err(_) => break,
                         Ok(buf) => buf[0],
                     };
                     let spans = if first == 0x1e {
-                        match stream::read_tls1_frame(&mut r, now_ns()) {
-                            Ok(Some(parsed)) => {
+                        match stream::read_tls1_frame(&mut r, 0) {
+                            Ok(Some(mut parsed)) => {
+                                parsed.wall_ns = map_wall_ns(parsed.ts);
                                 count += 1;
                                 dec.push_parsed_line(parsed)
                             }

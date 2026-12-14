@@ -93,6 +93,14 @@ for srv in order_srvs:
     rd_ops = sorted(s["name"] for s in children if s["attributes"].get("db.system") == "redis")
     assert pg_ops == ["INSERT orders", "SELECT orders"], (srv["attributes"]["url.path"], pg_ops)
     assert rd_ops == ["GET", "SET"], (srv["attributes"]["url.path"], rd_ops)
+    srv_start = srv["start_unix_ns"]
+    srv_end = srv_start + srv["duration_ns"]
+    for ch in children:
+        ch_start = ch["start_unix_ns"]
+        ch_end = ch_start + ch["duration_ns"]
+        assert srv_start <= ch_start and ch_end <= srv_end, (
+            f"child {ch['name']} [{ch_start}..{ch_end}] outside parent {srv['name']} [{srv_start}..{srv_end}]"
+        )
 print("REAL_DB_E2E_ZERO_CODE_CORRELATION_OK")
 PY
 echo "==> Done! Jaeger v2 UI is live at http://localhost:16686 (service: orders-api-real)"
