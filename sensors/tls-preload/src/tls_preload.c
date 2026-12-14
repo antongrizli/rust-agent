@@ -40,6 +40,7 @@ static int enable_mysql = 1;
 static int enable_nats = 1;
 static int enable_kafka = 1;
 static int enable_rabbitmq = 1;
+static int enable_mongodb = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -48,6 +49,7 @@ static uint8_t h2c_fds[4096];
 static uint8_t mysql_fds[4096];
 static uint8_t kafka_fds[4096];
 static uint8_t amqp_fds[4096];
+static uint8_t mongodb_fds[4096];
 static uint8_t pg_fds[4096];
 static uint8_t redis_fds[4096];
 static uint8_t http_hdr_fds[4096];
@@ -562,6 +564,19 @@ int SSL_read_ex(void *ssl, void *buf, size_t num, size_t *readbytes)
 }
 
 /* ---------- 1b. Plaintext TCP capture (PostgreSQL v3 + optional HTTP) & W3C injection ---------- */
+static int looks_like_mongodb_op_msg(const uint8_t *buf, size_t len)
+{
+    if (len < 26)
+        return 0;
+    uint32_t mlen = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8)
+                  | ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+    uint32_t op   = (uint32_t)buf[12] | ((uint32_t)buf[13] << 8)
+                  | ((uint32_t)buf[14] << 16) | ((uint32_t)buf[15] << 24);
+    if (op != 2013u || mlen < 26u || mlen > 16u * 1024u * 1024u)
+        return 0;
+    return buf[20] == 0x00;
+}
+
 static int looks_like_pg_v3(const uint8_t *buf, size_t len)
 {
     if (len < 5)
@@ -783,8 +798,18 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
+    int is_mongo = 0;
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && enable_mongodb && fd < 4096) {
+        if (mongodb_fds[fd]) {
+            is_mongo = 1;
+        } else if (dir == 'W' && looks_like_mongodb_op_msg(buf, len) && is_tcp_socket(fd)) {
+            mongodb_fds[fd] = 1;
+            emit_event(dir, buf, len, plain_fd_key(fd));
+            return;
+        }
+    }
     int is_pg = 0;
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && enable_postgres) {
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && enable_postgres) {
         if (fd < 4096 && pg_fds[fd]) {
             is_pg = 1;
         } else if (looks_like_pg_v3(buf, len) && is_tcp_socket(fd)) {
@@ -795,7 +820,7 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
         }
     }
     int is_redis = 0;
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && enable_redis) {
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && enable_redis) {
         if (fd < 4096 && redis_fds[fd]) {
             is_redis = 1;
         } else if (len >= 4 && looks_like_redis_resp(dir, buf, len) && is_tcp_socket(fd)) {
@@ -805,21 +830,21 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && len < 4)
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && !is_redis && len < 4)
         return;
-    int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
-    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && capture_plain_http
+    int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
+    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && !is_redis && capture_plain_http
                        && dir == 'R' && fd < 4096 && http_hdr_fds[fd];
-    int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
+    int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
     if (is_http && dir == 'R' && fd < 4096) {
         if (is_http1_request(buf, len) && !memmem(buf, len, "\r\n\r\n", 4))
             http_hdr_fds[fd] = 1;
         else if (is_http_cont && memmem(buf, len, "\r\n\r\n", 4))
             http_hdr_fds[fd] = 0;
     }
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_nats && !is_http)
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && !is_redis && !is_nats && !is_http)
         return;
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && !is_tcp_socket(fd))
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_pg && !is_redis && !is_tcp_socket(fd))
         return;
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
@@ -835,6 +860,7 @@ int close(int fd)
         h2c_fds[fd] = 0;
         mysql_fds[fd] = 0;
         amqp_fds[fd] = 0;
+        mongodb_fds[fd] = 0;
         kafka_fds[fd] = 0;
         pg_fds[fd] = 0;
         redis_fds[fd] = 0;
@@ -1453,6 +1479,9 @@ static void agent_tls_preload_init(void)
     const char *d_pg = getenv("RUST_AGENT_DISABLE_POSTGRES");
     if (d_pg && d_pg[0] == '1')
         enable_postgres = 0;
+    const char *d_mongo = getenv("RUST_AGENT_DISABLE_MONGODB");
+    if (d_mongo && d_mongo[0] == '1')
+        enable_mongodb = 0;
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;

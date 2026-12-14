@@ -32,6 +32,7 @@ pub struct SensorsConfig {
     pub nats: bool,
     pub kafka: bool,
     pub rabbitmq: bool,
+    pub mongodb: bool,
     pub grpc: bool,
     pub tokio_corr: String,
     pub tower_events: bool,
@@ -57,6 +58,7 @@ impl Default for SensorsConfig {
             nats: true,
             kafka: true,
             rabbitmq: true,
+            mongodb: true,
             grpc: true,
             tokio_corr: "auto".into(),
             tower_events: true,
@@ -254,6 +256,7 @@ impl AgentConfig {
             if let Some(v) = s.get("nats").and_then(Value::as_bool) { self.sensors.nats = v; }
             if let Some(v) = s.get("kafka").and_then(Value::as_bool) { self.sensors.kafka = v; }
             if let Some(v) = s.get("rabbitmq").and_then(Value::as_bool) { self.sensors.rabbitmq = v; }
+            if let Some(v) = s.get("mongodb").and_then(Value::as_bool) { self.sensors.mongodb = v; }
             if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
             if let Some(v) = s.get("tokio_corr").and_then(Value::as_str)
                 && matches!(v, "auto" | "on" | "off")
