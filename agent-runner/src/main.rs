@@ -1,8 +1,10 @@
+mod config;
 mod http1;
 mod http2;
 mod strategy;
 mod stream;
 
+use config::{AgentConfig, ExporterKind};
 use serde_json::{Value, json};
 use span_export::{
     BatchConfig, BatchProcessor, JsonOneAgentSink, JsonlExporter, MetricSnapshot, OneAgentExporter,
@@ -21,78 +23,90 @@ use std::{
 use strategy::{Facts, Mode, Strategy, select};
 use stream::LiveDecoder;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExporterKind {
-    Jsonl,
-    Otlp,
-    OneAgent,
-}
-
 struct Opts {
     server: bool,
-    service: String,
-    spans_out: String,
+    config_path: Option<PathBuf>,
     meta_out: Option<String>,
-    mode: Mode,
-    exporter: ExporterKind,
-    otlp_endpoint: String,
-    otlp_metrics_endpoint: Option<String>,
-    batch_size: usize,
-    flush_ms: u64,
-    shutdown_ms: u64,
-    inject_w3c: bool,
+    cfg: AgentConfig,
     cmd: Vec<String>,
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
+        "usage: rust-agent-run [--config FILE] [--role server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
-         \x20      [--batch-size N] [--flush-ms MS] [--shutdown-ms MS] [--inject-w3c] -- <binary> [args...]"
+         \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS] [--inject-w3c] -- <binary> [args...]"
     );
     ExitCode::from(2)
 }
 
-fn parse() -> Option<Opts> {
-    let mut o = Opts {
-        server: true,
-        service: "unknown_service".into(),
-        spans_out: "rust-agent-spans.jsonl".into(),
-        meta_out: None,
-        mode: Mode::Auto,
-        exporter: ExporterKind::Jsonl,
-        otlp_endpoint: "http://127.0.0.1:4318/v1/traces".into(),
-        otlp_metrics_endpoint: None,
-        batch_size: 32,
-        flush_ms: 200,
-        shutdown_ms: 2000,
-        inject_w3c: false,
-        cmd: vec![],
-    };
+fn parse() -> Result<Opts, String> {
+    let mut server = true;
+    let mut config_path: Option<PathBuf> = None;
+    let mut meta_out: Option<String> = None;
+    let mut cli_service: Option<String> = None;
+    let mut cli_spans_out: Option<String> = None;
+    let mut cli_mode: Option<Mode> = None;
+    let mut cli_exporter: Option<ExporterKind> = None;
+    let mut cli_otlp_ep: Option<String> = None;
+    let mut cli_otlp_metrics_ep: Option<String> = None;
+    let mut cli_batch_size: Option<usize> = None;
+    let mut cli_flush_ms: Option<u64> = None;
+    let mut cli_shutdown_ms: Option<u64> = None;
+    let mut cli_inject_w3c = false;
+    let mut cmd = vec![];
+
     let mut a = env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
-            "--role" => o.server = match a.next()?.as_str() { "server" => true, "client" => false, _ => return None },
-            "--service" => o.service = a.next()?,
-            "--spans-out" => o.spans_out = a.next()?,
-            "--meta-out" => o.meta_out = Some(a.next()?),
-            "--mode" => o.mode = match a.next()?.as_str() {
-                "auto" => Mode::Auto, "preload" => Mode::Preload, "tower" => Mode::Tower, "ebpf" => Mode::Ebpf, _ => return None
+            "--config" => config_path = Some(PathBuf::from(a.next().ok_or("missing --config value")?)),
+            "--role" => server = match a.next().ok_or("missing --role value")?.as_str() {
+                "server" => true, "client" => false, v => return Err(format!("invalid --role: {v}")),
             },
-            "--exporter" => o.exporter = match a.next()?.as_str() {
-                "jsonl" => ExporterKind::Jsonl, "otlp" => ExporterKind::Otlp, "oneagent" => ExporterKind::OneAgent, _ => return None
-            },
-            "--otlp-endpoint" => o.otlp_endpoint = a.next()?,
-            "--otlp-metrics-endpoint" => o.otlp_metrics_endpoint = Some(a.next()?),
-            "--batch-size" => o.batch_size = a.next()?.parse().ok()?,
-            "--flush-ms" => o.flush_ms = a.next()?.parse().ok()?,
-            "--shutdown-ms" => o.shutdown_ms = a.next()?.parse().ok()?,
-            "--inject-w3c" => o.inject_w3c = true,
-            "--" => { o.cmd = a.collect(); break; }
-            _ => return None,
+            "--service" => cli_service = Some(a.next().ok_or("missing --service value")?),
+            "--spans-out" => cli_spans_out = Some(a.next().ok_or("missing --spans-out value")?),
+            "--meta-out" => meta_out = Some(a.next().ok_or("missing --meta-out value")?),
+            "--mode" => cli_mode = Some(match a.next().ok_or("missing --mode value")?.as_str() {
+                "auto" => Mode::Auto, "preload" => Mode::Preload, "tower" => Mode::Tower, "ebpf" => Mode::Ebpf,
+                v => return Err(format!("invalid --mode: {v}")),
+            }),
+            "--exporter" => cli_exporter = Some(match a.next().ok_or("missing --exporter value")?.as_str() {
+                "jsonl" => ExporterKind::Jsonl, "otlp" => ExporterKind::Otlp, "oneagent" => ExporterKind::OneAgent,
+                v => return Err(format!("invalid --exporter: {v}")),
+            }),
+            "--otlp-endpoint" => cli_otlp_ep = Some(a.next().ok_or("missing --otlp-endpoint value")?),
+            "--otlp-metrics-endpoint" => cli_otlp_metrics_ep = Some(a.next().ok_or("missing --otlp-metrics-endpoint value")?),
+            "--batch-size" => cli_batch_size = Some(a.next().ok_or("missing --batch-size")?.parse().map_err(|_| "invalid --batch-size")?),
+            "--flush-ms" => cli_flush_ms = Some(a.next().ok_or("missing --flush-ms")?.parse().map_err(|_| "invalid --flush-ms")?),
+            "--shutdown-ms" => cli_shutdown_ms = Some(a.next().ok_or("missing --shutdown-ms")?.parse().map_err(|_| "invalid --shutdown-ms")?),
+            "--inject-w3c" => cli_inject_w3c = true,
+            "--" => { cmd = a.collect(); break; }
+            other => return Err(format!("unknown option: {other}")),
         }
     }
-    (!o.cmd.is_empty()).then_some(o)
+    if cmd.is_empty() {
+        return Err(String::new());
+    }
+
+    // Precedence: defaults < config file < standard OTEL_* env vars < explicit CLI flags < auto-detect fallback.
+    let mut cfg = AgentConfig::default();
+    if let Some(p) = AgentConfig::discover_config_path(config_path.as_deref()) {
+        cfg.apply_file(&p)?;
+    }
+    cfg.apply_env(|k| env::var(k).ok());
+    if let Some(v) = cli_service { cfg.service_name = Some(v); }
+    if let Some(v) = cli_spans_out { cfg.jsonl_path = v; }
+    if let Some(v) = cli_mode { cfg.sensors.mode = v; }
+    if let Some(v) = cli_exporter { cfg.exporter = v; }
+    if let Some(v) = cli_otlp_ep { cfg.otlp.traces_endpoint = v; }
+    if let Some(v) = cli_otlp_metrics_ep { cfg.otlp.metrics_endpoint = Some(v); }
+    if let Some(v) = cli_batch_size { cfg.batch_size = v; }
+    if let Some(v) = cli_flush_ms { cfg.flush_ms = v; }
+    if let Some(v) = cli_shutdown_ms { cfg.shutdown_ms = v; }
+    if cli_inject_w3c { cfg.sensors.traceparent_inject = true; }
+    cfg.apply_app_autodetect(&cmd[0]);
+
+    Ok(Opts { server, config_path, meta_out, cfg, cmd })
 }
 
 fn sig_name(sig: i32) -> &'static str {
@@ -142,17 +156,40 @@ fn wait_stopped(pid: u32) -> bool {
     false
 }
 
-fn build_exporter(o: &Opts) -> Result<Box<dyn SpanExporter>, String> {
-    match o.exporter {
-        ExporterKind::Jsonl => JsonlExporter::open(&o.spans_out)
+fn build_exporter(cfg: &AgentConfig) -> Result<Box<dyn SpanExporter>, String> {
+    match cfg.exporter {
+        ExporterKind::Jsonl => JsonlExporter::open(&cfg.jsonl_path)
             .map(|e| Box::new(e) as Box<dyn SpanExporter>)
-            .map_err(|e| format!("{}: {e}", o.spans_out)),
-        ExporterKind::Otlp => OtlpHttpExporter::from_endpoint(&o.otlp_endpoint, vec![])
-            .map(|e| Box::new(e) as Box<dyn SpanExporter>),
-        ExporterKind::OneAgent => JsonOneAgentSink::open(&o.spans_out)
+            .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
+        ExporterKind::Otlp => {
+            let mut exp = OtlpHttpExporter::from_endpoint(&cfg.otlp.traces_endpoint, cfg.otlp.traces_headers.clone())?
+                .with_timeout(Duration::from_millis(cfg.otlp.timeout_ms))
+                .with_resource_attributes(cfg.resource_attributes.clone());
+            if let Some(ca) = &cfg.otlp.traces_certificate {
+                exp = exp.with_ca_file(ca)?;
+            }
+            Ok(Box::new(exp) as Box<dyn SpanExporter>)
+        }
+        ExporterKind::OneAgent => JsonOneAgentSink::open(&cfg.jsonl_path)
             .map(|s| Box::new(OneAgentExporter::new(s)) as Box<dyn SpanExporter>)
-            .map_err(|e| format!("{}: {e}", o.spans_out)),
+            .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
     }
+}
+
+fn build_metrics_exporter(cfg: &AgentConfig) -> Option<OtlpMetricsExporter> {
+    if !cfg.sensors.metrics {
+        return None;
+    }
+    let ep = cfg.otlp.metrics_endpoint.as_deref()?;
+    let mut exp = OtlpMetricsExporter::from_endpoint(ep)
+        .ok()?
+        .with_headers(cfg.otlp.metrics_headers.clone())
+        .with_timeout(Duration::from_millis(cfg.otlp.timeout_ms))
+        .with_resource_attributes(cfg.resource_attributes.clone());
+    if let Some(ca) = &cfg.otlp.metrics_certificate {
+        exp = exp.with_ca_file(ca).ok()?;
+    }
+    Some(exp)
 }
 
 struct LiveProbe {
@@ -234,7 +271,18 @@ fn stop_live_probe(mut p: LiveProbe) -> (usize, Vec<String>) {
 }
 
 fn main() -> ExitCode {
-    let Some(o) = parse() else { return usage() };
+    let o = match parse() {
+        Ok(o) => o,
+        Err(msg) => {
+            if !msg.is_empty() {
+                eprintln!("rust-agent-run: {msg}");
+            }
+            return usage();
+        }
+    };
+    let _ = &o.config_path;
+    let svc_name = o.cfg.resolved_service_name();
+    let sensors = &o.cfg.sensors;
     let bin_dir = env::var_os("RUST_AGENT_BIN_DIR").map(PathBuf::from)
         .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf)).unwrap_or_default();
     let tool = |n: &str| bin_dir.join(n);
@@ -268,10 +316,11 @@ fn main() -> ExitCode {
     let ring_obj = tool("ring_uprobe.bpf.o");
     let facts = Facts {
         pt_interp: elf["has_pt_interp"].as_bool().unwrap_or(false),
-        libc_io: elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
-        libssl: libssl_name.is_some(),
-        rustls_ring: has_any_ring_sig,
-        tower_markers: marker("tower_http::trace::on_response"),
+        libc_io: (sensors.http_plain || sensors.metrics)
+            && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        libssl: sensors.tls_openssl && libssl_name.is_some(),
+        rustls_ring: sensors.tls_rustls && has_any_ring_sig,
+        tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
         tls_preload_lib: tls_preload_lib.exists(),
@@ -279,17 +328,17 @@ fn main() -> ExitCode {
         bpftrace: in_path("bpftrace"),
         ring_uprobe: ring_bin.exists() && ring_obj.exists(),
     };
-    let strategies = select(&facts, o.mode);
-    let exporter = match build_exporter(&o) {
+    let strategies = select(&facts, sensors.mode);
+    let exporter = match build_exporter(&o.cfg) {
         Ok(e) => e,
         Err(e) => { eprintln!("rust-agent-run: exporter: {e}"); return ExitCode::from(1); }
     };
     let batcher = Arc::new(BatchProcessor::start(
         exporter,
         BatchConfig {
-            max_batch_size: o.batch_size,
-            flush_interval: Duration::from_millis(o.flush_ms),
-            max_queue_size: 2048,
+            max_batch_size: o.cfg.batch_size,
+            flush_interval: Duration::from_millis(o.cfg.flush_ms),
+            max_queue_size: o.cfg.max_queue_size,
         },
     ));
 
@@ -321,18 +370,32 @@ fn main() -> ExitCode {
         {
             preload_libs.push(tls_preload_lib.display().to_string());
             cmd.env("RUST_AGENT_TLS_EVENTS", &fifo_path);
-            if o.inject_w3c {
+            if sensors.traceparent_inject {
                 cmd.env("RUST_AGENT_INJECT_W3C", "1");
             }
+            if !sensors.tls_rustls {
+                cmd.env("RUST_AGENT_DISABLE_RUSTLS", "1");
+            }
+            if !sensors.tls_openssl {
+                cmd.env("RUST_AGENT_DISABLE_OPENSSL", "1");
+            }
+            if !sensors.http_plain {
+                cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
+            }
+            if !sensors.crash_flush {
+                cmd.env("RUST_AGENT_DISABLE_CRASH_HANDLER", "1");
+            }
             let b_tls = batcher.clone();
-            let (srv_role, svc, is_rustls) = (o.server, o.service.clone(), !facts.libssl);
+            let (srv_role, svc, is_rustls) = (o.server, svc_name.clone(), !facts.libssl);
+            let (s_srv, s_cli, s_tp) = (sensors.http_server, sensors.http_client, sensors.traceparent_extract);
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new(
                     srv_role,
                     svc,
                     if is_rustls { "preload_rustls_trampoline" } else { "preload_ssl_interpose" }.into(),
                     is_rustls,
-                );
+                )
+                .with_sensors(s_srv, s_cli, s_tp);
                 let mut count = 0usize;
                 let mut r = BufReader::new(rw_read);
                 let mut line = String::new();
@@ -362,15 +425,19 @@ fn main() -> ExitCode {
         }
     }
         if has(Strategy::Preload) {
-            let cfg = tmp.join("agent.json");
-            let interval = if o.otlp_metrics_endpoint.is_some() { 1000 } else { 10000 };
-            let conf = json!({"enabled": true, "service_name": o.service,
-                "sensors": {"http_server": o.server, "http_client": !o.server, "tls": true},
+            let cfg_file = tmp.join("agent.json");
+            let interval = if sensors.metrics && o.cfg.otlp.metrics_endpoint.is_some() { 1000 } else { 10000 };
+            let conf = json!({"enabled": true, "service_name": svc_name,
+                "sensors": {
+                    "http_server": sensors.http_server && o.server,
+                    "http_client": sensors.http_client && !o.server,
+                    "tls": sensors.tls_openssl || sensors.tls_rustls
+                },
                 "runtime": {"metrics_interval_ms": interval, "shutdown_ms": 500}});
-            let _ = fs::write(&cfg, conf.to_string());
+            let _ = fs::write(&cfg_file, conf.to_string());
             let lib = if facts.libssl && openssl_lib.exists() { &openssl_lib } else { &preload_lib };
             preload_libs.push(lib.display().to_string());
-            cmd.env("RUST_AGENT_CONFIG", &cfg);
+            cmd.env("RUST_AGENT_CONFIG", &cfg_file);
         }
         if !preload_libs.is_empty() {
             if let Some(old) = env::var_os("LD_PRELOAD").filter(|s| !s.is_empty()) {
@@ -388,7 +455,7 @@ fn main() -> ExitCode {
         let mut tower = None;
         if has(Strategy::Tower) {
             let role = if o.server { "https-server" } else { "https-client" };
-            tower = Command::new(tool("tower-events")).args([role, &o.service])
+            tower = Command::new(tool("tower-events")).args([role, &svc_name])
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok();
         }
         let mut tower_in = tower.as_mut().and_then(|t| t.stdin.take());
@@ -402,11 +469,8 @@ fn main() -> ExitCode {
             }
         }));
         let b_tee = batcher.clone();
-        let metrics_exp = o
-            .otlp_metrics_endpoint
-            .as_deref()
-            .and_then(|u| OtlpMetricsExporter::from_endpoint(u).ok());
-        let tee_svc = o.service.clone();
+        let metrics_exp = build_metrics_exporter(&o.cfg);
+        let tee_svc = svc_name.clone();
         let tee_start = now_ns() as u64;
         let err = child.stderr.take().unwrap();
         let tee = thread::spawn(move || {
@@ -443,7 +507,8 @@ fn main() -> ExitCode {
             notes.push("child_not_stopped_before_attach".into());
         } else if has(Strategy::EbpfOpenssl) {
             let lib = libssl_name.as_deref().and_then(find_lib);
-            let dec = LiveDecoder::new(o.server, o.service.clone(), "ebpf_ssl_uprobe".into(), false);
+            let dec = LiveDecoder::new(o.server, svc_name.clone(), "ebpf_ssl_uprobe".into(), false)
+                .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract);
             match lib {
                 Some(l) if facts.ring_uprobe => {
                     if let Ok(c) = Command::new(&ring_bin)
@@ -474,7 +539,8 @@ fn main() -> ExitCode {
             }
         } else if has(Strategy::EbpfRustls) {
             if let (Some(e), Some(d), Some(g)) = (enc_off, dec_off, gmult_off) {
-                let dec = LiveDecoder::new(o.server, o.service.clone(), "ebpf_rustls_ring_uprobe".into(), true);
+                let dec = LiveDecoder::new(o.server, svc_name.clone(), "ebpf_rustls_ring_uprobe".into(), true)
+                    .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract);
                 if let Ok(c) = Command::new(&ring_bin)
                     .arg(&ring_obj)
                     .arg(pid.to_string())
@@ -546,18 +612,27 @@ fn main() -> ExitCode {
     if let Some(r) = tower_reader { let _ = r.join(); }
 
     let stats = match Arc::try_unwrap(batcher) {
-        Ok(b) => b.shutdown_with_timeout(Duration::from_millis(o.shutdown_ms)),
+        Ok(b) => b.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms)),
         Err(arc) => arc.stats(),
     };
-    let total = if o.exporter == ExporterKind::Jsonl || o.exporter == ExporterKind::OneAgent {
-        fs::read_to_string(&o.spans_out).map_or(0, |s| s.lines().count())
+    let total = if o.cfg.exporter == ExporterKind::Jsonl || o.cfg.exporter == ExporterKind::OneAgent {
+        fs::read_to_string(&o.cfg.jsonl_path).map_or(0, |s| s.lines().count())
     } else {
         stats.exported as usize
     };
     let mut limitations = vec!["in_process_server_to_client_async_correlation"];
     if strategies.is_empty() { limitations.push("no_sensor_available"); }
     let meta = json!({
-        "agent_runner": true, "binary": target, "role": if o.server {"server"} else {"client"},
+        "agent_runner": true, "binary": target, "service": svc_name,
+        "config_source": o.cfg.config_source,
+        "role": if o.server {"server"} else {"client"},
+        "sensors": {
+            "http_server": sensors.http_server, "http_client": sensors.http_client,
+            "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
+            "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
+            "http_plain": sensors.http_plain, "tower_events": sensors.tower_events,
+            "metrics": sensors.metrics, "crash_flush": sensors.crash_flush
+        },
         "strategies": strategies.iter().map(|s| s.name()).collect::<Vec<_>>(),
         "facts": {"pt_interp": facts.pt_interp, "libc_io": facts.libc_io, "libssl": facts.libssl,
             "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers,

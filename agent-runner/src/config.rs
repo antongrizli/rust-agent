@@ -1,0 +1,419 @@
+//! Agent configuration: JSON config file + standard OpenTelemetry OTEL_* env vars + auto-detection.
+//! Precedence: defaults < config file < OTEL_* env vars < explicit CLI flags.
+use crate::strategy::Mode;
+use serde_json::Value;
+use span_export::{parse_otel_headers, parse_otel_resource_attributes};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExporterKind {
+    Jsonl,
+    Otlp,
+    OneAgent,
+}
+
+#[derive(Clone, Debug)]
+pub struct SensorsConfig {
+    pub mode: Mode,
+    pub http_server: bool,
+    pub http_client: bool,
+    pub traceparent_extract: bool,
+    pub traceparent_inject: bool,
+    pub tls_rustls: bool,
+    pub tls_openssl: bool,
+    pub http_plain: bool,
+    pub tower_events: bool,
+    pub metrics: bool,
+    pub crash_flush: bool,
+}
+
+impl Default for SensorsConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Auto,
+            http_server: true,
+            http_client: true,
+            traceparent_extract: true,
+            traceparent_inject: false,
+            tls_rustls: true,
+            tls_openssl: true,
+            http_plain: true,
+            tower_events: true,
+            metrics: true,
+            crash_flush: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OtlpSettings {
+    pub traces_endpoint: String,
+    pub metrics_endpoint: Option<String>,
+    pub traces_headers: Vec<(String, String)>,
+    pub metrics_headers: Vec<(String, String)>,
+    pub traces_certificate: Option<PathBuf>,
+    pub metrics_certificate: Option<PathBuf>,
+    pub timeout_ms: u64,
+}
+
+impl Default for OtlpSettings {
+    fn default() -> Self {
+        Self {
+            traces_endpoint: "http://127.0.0.1:4318/v1/traces".into(),
+            metrics_endpoint: None,
+            traces_headers: Vec::new(),
+            metrics_headers: Vec::new(),
+            traces_certificate: None,
+            metrics_certificate: None,
+            timeout_ms: 3000,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub service_name: Option<String>,
+    pub resource_attributes: BTreeMap<String, String>,
+    pub exporter: ExporterKind,
+    pub jsonl_path: String,
+    pub otlp: OtlpSettings,
+    pub batch_size: usize,
+    pub flush_ms: u64,
+    pub max_queue_size: usize,
+    pub shutdown_ms: u64,
+    pub sensors: SensorsConfig,
+    pub config_source: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            service_name: None,
+            resource_attributes: BTreeMap::new(),
+            exporter: ExporterKind::Jsonl,
+            jsonl_path: "rust-agent-spans.jsonl".into(),
+            otlp: OtlpSettings::default(),
+            batch_size: 32,
+            flush_ms: 200,
+            max_queue_size: 2048,
+            shutdown_ms: 2000,
+            sensors: SensorsConfig::default(),
+            config_source: None,
+        }
+    }
+}
+
+fn append_signal_path(base: &str, signal_path: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with(signal_path) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}{signal_path}")
+    }
+}
+
+fn parse_exporter_kind(s: &str) -> Option<ExporterKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "jsonl" => Some(ExporterKind::Jsonl),
+        "otlp" | "otlp_http" | "otlp/http" => Some(ExporterKind::Otlp),
+        "oneagent" => Some(ExporterKind::OneAgent),
+        _ => None,
+    }
+}
+
+fn parse_mode(s: &str) -> Option<Mode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(Mode::Auto),
+        "preload" => Some(Mode::Preload),
+        "tower" => Some(Mode::Tower),
+        "ebpf" => Some(Mode::Ebpf),
+        _ => None,
+    }
+}
+
+impl AgentConfig {
+    /// Auto-discovers config file path: explicit `--config` > `RUST_AGENT_CONFIG` > `./rust-agent.json` > `/etc/rust-agent/config.json`.
+    pub fn discover_config_path(cli_path: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = cli_path {
+            return Some(p.to_path_buf());
+        }
+        if let Ok(p) = env::var("RUST_AGENT_CONFIG")
+            && !p.is_empty()
+        {
+            return Some(PathBuf::from(p));
+        }
+        for candidate in [Path::new("rust-agent.json"), Path::new("/etc/rust-agent/config.json")] {
+            if candidate.is_file() {
+                return Some(candidate.to_path_buf());
+            }
+        }
+        None
+    }
+
+    pub fn apply_json_str(&mut self, raw: &str, source: &str) -> Result<(), String> {
+        let root: Value = serde_json::from_str(raw).map_err(|e| format!("parse {source}: {e}"))?;
+        if !root.is_object() {
+            return Err(format!("parse {source}: root must be a JSON object"));
+        }
+        self.config_source = Some(source.to_owned());
+
+        if let Some(svc) = root.get("service").and_then(Value::as_object) {
+            if let Some(n) = svc.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                self.service_name = Some(n.to_owned());
+            }
+            if let Some(attrs) = svc.get("resource_attributes").and_then(Value::as_object) {
+                for (k, v) in attrs {
+                    if let Some(s) = v.as_str() {
+                        self.resource_attributes.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(exp) = root.get("exporter").and_then(Value::as_object) {
+            if let Some(k) = exp.get("kind").and_then(Value::as_str) {
+                self.exporter = parse_exporter_kind(k).ok_or_else(|| format!("unknown exporter kind: {k}"))?;
+            }
+            if let Some(p) = exp.get("jsonl_path").and_then(Value::as_str) {
+                self.jsonl_path = p.to_owned();
+            }
+            if let Some(otlp) = exp.get("otlp").and_then(Value::as_object) {
+                if let Some(base) = otlp.get("endpoint").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.otlp.traces_endpoint = append_signal_path(base, "/v1/traces");
+                    if self.otlp.metrics_endpoint.is_none() {
+                        self.otlp.metrics_endpoint = Some(append_signal_path(base, "/v1/metrics"));
+                    }
+                }
+                if let Some(t) = otlp.get("traces_endpoint").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.otlp.traces_endpoint = t.to_owned();
+                }
+                if let Some(m) = otlp.get("metrics_endpoint").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.otlp.metrics_endpoint = Some(m.to_owned());
+                }
+                if let Some(hdrs) = otlp.get("headers").and_then(Value::as_object) {
+                    for (k, v) in hdrs {
+                        if let Some(s) = v.as_str() {
+                            self.otlp.traces_headers.push((k.clone(), s.to_owned()));
+                            self.otlp.metrics_headers.push((k.clone(), s.to_owned()));
+                        }
+                    }
+                }
+                if let Some(cert) = otlp.get("certificate").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let p = PathBuf::from(cert);
+                    self.otlp.traces_certificate = Some(p.clone());
+                    self.otlp.metrics_certificate = Some(p);
+                }
+                if let Some(ms) = otlp.get("timeout_ms").and_then(Value::as_u64) {
+                    self.otlp.timeout_ms = ms;
+                }
+            }
+            if let Some(b) = exp.get("batch").and_then(Value::as_object) {
+                if let Some(v) = b.get("max_batch_size").and_then(Value::as_u64) { self.batch_size = v as usize; }
+                if let Some(v) = b.get("flush_interval_ms").and_then(Value::as_u64) { self.flush_ms = v; }
+                if let Some(v) = b.get("max_queue_size").and_then(Value::as_u64) { self.max_queue_size = v as usize; }
+                if let Some(v) = b.get("shutdown_timeout_ms").and_then(Value::as_u64) { self.shutdown_ms = v; }
+            }
+        }
+        if let Some(s) = root.get("sensors").and_then(Value::as_object) {
+            if let Some(m) = s.get("mode").and_then(Value::as_str) {
+                self.sensors.mode = parse_mode(m).ok_or_else(|| format!("unknown sensors.mode: {m}"))?;
+            }
+            if let Some(v) = s.get("http_server").and_then(Value::as_bool) { self.sensors.http_server = v; }
+            if let Some(v) = s.get("http_client").and_then(Value::as_bool) { self.sensors.http_client = v; }
+            if let Some(v) = s.get("traceparent_extract").and_then(Value::as_bool) { self.sensors.traceparent_extract = v; }
+            if let Some(v) = s.get("traceparent_inject").and_then(Value::as_bool) { self.sensors.traceparent_inject = v; }
+            if let Some(v) = s.get("tls_rustls").and_then(Value::as_bool) { self.sensors.tls_rustls = v; }
+            if let Some(v) = s.get("tls_openssl").and_then(Value::as_bool) { self.sensors.tls_openssl = v; }
+            if let Some(v) = s.get("http_plain").and_then(Value::as_bool) { self.sensors.http_plain = v; }
+            if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
+            if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
+            if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }
+        }
+        Ok(())
+    }
+
+    pub fn apply_file(&mut self, path: &Path) -> Result<(), String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        self.apply_json_str(&raw, &path.display().to_string())
+    }
+
+    /// Applies standard OpenTelemetry environment variables (`OTEL_*`).
+    pub fn apply_env<F>(&mut self, get: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(v) = get("OTEL_SERVICE_NAME").filter(|s| !s.is_empty()) {
+            self.service_name = Some(v);
+        }
+        if let Some(v) = get("OTEL_RESOURCE_ATTRIBUTES") {
+            let parsed = parse_otel_resource_attributes(&v);
+            if let Some(svc) = parsed.get("service.name")
+                && self.service_name.is_none()
+            {
+                self.service_name = Some(svc.clone());
+            }
+            self.resource_attributes.extend(parsed);
+        }
+        if let Some(v) = get("OTEL_TRACES_EXPORTER")
+            && let Some(k) = parse_exporter_kind(&v)
+        {
+            self.exporter = k;
+        }
+        if let Some(base) = get("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|s| !s.is_empty()) {
+            self.exporter = ExporterKind::Otlp;
+            self.otlp.traces_endpoint = append_signal_path(&base, "/v1/traces");
+            if self.sensors.metrics {
+                self.otlp.metrics_endpoint = Some(append_signal_path(&base, "/v1/metrics"));
+            }
+        }
+        if let Some(ep) = get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").filter(|s| !s.is_empty()) {
+            self.exporter = ExporterKind::Otlp;
+            self.otlp.traces_endpoint = ep;
+        }
+        if let Some(ep) = get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").filter(|s| !s.is_empty()) {
+            self.otlp.metrics_endpoint = Some(ep);
+        }
+        if let Some(h) = get("OTEL_EXPORTER_OTLP_HEADERS") {
+            let parsed = parse_otel_headers(&h);
+            self.otlp.traces_headers.extend(parsed.clone());
+            self.otlp.metrics_headers.extend(parsed);
+        }
+        if let Some(h) = get("OTEL_EXPORTER_OTLP_TRACES_HEADERS") {
+            self.otlp.traces_headers.extend(parse_otel_headers(&h));
+        }
+        if let Some(h) = get("OTEL_EXPORTER_OTLP_METRICS_HEADERS") {
+            self.otlp.metrics_headers.extend(parse_otel_headers(&h));
+        }
+        if let Some(c) = get("OTEL_EXPORTER_OTLP_CERTIFICATE").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(c);
+            self.otlp.traces_certificate = Some(p.clone());
+            self.otlp.metrics_certificate = Some(p);
+        }
+        if let Some(c) = get("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE").filter(|s| !s.is_empty()) {
+            self.otlp.traces_certificate = Some(PathBuf::from(c));
+        }
+        if let Some(c) = get("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE").filter(|s| !s.is_empty()) {
+            self.otlp.metrics_certificate = Some(PathBuf::from(c));
+        }
+        if let Some(ms) = get("OTEL_EXPORTER_OTLP_TIMEOUT").and_then(|s| s.parse::<u64>().ok()) {
+            self.otlp.timeout_ms = ms;
+        }
+        if let Some(n) = get("OTEL_BSP_MAX_EXPORT_BATCH_SIZE").and_then(|s| s.parse::<usize>().ok()) {
+            self.batch_size = n;
+        }
+        if let Some(ms) = get("OTEL_BSP_SCHEDULE_DELAY").and_then(|s| s.parse::<u64>().ok()) {
+            self.flush_ms = ms;
+        }
+        if let Some(n) = get("OTEL_BSP_MAX_QUEUE_SIZE").and_then(|s| s.parse::<usize>().ok()) {
+            self.max_queue_size = n;
+        }
+    }
+
+    /// Automatically derives service.name and standard OTel process/host resource attributes from the target binary.
+    pub fn apply_app_autodetect(&mut self, target_bin: &str) {
+        let exe_name = Path::new(target_bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown_service");
+        if self.service_name.is_none() {
+            self.service_name = Some(exe_name.to_owned());
+        }
+        self.resource_attributes
+            .entry("process.executable.name".into())
+            .or_insert_with(|| exe_name.to_owned());
+        self.resource_attributes
+            .entry("process.executable.path".into())
+            .or_insert_with(|| target_bin.to_owned());
+        self.resource_attributes
+            .entry("os.type".into())
+            .or_insert_with(|| "linux".into());
+        self.resource_attributes
+            .entry("host.arch".into())
+            .or_insert_with(|| env::consts::ARCH.into());
+        if !self.resource_attributes.contains_key("host.name") {
+            let hostname = env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    fs::read_to_string("/etc/hostname")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(h) = hostname {
+                self.resource_attributes.insert("host.name".into(), h);
+            }
+        }
+    }
+
+    pub fn resolved_service_name(&self) -> String {
+        self.service_name.clone().unwrap_or_else(|| "unknown_service".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_config_and_otel_env_precedence_and_sensors() {
+        let mut cfg = AgentConfig::default();
+        cfg.apply_json_str(
+            r#"{
+                "service": { "name": "from-file", "resource_attributes": { "deployment.environment": "staging" } },
+                "exporter": {
+                    "kind": "otlp",
+                    "otlp": { "endpoint": "https://otel.local:4318", "headers": { "x-file": "1" }, "timeout_ms": 5000 },
+                    "batch": { "max_batch_size": 64, "flush_interval_ms": 500 }
+                },
+                "sensors": {
+                    "http_server": true,
+                    "http_client": false,
+                    "traceparent_extract": false,
+                    "traceparent_inject": true,
+                    "tls_openssl": false,
+                    "metrics": false,
+                    "crash_flush": false
+                }
+            }"#,
+            "test.json",
+        )
+        .unwrap();
+
+        assert_eq!(cfg.service_name.as_deref(), Some("from-file"));
+        assert_eq!(cfg.otlp.traces_endpoint, "https://otel.local:4318/v1/traces");
+        assert_eq!(cfg.otlp.metrics_endpoint.as_deref(), Some("https://otel.local:4318/v1/metrics"));
+        assert!(!cfg.sensors.http_client);
+        assert!(!cfg.sensors.traceparent_extract);
+        assert!(cfg.sensors.traceparent_inject);
+        assert!(!cfg.sensors.tls_openssl);
+        assert!(!cfg.sensors.metrics);
+        assert!(!cfg.sensors.crash_flush);
+
+        // Standard OTEL_* env vars override file config.
+        let mut env_map = BTreeMap::new();
+        env_map.insert("OTEL_SERVICE_NAME", "from-env");
+        env_map.insert("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://prod.otel:4318/v1/traces");
+        env_map.insert("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20tok");
+        env_map.insert("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=prod,service.version=2.1");
+        cfg.apply_env(|k| env_map.get(k).map(|s| (*s).to_owned()));
+
+        assert_eq!(cfg.service_name.as_deref(), Some("from-env"));
+        assert_eq!(cfg.otlp.traces_endpoint, "https://prod.otel:4318/v1/traces");
+        assert!(cfg.otlp.traces_headers.contains(&("Authorization".into(), "Bearer tok".into())));
+        assert_eq!(cfg.resource_attributes.get("deployment.environment").map(String::as_str), Some("prod"));
+        assert_eq!(cfg.resource_attributes.get("service.version").map(String::as_str), Some("2.1"));
+    }
+
+    #[test]
+    fn autodetects_service_name_and_resource_from_binary() {
+        let mut cfg = AgentConfig::default();
+        cfg.apply_app_autodetect("/usr/local/bin/orders-api");
+        assert_eq!(cfg.resolved_service_name(), "orders-api");
+        assert_eq!(cfg.resource_attributes.get("process.executable.name").map(String::as_str), Some("orders-api"));
+        assert_eq!(cfg.resource_attributes.get("os.type").map(String::as_str), Some("linux"));
+    }
+}

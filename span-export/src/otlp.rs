@@ -35,6 +35,14 @@ fn span_display_name(s: &SpanRecord) -> String {
 
 /// Encodes a batch of SpanRecords into a standard OTLP/HTTP JSON ExportTraceServiceRequest.
 pub fn encode_otlp_json(batch: &[SpanRecord]) -> Value {
+    encode_otlp_json_with_resource(batch, &BTreeMap::new())
+}
+
+/// Encodes a batch of SpanRecords into OTLP/HTTP JSON, merging extra OTel resource attributes.
+pub fn encode_otlp_json_with_resource(
+    batch: &[SpanRecord],
+    extra_resource_attrs: &BTreeMap<String, String>,
+) -> Value {
     let mut by_service: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for s in batch {
         let kind = match s.kind.as_str() {
@@ -78,15 +86,19 @@ pub fn encode_otlp_json(batch: &[SpanRecord]) -> Value {
     let resource_spans: Vec<Value> = by_service
         .into_iter()
         .map(|(svc, spans)| {
+            let mut res_attrs = vec![
+                json!({ "key": "service.name", "value": { "stringValue": svc } }),
+                json!({ "key": "telemetry.sdk.name", "value": { "stringValue": "rust-agent" } }),
+                json!({ "key": "telemetry.sdk.language", "value": { "stringValue": "rust" } }),
+                json!({ "key": "telemetry.sdk.version", "value": { "stringValue": "0.1.0" } }),
+            ];
+            for (k, v) in extra_resource_attrs {
+                if k != "service.name" {
+                    res_attrs.push(json!({ "key": k, "value": { "stringValue": v } }));
+                }
+            }
             json!({
-                "resource": {
-                    "attributes": [
-                        { "key": "service.name", "value": { "stringValue": svc } },
-                        { "key": "telemetry.sdk.name", "value": { "stringValue": "rust-agent" } },
-                        { "key": "telemetry.sdk.language", "value": { "stringValue": "rust" } },
-                        { "key": "telemetry.sdk.version", "value": { "stringValue": "0.1.0" } }
-                    ]
-                },
+                "resource": { "attributes": res_attrs },
                 "scopeSpans": [{
                     "scope": { "name": "rust-agent", "version": "0.1.0" },
                     "spans": spans
@@ -95,6 +107,86 @@ pub fn encode_otlp_json(batch: &[SpanRecord]) -> Value {
         })
         .collect();
     json!({ "resourceSpans": resource_spans })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(v) = u8::from_str_radix(hex, 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses standard OTel `k1=v1,k2=v2` headers (with percent-decoding per OTel spec).
+pub fn parse_otel_headers(raw: &str) -> Vec<(String, String)> {
+    raw.split(',')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let k = k.trim();
+            let v = percent_decode(v.trim());
+            (!k.is_empty()).then(|| (k.to_owned(), v))
+        })
+        .collect()
+}
+
+/// Parses standard `OTEL_RESOURCE_ATTRIBUTES` (`k1=v1,k2=v2`).
+pub fn parse_otel_resource_attributes(raw: &str) -> BTreeMap<String, String> {
+    parse_otel_headers(raw).into_iter().collect()
+}
+
+#[cfg(feature = "tls")]
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn parse_pem_certs(pem: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let text = std::str::from_utf8(pem).map_err(|_| "CA certificate is not valid UTF-8 PEM".to_owned())?;
+    let mut certs = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
+        let end = after.find("-----END CERTIFICATE-----").ok_or("unterminated PEM certificate")?;
+        let der = decode_base64(&after[..end]).ok_or("invalid base64 in PEM certificate")?;
+        certs.push(der);
+        rest = &after[end + "-----END CERTIFICATE-----".len()..];
+    }
+    if certs.is_empty() {
+        return Err("no PEM CERTIFICATE blocks found".to_owned());
+    }
+    Ok(certs)
 }
 
 pub(crate) struct HttpTransport {
@@ -131,7 +223,7 @@ impl HttpTransport {
             return Err("https:// endpoint requires the `tls` feature".to_owned());
         }
         #[cfg(feature = "tls")]
-        let tls_cfg = if use_tls { Some(Self::build_tls_config(None)?) } else { None };
+        let tls_cfg = if use_tls { Some(Self::build_tls_config(&[])?) } else { None };
         Ok(Self {
             addr,
             host: host_port.to_owned(),
@@ -145,16 +237,16 @@ impl HttpTransport {
     }
 
     #[cfg(feature = "tls")]
-    fn build_tls_config(extra_ca_der: Option<&[u8]>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    fn build_tls_config(extra_ders: &[Vec<u8>]) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
         let mut roots = rustls::RootCertStore::empty();
-        if let Some(der) = extra_ca_der {
+        // Always load OS / container trust store automatically (respects SSL_CERT_FILE / SSL_CERT_DIR).
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        for der in extra_ders {
             roots
-                .add(rustls_pki_types::CertificateDer::from(der.to_vec()))
-                .map_err(|e| format!("invalid CA DER: {e}"))?;
-        } else {
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(cert);
-            }
+                .add(rustls_pki_types::CertificateDer::from(der.clone()))
+                .map_err(|e| format!("invalid CA cert: {e}"))?;
         }
         #[allow(deprecated)]
         let cfg = rustls::ClientConfig::builder_with_provider(
@@ -170,9 +262,35 @@ impl HttpTransport {
     #[cfg(feature = "tls")]
     pub(crate) fn set_ca_der(&mut self, ca_der: &[u8]) -> Result<(), String> {
         if self.use_tls {
-            self.tls_cfg = Some(Self::build_tls_config(Some(ca_der))?);
+            self.tls_cfg = Some(Self::build_tls_config(&[ca_der.to_vec()])?);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_ca_pem(&mut self, pem: &[u8]) -> Result<(), String> {
+        if self.use_tls {
+            let ders = parse_pem_certs(pem)?;
+            self.tls_cfg = Some(Self::build_tls_config(&ders)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_ca_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !self.use_tls {
+            return Ok(());
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("read CA {}: {e}", path.display()))?;
+        if bytes.windows(11).any(|w| w == b"-----BEGIN ") {
+            self.set_ca_pem(&bytes)
+        } else {
+            self.set_ca_der(&bytes)
+        }
+    }
+
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
     pub(crate) fn build_post(&self, body: &[u8], headers: &[(String, String)]) -> Vec<u8> {
@@ -239,6 +357,7 @@ impl HttpTransport {
 pub struct OtlpHttpExporter {
     transport: HttpTransport,
     headers: Vec<(String, String)>,
+    resource_attrs: BTreeMap<String, String>,
     max_retries: usize,
     base_backoff: Duration,
 }
@@ -250,6 +369,7 @@ impl OtlpHttpExporter {
         Ok(Self {
             transport,
             headers,
+            resource_attrs: BTreeMap::new(),
             max_retries: 2,
             base_backoff: Duration::from_millis(50),
         })
@@ -259,6 +379,28 @@ impl OtlpHttpExporter {
     pub fn with_ca_der(mut self, ca_der: &[u8]) -> Result<Self, String> {
         self.transport.set_ca_der(ca_der)?;
         Ok(self)
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn with_ca_pem(mut self, ca_pem: &[u8]) -> Result<Self, String> {
+        self.transport.set_ca_pem(ca_pem)?;
+        Ok(self)
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn with_ca_file(mut self, path: &std::path::Path) -> Result<Self, String> {
+        self.transport.set_ca_file(path)?;
+        Ok(self)
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.transport.set_timeout(timeout);
+        self
+    }
+
+    pub fn with_resource_attributes(mut self, attrs: BTreeMap<String, String>) -> Self {
+        self.resource_attrs = attrs;
+        self
     }
 
     pub fn with_retries(mut self, max_retries: usize, base_backoff: Duration) -> Self {
@@ -274,7 +416,8 @@ impl SpanExporter for OtlpHttpExporter {
     }
 
     fn export_batch(&mut self, batch: &[SpanRecord]) -> Result<(), String> {
-        let body = serde_json::to_vec(&encode_otlp_json(batch)).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(&encode_otlp_json_with_resource(batch, &self.resource_attrs))
+            .map_err(|e| e.to_string())?;
         let wire = self.transport.build_post(&body, &self.headers);
 
         let mut last_err = String::new();

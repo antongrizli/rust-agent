@@ -27,6 +27,10 @@
 
 static int out_fd = -1;
 static int inject_w3c = 0;
+static int enable_openssl = 1;
+static int enable_plain = 1;
+static int enable_rustls = 1;
+static int enable_crash_handler = 1;
 
 static uint64_t now_mono_ns(void)
 {
@@ -149,7 +153,7 @@ int SSL_write(void *ssl, const void *buf, int num)
         real_ssl_write = (ssl_write_fn)dlsym(RTLD_NEXT, "SSL_write");
     if (!real_ssl_write)
         return -1;
-    if (num > 0) {
+    if (enable_openssl && num > 0) {
         size_t mod_len = 0;
         uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, (size_t)num, &mod_len);
         if (mod) {
@@ -169,7 +173,7 @@ int SSL_write_ex(void *ssl, const void *buf, size_t num, size_t *written)
         real_ssl_write_ex = (ssl_write_ex_fn)dlsym(RTLD_NEXT, "SSL_write_ex");
     if (!real_ssl_write_ex)
         return 0;
-    if (num > 0) {
+    if (enable_openssl && num > 0) {
         size_t mod_len = 0;
         uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, num, &mod_len);
         if (mod) {
@@ -191,7 +195,7 @@ int SSL_read(void *ssl, void *buf, int num)
     if (!real_ssl_read)
         real_ssl_read = (ssl_read_fn)dlsym(RTLD_NEXT, "SSL_read");
     int r = real_ssl_read ? real_ssl_read(ssl, buf, num) : -1;
-    if (r > 0)
+    if (enable_openssl && r > 0)
         emit_event('R', (const uint8_t *)buf, (size_t)r, ssl);
     return r;
 }
@@ -201,7 +205,7 @@ int SSL_read_ex(void *ssl, void *buf, size_t num, size_t *readbytes)
     if (!real_ssl_read_ex)
         real_ssl_read_ex = (ssl_read_ex_fn)dlsym(RTLD_NEXT, "SSL_read_ex");
     int r = real_ssl_read_ex ? real_ssl_read_ex(ssl, buf, num, readbytes) : 0;
-    if (r == 1 && readbytes && *readbytes > 0)
+    if (enable_openssl && r == 1 && readbytes && *readbytes > 0)
         emit_event('R', (const uint8_t *)buf, *readbytes, ssl);
     return r;
 }
@@ -216,7 +220,7 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
         real_send = (send_fn)dlsym(RTLD_NEXT, "send");
     if (!real_send)
         return -1;
-    if (inject_w3c && len > 0) {
+    if (enable_plain && inject_w3c && len > 0) {
         size_t mod_len = 0;
         uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
         if (mod) {
@@ -628,6 +632,18 @@ static void agent_tls_preload_init(void)
     const char *inj = getenv("RUST_AGENT_INJECT_W3C");
     if (inj && inj[0] == '1')
         inject_w3c = 1;
+    const char *d_ssl = getenv("RUST_AGENT_DISABLE_OPENSSL");
+    if (d_ssl && d_ssl[0] == '1')
+        enable_openssl = 0;
+    const char *d_plain = getenv("RUST_AGENT_DISABLE_PLAIN");
+    if (d_plain && d_plain[0] == '1')
+        enable_plain = 0;
+    const char *d_rustls = getenv("RUST_AGENT_DISABLE_RUSTLS");
+    if (d_rustls && d_rustls[0] == '1')
+        enable_rustls = 0;
+    const char *d_crash = getenv("RUST_AGENT_DISABLE_CRASH_HANDLER");
+    if (d_crash && d_crash[0] == '1')
+        enable_crash_handler = 0;
     const char *path = getenv("RUST_AGENT_TLS_EVENTS");
     if (!path || !path[0])
         return;
@@ -635,7 +651,10 @@ static void agent_tls_preload_init(void)
     out_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK, 0600);
     if (out_fd < 0)
         return;
-    install_crash_markers();
+    if (enable_crash_handler)
+        install_crash_markers();
+    if (!enable_rustls)
+        return;
 #if defined(__aarch64__)
     struct phdr_ctx ctx = { 0, 0, 0, 0, 0 };
     dl_iterate_phdr(scan_main_exe, &ctx);

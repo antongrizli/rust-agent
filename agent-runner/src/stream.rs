@@ -22,6 +22,9 @@ pub struct LiveDecoder {
     service: String,
     source: String,
     fifo_h1: bool,
+    http_server: bool,
+    http_client: bool,
+    traceparent_extract: bool,
     pending_r: HashMap<String, http1::Line>,
     h1_by_conn: HashMap<String, Pending>,
     h1_fifo: VecDeque<Pending>,
@@ -41,6 +44,9 @@ impl LiveDecoder {
             service,
             source,
             fifo_h1,
+            http_server: true,
+            http_client: true,
+            traceparent_extract: true,
             pending_r: HashMap::new(),
             h1_by_conn: HashMap::new(),
             h1_fifo: VecDeque::new(),
@@ -52,6 +58,17 @@ impl LiveDecoder {
             crash_signal: None,
             rnd_seq: 0,
         }
+    }
+
+    pub fn with_sensors(mut self, http_server: bool, http_client: bool, traceparent_extract: bool) -> Self {
+        self.http_server = http_server;
+        self.http_client = http_client;
+        self.traceparent_extract = traceparent_extract;
+        self
+    }
+
+    pub fn allows_current_role(&self) -> bool {
+        if self.server { self.http_server } else { self.http_client }
     }
 
     pub fn crash_signal(&self) -> Option<i32> {
@@ -77,7 +94,8 @@ impl LiveDecoder {
     }
 
     fn build_span(&mut self, p: Pending, end_ts: u64, status_code: Option<u16>, crash_sig: Option<&str>) -> SpanRecord {
-        let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, self.server) {
+        let ctx = if self.traceparent_extract { &p.ctx } else { &None };
+        let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, self.server) {
             (Some((t, s, f)), true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
             (Some((t, s, f)), false) => (t.clone(), s.clone(), None, *f),
             (None, _) => (self.next_id(16), self.next_id(8), None, 1),
@@ -237,6 +255,9 @@ impl LiveDecoder {
 
     fn dispatch(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         self.last_ts = self.last_ts.max(line.ts);
+        if !self.allows_current_role() {
+            return;
+        }
         self.process_h1(&line, out);
         self.process_h2(&line, out);
     }

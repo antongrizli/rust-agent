@@ -9,10 +9,15 @@ pub mod otlp;
 
 pub use batch::{BatchConfig, BatchProcessor, BatchStats};
 pub use exporter::{JsonlExporter, MultiExporter, SpanExporter};
-pub use metrics::{MetricSnapshot, OtlpMetricsExporter, encode_otlp_metrics_json};
+pub use metrics::{
+    MetricSnapshot, OtlpMetricsExporter, encode_otlp_metrics_json, encode_otlp_metrics_json_with_resource,
+};
 pub use model::SpanRecord;
 pub use oneagent::{JsonOneAgentSink, OneAgentExporter, OneAgentSink, OneAgentWebRequest};
-pub use otlp::{OtlpHttpExporter, encode_otlp_json};
+pub use otlp::{
+    OtlpHttpExporter, encode_otlp_json, encode_otlp_json_with_resource, parse_otel_headers,
+    parse_otel_resource_attributes,
+};
 
 #[cfg(test)]
 mod tests {
@@ -259,6 +264,7 @@ mod tests {
             "-outform", "DER", "-out", leaf_key_der.to_str().unwrap(),
         ]);
 
+        let ca_pem_bytes = std::fs::read(&ca_pem).unwrap();
         let ca_der = std::fs::read(&ca_der_path).unwrap();
         let cert_der = std::fs::read(&leaf_der_path).unwrap();
         let key_der = std::fs::read(&leaf_key_der).unwrap();
@@ -296,11 +302,12 @@ mod tests {
 
         let mut trace_exp = OtlpHttpExporter::from_endpoint(
             &format!("https://127.0.0.1:{port}/v1/traces"),
-            vec![("Authorization".into(), "Bearer test".into())],
+            parse_otel_headers("Authorization=Bearer%20test,x-tenant=prod"),
         )
         .unwrap()
-        .with_ca_der(&ca_der)
-        .unwrap();
+        .with_ca_pem(&ca_pem_bytes)
+        .unwrap()
+        .with_resource_attributes(parse_otel_resource_attributes("deployment.environment=prod,host.name=node-1"));
         trace_exp.export_batch(&[sample_span("SERVER", "/tls", 200)]).unwrap();
 
         let metrics_exp = OtlpMetricsExporter::from_endpoint(
@@ -320,6 +327,8 @@ mod tests {
         assert_eq!(reqs.len(), 2);
         assert!(reqs[0].starts_with("POST /v1/traces HTTP/1.1"));
         assert!(reqs[0].contains("Authorization: Bearer test"));
+        assert!(reqs[0].contains("x-tenant: prod"));
+        assert!(reqs[0].contains("deployment.environment"));
         assert!(reqs[1].starts_with("POST /v1/metrics HTTP/1.1"));
     }
 }
