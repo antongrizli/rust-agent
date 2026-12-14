@@ -48,7 +48,7 @@ impl From<Kind> for Component {
     fn from(k: Kind) -> Self {
         match k {
             Kind::Server => Self::Server,
-            Kind::Client => Self::Client,
+            Kind::Client | Kind::Internal | Kind::Producer | Kind::Consumer => Self::Client,
         }
     }
 }

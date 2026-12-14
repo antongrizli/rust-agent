@@ -95,6 +95,7 @@ fn convert(v: &Value, kind: Kind, recorder: &Recorder) -> Option<Record> {
             attrs.insert("agent.http.request_version".into(), span["version"].clone());
             (name, attrs)
         }
+        _ => return None,
     };
     attrs.insert("agent.https.source".into(), "tower_http.on_response".into());
     attrs.insert(

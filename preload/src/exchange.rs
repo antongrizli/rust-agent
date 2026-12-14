@@ -230,6 +230,7 @@ impl Event {
         match self.outcome {
             Outcome::Response(code) => ("response", code.into()),
             Outcome::Failure(reason) => (reason, 0),
+            Outcome::Ok => ("ok", 0),
             Outcome::Dropped => ("dropped", 0),
         }
     }
@@ -268,7 +269,7 @@ impl Event {
         // A forwarding header alone never proves that the external leg used TLS.
         let endpoint = match self.kind {
             Kind::Server => self.endpoints.local,
-            Kind::Client => self.endpoints.peer,
+            Kind::Client | Kind::Internal | Kind::Producer | Kind::Consumer => self.endpoints.peer,
         };
         let scheme = if !s.https_proxy_endpoints.is_empty()
             && self.endpoints.peer.is_some_and(|p| p.ip().is_loopback())
@@ -288,7 +289,7 @@ impl Event {
                 policy,
                 scheme,
             ),
-            Kind::Client => {
+            Kind::Client | Kind::Internal | Kind::Producer | Kind::Consumer => {
                 let host = request.get("host")?.to_str().ok()?;
                 let url = Url::parse(&format!("{scheme}://{host}{path}")).ok()?;
                 attributes::client(&self.method, &url, request, policy)

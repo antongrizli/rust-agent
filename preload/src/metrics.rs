@@ -108,7 +108,7 @@ impl Stats {
 
     pub fn role(&self, kind: Kind) -> &Role {
         match kind {
-            Kind::Client => &self.client,
+            Kind::Client | Kind::Internal | Kind::Producer | Kind::Consumer => &self.client,
             Kind::Server => &self.server,
         }
     }

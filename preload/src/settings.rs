@@ -15,7 +15,7 @@ pub struct Sensors {
 impl Sensors {
     pub fn get(&self, kind: Kind) -> &Sensor {
         match kind {
-            Kind::Client => &self.http_client.0,
+            Kind::Client | Kind::Internal | Kind::Producer | Kind::Consumer => &self.http_client.0,
             Kind::Server => &self.http_server.0,
         }
     }

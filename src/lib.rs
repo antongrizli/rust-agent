@@ -5,6 +5,7 @@ pub mod attributes;
 pub mod axum;
 pub mod bridge;
 pub mod context;
+pub mod grpc;
 pub mod messaging;
 pub mod postgres;
 #[cfg(feature = "reqwest")]
