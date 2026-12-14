@@ -798,4 +798,69 @@ mod tests {
         assert_eq!(spans[0].duration_ns, 150);
         assert_eq!(spans[0].parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
     }
+
+    #[test]
+    fn anchors_portal_suspended_to_data_row_ts_and_handles_multi_stmt_truncated_simple_query() {
+        let mut pg = PgDecoder::new("svc".into(), "preload_plain_pg".into());
+        let mut next_id = |n: usize| "4".repeat(n * 2);
+        let mut spans = vec![];
+
+        // 1. sqlx::fetch_one(): DataRow ('D') arrives at ts=250, PortalSuspended ('s') drained on Drop at ts=900
+        let mut p_body = b"s1\0SELECT id FROM users WHERE id = $1\0".to_vec();
+        p_body.extend_from_slice(&[0, 0]);
+        pg.process(
+            &Line { dir: 'W', ts: 100, conn: "0x9".into(), payload: pg_msg(b'P', &p_body), wall_ns: 100, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        let mut be = pg_msg(b'B', b"\0s1\0\0\0\0\0\0\0");
+        be.extend(pg_msg(b'E', b"\0\0\0\0\x01"));
+        pg.process(
+            &Line { dir: 'W', ts: 200, conn: "0x9".into(), payload: be, wall_ns: 200, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        pg.process(
+            &Line { dir: 'R', ts: 250, conn: "0x9".into(), payload: pg_msg(b'D', b"\0\x01\0\0\0\x011"), wall_ns: 250, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        pg.process(
+            &Line { dir: 'R', ts: 900, conn: "0x9".into(), payload: pg_msg(b's', b""), wall_ns: 900, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "SELECT users");
+        assert_eq!(spans[0].duration_ns, 50, "PortalSuspended must anchor end_ts to DataRow ts (250-200=50)");
+
+        // 2. Multi-statement Simple Query ('Q') > 3800B truncated at capture cap emits 1 span on 'Z', ignoring multiple 'C's
+        let mut big_sql = b"CREATE TABLE a (id INT); CREATE TABLE b (id INT); ".to_vec();
+        big_sql.resize(4000, b' ');
+        let mut trunc_q = vec![b'Q'];
+        trunc_q.extend_from_slice(&(5075u32).to_be_bytes());
+        trunc_q.extend_from_slice(&big_sql);
+        pg.process(
+            &Line { dir: 'W', ts: 1000, conn: "0x9".into(), payload: trunc_q, wall_ns: 1000, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        let mut r_multi = pg_msg(b'C', b"CREATE TABLE\0");
+        r_multi.extend(pg_msg(b'C', b"CREATE TABLE\0"));
+        pg.process(
+            &Line { dir: 'R', ts: 1100, conn: "0x9".into(), payload: r_multi, wall_ns: 1100, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        assert_eq!(spans.len(), 1, "multi-statement Q must wait for ReadyForQuery ('Z')");
+        pg.process(
+            &Line { dir: 'R', ts: 1200, conn: "0x9".into(), payload: pg_msg(b'Z', b"I"), wall_ns: 1200, parent_ctx: None },
+            &mut spans,
+            &mut next_id,
+        );
+        assert_eq!(spans.len(), 2);
+        assert_eq!(pg.pending_count(), 0);
+        assert_eq!(spans[1].name, "CREATE");
+        assert_eq!(spans[1].duration_ns, 200);
+    }
 }

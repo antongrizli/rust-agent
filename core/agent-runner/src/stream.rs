@@ -1139,4 +1139,56 @@ mod tests {
         assert_eq!(redis.trace_id, tid);
         assert_eq!(redis.parent_span_id.as_deref(), Some(sid));
     }
+
+    #[test]
+    fn reassembles_hyper_util_24byte_peek_for_long_paths_and_auth_routes() {
+        let mut dec = LiveDecoder::new_auto("axum-svc".into(), "preload_plain".into(), false);
+        let mut spans = vec![];
+        let tid1 = "11111111111111111111111111111111";
+        let sid1 = "aaaaaaaaaaaaaaaa";
+        // Case 1: 24-byte peek cuts off "HTTP/1.1" mid-token ("POST /v1/auth/login HTTP")
+        spans.extend(dec.push_line(
+            1000,
+            &format!("R 1000 1@{tid1}-{sid1}-01 0x10000000d 24 POST /v1/auth/login HTTP"),
+        ));
+        spans.extend(dec.push_line(
+            1010,
+            &format!("R 1010 1@{tid1}-{sid1}-01 0x10000000d 42 /1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n"),
+        ));
+        spans.extend(dec.push_line(
+            1500,
+            "W 1500 1 0x10000000d 19 HTTP/1.1 200 OK\\r\\n\\r\\n",
+        ));
+
+        // Case 2: 24-byte peek cuts off mid-UUID ("GET /products/179a6860-0")
+        let tid2 = "22222222222222222222222222222222";
+        let sid2 = "bbbbbbbbbbbbbbbb";
+        spans.extend(dec.push_line(
+            2000,
+            &format!("R 2000 1@{tid2}-{sid2}-01 0x10000000e 24 GET /products/179a6860-0"),
+        ));
+        spans.extend(dec.push_line(
+            2010,
+            &format!("R 2010 1@{tid2}-{sid2}-01 0x10000000e 60 95b-41da-bc5e-a00ac7e19518 HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n"),
+        ));
+        spans.extend(dec.push_line(
+            2400,
+            "W 2400 1 0x10000000e 19 HTTP/1.1 200 OK\\r\\n\\r\\n",
+        ));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].attributes["url.path"], "/v1/auth/login");
+        assert_eq!(spans[0].trace_id, tid1);
+        assert_eq!(spans[0].span_id, sid1);
+        assert_eq!(spans[0].duration_ns, 500);
+
+        assert_eq!(
+            spans[1].attributes["url.path"],
+            "/products/179a6860-095b-41da-bc5e-a00ac7e19518"
+        );
+        assert_eq!(spans[1].trace_id, tid2);
+        assert_eq!(spans[1].span_id, sid2);
+        assert_eq!(spans[1].duration_ns, 400);
+    }
 }

@@ -387,4 +387,102 @@ mod tests {
         assert!(!serialized.contains("TOP_SECRET"));
         assert!(!serialized.contains("MYPASSWD"));
     }
+
+    #[test]
+    fn reassembles_split_nil_bulk_and_simple_string_replies_without_false_error_or_shift() {
+        let mut r = RedisDecoder::new("ecom".into(), "preload_plain_redis".into());
+        let mut seq = 0u64;
+        let mut next_id = |n: usize| {
+            seq += 1;
+            format!("{:0w$x}", seq, w = n * 2)
+        };
+        let mut spans = vec![];
+
+        // 1. RPOPLPUSH returning $-1\r\n split across two reads: "$" (1B) + "-1\r\n" (4B)
+        r.process(
+            &Line {
+                dir: 'W',
+                ts: 100,
+                conn: "0x10000000b".into(),
+                payload: b"*3\r\n$9\r\nRPOPLPUSH\r\n$5\r\nqueue\r\n$4\r\nproc\r\n".to_vec(),
+                wall_ns: 100,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        r.process(
+            &Line {
+                dir: 'R',
+                ts: 150,
+                conn: "0x10000000b".into(),
+                payload: b"$".to_vec(),
+                wall_ns: 150,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        assert!(spans.is_empty());
+        r.process(
+            &Line {
+                dir: 'R',
+                ts: 160,
+                conn: "0x10000000b".into(),
+                payload: b"-1\r\n".to_vec(),
+                wall_ns: 160,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "RPOPLPUSH");
+        assert_eq!(spans[0].status, "UNSET", "$-1 must NOT be misparsed as Redis error '1'");
+        assert_eq!(r.pending_count(), 0);
+
+        // 2. Pipelined UNWATCH + PING with split "+OK\r\n" + "$1\r\n2\r\n"
+        r.process(
+            &Line {
+                dir: 'W',
+                ts: 200,
+                conn: "0x10000000b".into(),
+                payload: b"*1\r\n$7\r\nUNWATCH\r\n*2\r\n$4\r\nPING\r\n$1\r\n2\r\n".to_vec(),
+                wall_ns: 200,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        r.process(
+            &Line {
+                dir: 'R',
+                ts: 250,
+                conn: "0x10000000b".into(),
+                payload: b"+".to_vec(),
+                wall_ns: 250,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        r.process(
+            &Line {
+                dir: 'R',
+                ts: 260,
+                conn: "0x10000000b".into(),
+                payload: b"OK\r\n$1\r\n2\r\n".to_vec(),
+                wall_ns: 260,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        assert_eq!(spans.len(), 3);
+        assert_eq!(r.pending_count(), 0);
+        assert_eq!(spans[1].name, "UNWATCH");
+        assert_eq!(spans[1].status, "UNSET");
+        assert_eq!(spans[2].name, "PING");
+        assert_eq!(spans[2].duration_ns, 60);
+    }
 }

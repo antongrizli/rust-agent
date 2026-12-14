@@ -436,3 +436,31 @@ impl SpanExporter for OtlpHttpExporter {
         Err(format!("OTLP export failed after {} attempts: {last_err}", self.max_retries + 1))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_zero_duration_to_at_least_one_ns_for_jaeger_v2() {
+        let rec = SpanRecord {
+            service_name: "svc".into(),
+            trace_id: "1".repeat(32),
+            span_id: "2".repeat(16),
+            parent_span_id: None,
+            trace_flags: 1,
+            kind: "PRODUCER".into(),
+            name: "events publish".into(),
+            start_unix_ns: 1_700_000_000_000_000_000,
+            duration_ns: 0,
+            status: "UNSET".into(),
+            outcome: None,
+            attributes: BTreeMap::new(),
+        };
+        let encoded = encode_otlp_json_with_resource(&[rec], &BTreeMap::new());
+        let sp = &encoded["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        let start: u64 = sp["startTimeUnixNano"].as_str().unwrap().parse().unwrap();
+        let end: u64 = sp["endTimeUnixNano"].as_str().unwrap().parse().unwrap();
+        assert_eq!(end, start + 1, "0ns spans must be clamped to >=1ns for Jaeger v2");
+    }
+}
