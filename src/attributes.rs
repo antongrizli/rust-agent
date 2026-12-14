@@ -54,10 +54,21 @@ pub fn server(
     headers: &HeaderMap,
     policy: &Policy,
 ) -> (String, Attributes) {
+    server_with_scheme(method, uri, route, version, headers, policy, "http")
+}
+
+pub fn server_with_scheme(
+    method: &Method,
+    uri: &Uri,
+    route: Option<&str>,
+    version: Version,
+    headers: &HeaderMap,
+    policy: &Policy,
+    scheme: &str,
+) -> (String, Attributes) {
     let mut attrs = Attributes::new();
     let name_method = add_method(&mut attrs, method);
 
-    let scheme = "http";
     attrs.insert("url.scheme".to_owned(), serde_json::json!(scheme));
     attrs.insert("url.path".to_owned(), serde_json::json!(uri.path()));
 

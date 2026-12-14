@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "service_name": "rust-service",
+  "sensors": {
+    "http_server": {
+      "enabled": true,
+      "https_proxy_endpoints": ["127.0.0.1:8080"]
+    },
+    "http_client": {
+      "enabled": true,
+      "https_proxy_endpoints": ["127.0.0.1:9080"]
+    }
+  },
+  "runtime": { "metrics_interval_ms": 10000, "shutdown_ms": 500 }
+}

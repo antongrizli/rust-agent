@@ -21,7 +21,11 @@ impl Sensors {
     }
     pub fn prepare(&mut self) -> Option<()> {
         for s in [&mut self.http_client.0, &mut self.http_server.0] {
-            if s.query_keys.len() > 16
+            if s.https_proxy_endpoints.len() > 32
+                || s.https_proxy_endpoints
+                    .iter()
+                    .any(|a| !a.ip().is_loopback() || a.port() == 0)
+                || s.query_keys.len() > 16
                 || s.query_keys.iter().any(|k| {
                     k.is_empty()
                         || k.len() > 64
@@ -96,6 +100,7 @@ struct SensorsEntry(Sensor);
 #[serde(default, deny_unknown_fields)]
 pub struct Sensor {
     pub enabled: bool,
+    pub https_proxy_endpoints: Vec<std::net::SocketAddr>,
     pub request_headers: Vec<String>,
     pub response_headers: Vec<String>,
     pub mask_headers: Vec<String>,
@@ -111,6 +116,7 @@ impl Default for Sensor {
         let p = Policy::default();
         Self {
             enabled: false,
+            https_proxy_endpoints: vec![],
             request_headers: p.request_headers,
             response_headers: p.response_headers,
             mask_headers: vec![],

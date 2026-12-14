@@ -309,3 +309,67 @@ fn keep_alive_reuses_pending_storage_and_pipeline_grows() {
     assert_eq!(events.len(), 3);
     assert!(!x.active());
 }
+
+#[test]
+fn https_proxy_requires_explicit_loopback_endpoint() {
+    for endpoint in ["0.0.0.0:443", "127.0.0.1:0", "192.0.2.1:8000"] {
+        let mut sensors: Sensors = serde_json::from_value(serde_json::json!({
+            "http_server":{"enabled":true, "https_proxy_endpoints":[endpoint]}
+        }))
+        .unwrap();
+        assert!(sensors.prepare().is_none());
+    }
+    for kind in [Kind::Client, Kind::Server] {
+        for (port, peer, expected) in [
+            (443, "127.0.0.1", "https"),
+            (80, "127.0.0.1", "http"),
+            (443, "192.0.2.1", "http"),
+        ] {
+            let mut x = Exchange::new(kind);
+            x.endpoints = Endpoints {
+                peer: Some(
+                    format!("{peer}:{}", if kind == Kind::Client { port } else { 9999 })
+                        .parse()
+                        .unwrap(),
+                ),
+                local: Some(
+                    format!(
+                        "127.0.0.1:{}",
+                        if kind == Kind::Server { port } else { 9999 }
+                    )
+                    .parse()
+                    .unwrap(),
+                ),
+            };
+            let s = Sensor {
+                https_proxy_endpoints: vec!["127.0.0.1:443".parse().unwrap()],
+                ..Sensor::default()
+            };
+            let mut events = vec![];
+            send(
+                &mut x,
+                true,
+                b"GET /demo HTTP/1.1\r\nHost: local:443\r\nX-Forwarded-Proto: https\r\n\r\n",
+                &s,
+                &mut events,
+            );
+            send(&mut x, false, EMPTY, &s, &mut events);
+            let record = decoded(
+                events
+                    .pop()
+                    .unwrap()
+                    .record(&Recorder::new("test"), &mut Builder::new(&s), &s)
+                    .unwrap(),
+            );
+            assert_eq!(record.attributes["url.scheme"], expected);
+            assert_eq!(
+                record.attributes.contains_key("agent.https.source"),
+                expected == "https"
+            );
+            assert_eq!(
+                record.attributes.contains_key("server.port"),
+                expected == "http"
+            );
+        }
+    }
+}

@@ -147,6 +147,7 @@ impl Builder {
 }
 // Keep fixed numeric and endpoint fields out of the owned attribute tree.
 struct WireAttrs {
+    scheme: &'static str,
     base: Attributes,
     kind: Kind,
     timing: Timing,
@@ -184,7 +185,10 @@ impl Serialize for WireAttrs {
         map.serialize_entry("network.transport", "tcp")?;
         // Server attributes already include the scheme.
         if self.kind == Kind::Client {
-            map.serialize_entry("url.scheme", "http")?;
+            map.serialize_entry("url.scheme", self.scheme)?;
+        }
+        if self.scheme == "https" {
+            map.serialize_entry("agent.https.source", "configured_loopback_proxy")?;
         }
         for (wire, body, size) in [
             ("http.request.size", "http.request.body.size", &self.request),
@@ -261,18 +265,32 @@ impl Event {
             &policy.response_headers,
             response,
         )?;
+        // A forwarding header alone never proves that the external leg used TLS.
+        let endpoint = match self.kind {
+            Kind::Server => self.endpoints.local,
+            Kind::Client => self.endpoints.peer,
+        };
+        let scheme = if !s.https_proxy_endpoints.is_empty()
+            && self.endpoints.peer.is_some_and(|p| p.ip().is_loopback())
+            && endpoint.is_some_and(|a| s.https_proxy_endpoints.contains(&a))
+        {
+            "https"
+        } else {
+            "http"
+        };
         let (mut name, mut attrs) = match self.kind {
-            Kind::Server => attributes::server(
+            Kind::Server => attributes::server_with_scheme(
                 &self.method,
                 &path.parse::<Uri>().ok()?,
                 None,
                 Version::HTTP_11,
                 request,
                 policy,
+                scheme,
             ),
             Kind::Client => {
                 let host = request.get("host")?.to_str().ok()?;
-                let url = Url::parse(&format!("http://{host}{path}")).ok()?;
+                let url = Url::parse(&format!("{scheme}://{host}{path}")).ok()?;
                 attributes::client(&self.method, &url, request, policy)
             }
         };
@@ -322,6 +340,7 @@ impl Event {
         Some(
             span.into_record(self.outcome, Attributes::new(), self.elapsed)?
                 .map_attributes(|base| WireAttrs {
+                    scheme,
                     base,
                     kind: self.kind,
                     timing: self.timing,

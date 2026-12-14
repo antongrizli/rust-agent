@@ -4,8 +4,7 @@ import socket
 import ssl
 import subprocess
 
-REQUEST = b"GET /TLS_TEST_ONLY HTTP/1.1\r\nHost: localhost\r\n\r\n"
-RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+from messages import exchanges
 
 
 def check(backend, role, version, mode, invalid=False):
@@ -43,10 +42,10 @@ def check(backend, role, version, mode, invalid=False):
                 with ctx.wrap_socket(tcp, server_side=not server,
                                      server_hostname="localhost" if server else None) as conn:
                     assert conn.version() == "TLSv1." + version[-1]
-                    for _ in range(2):
+                    for request, response in exchanges():
                         if server:
-                            conn.sendall(REQUEST)
-                        expected = RESPONSE if server else REQUEST
+                            conn.sendall(request)
+                        expected = response if server else request
                         data = bytearray()
                         while len(data) < len(expected):
                             part = conn.recv(len(expected) - len(data))
@@ -54,7 +53,7 @@ def check(backend, role, version, mode, invalid=False):
                             data.extend(part)
                         assert bytes(data) == expected
                         if not server:
-                            conn.sendall(RESPONSE)
+                            conn.sendall(response)
             except ssl.SSLError as exc:
                 if incompatible:
                     assert exc.reason == "TLSV1_ALERT_PROTOCOL_VERSION", exc
@@ -70,7 +69,7 @@ def check(backend, role, version, mode, invalid=False):
     if mode == "control":
         assert not stderr
         return
-    assert b"TLS_TEST_ONLY" not in stderr
+    assert b"TLS_TEST_ONLY" not in stderr and b"SECRET" not in stderr
     rows = [json.loads(line) for line in stderr.splitlines()]
     assert len(rows) == 1 and rows[0]["final"], rows
     row = rows[0]

@@ -1,5 +1,5 @@
 //! Standalone loopback HTTPS endpoints. No agent dependency.
-#[cfg(not(feature = "openssl"))]
+#[cfg(any(feature = "native", feature = "rustls"))]
 use std::fs;
 use std::{
     env,
@@ -11,6 +11,11 @@ use std::{
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(feature = "plain")]
+fn negotiate(tcp: TcpStream, _: bool, _: &str) -> Result<Box<dyn Stream>> {
+    Ok(Box::new(tcp))
+}
 
 #[cfg(feature = "openssl")]
 fn negotiate(tcp: TcpStream, server: bool, host: &str) -> Result<Box<dyn Stream>> {
@@ -93,10 +98,14 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let setup_us = start.elapsed().as_micros();
-    let req = &b"GET /TLS_TEST_ONLY HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
-    let res = &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..];
-    let (write, read) = if server { (res, req) } else { (req, res) };
-    for _ in 0..2 {
+    for (id, status) in [(1, "200 OK"), (2, "503 Busy")] {
+        let req = format!(
+            "GET /TLS_TEST_ONLY/{id}?token=SECRET HTTP/1.1\r\nHost: localhost:443\r\n\
+             traceparent: 00-{id:032x}-{id:016x}-01\r\nAuthorization: SECRET\r\n\r\n"
+        );
+        let res = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nSet-Cookie: SECRET\r\n\r\nok");
+        let (req, res) = (req.as_bytes(), res.as_bytes());
+        let (write, read) = if server { (res, req) } else { (req, res) };
         if !server {
             io.write_all(write)?;
             io.flush()?

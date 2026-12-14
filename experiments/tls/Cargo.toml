@@ -5,6 +5,7 @@ version = "0.1.0"
 publish = false
 
 [features]
+plain = []
 openssl = ["dep:openssl"]
 native = ["dep:native-tls"]
 rustls = ["dep:rustls"]
