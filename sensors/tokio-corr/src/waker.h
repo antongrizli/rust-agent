@@ -68,41 +68,15 @@ static word *find_waker(word start, word end, word lo, word hi) {
 }
 
 static void (*wake_val)(word *);
-static word text_lo, text_hi;
-
-static int dispatch_site(word pc) {
-  if (pc < text_lo || pc - text_lo < 64 || pc >= text_hi)
-    return 0;
-#if defined(__aarch64__)
-  uint32_t c[12];
-  memcpy(c, (void *)(pc - sizeof c), sizeof c);
-  if (pc % 4)
-    return 0;
-  if ((c[7] & ~0x3e0u) == 0x91020000 && c[9] >> 26 == 0x25 &&
-      (c[10] & ~0x3e0u) == 0x91040000 && (c[7] & 0x3e0) == (c[10] & 0x3e0) &&
-      c[11] >> 26 == 0x25)
-    return 1;
-  return (c[4] & 0xffff8000) == 0xa9500000 && (c[5] & ~0x3e0u) == 0x91044001 &&
-         (c[6] & ~0x3e0u) == 0xf900801f && c[7] >> 26 == 0x25 &&
-         (c[9] & ~0x3ffu) == 0xf9400400 && (c[11] & ~0x3e0u) == 0xd63f0000;
-#elif defined(__x86_64__)
-  const uint8_t *p = (const void *)pc;
-  if (p[-6] == 0xff && p[-5] == 0x15 && p[-15] == 0x81 &&
-      !memcmp(p - 13, "\x00\x01\0\0", 4) && memmem(p - 40, 20, "\x80\0\0\0", 4))
-    return 1;
-  return p[-3] == 0xff && p[-1] == 8 && memmem(p - 55, 40, "\x08\x01\0\0", 4) &&
-         memmem(p - 24, 20, "\x10\x01\0\0", 4);
-#else
-  return 0;
-#endif
-}
+static void (*wake_ref)(word *);
 
 static void record_wake(word p) {
   if (!current.task || current.task == p || current.ctx.valid != 1)
     return;
   pthread_mutex_lock(stripe(p));
   struct entry *e = slot(p);
-  if (e->key == p) {
+  /* Only propagate wake hint to a context-less driver task (e.g. tokio-postgres, Hyper pool). */
+  if (e->key == p && e->ctx.valid == 0) {
     word state = __atomic_load_n((word *)p, __ATOMIC_ACQUIRE);
     word excluded = state & 0x23;
     if (excluded || e->poll_owner) {
@@ -123,10 +97,15 @@ static void record_wake(word p) {
 }
 
 static void wrapped_val(word *p) {
-  if (current.task && current.ctx.valid == 1 &&
-      dispatch_site((word)__builtin_return_address(0)))
+  if (current.task && current.ctx.valid == 1)
     record_wake((word)p);
   wake_val(p);
+}
+
+static void wrapped_ref(word *p) {
+  if (current.task && current.ctx.valid == 1)
+    record_wake((word)p);
+  wake_ref(p);
 }
 
 #endif

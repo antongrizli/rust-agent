@@ -286,9 +286,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     return 1;
   }
 
-  /* Stage 2 (optional): Hyper / Tokio RawWakerVTable. */
-  text_lo = lo;
-  text_hi = hi;
+  /* Stage 2 (optional): Tokio RawWakerVTable (covers tokio-postgres, Hyper pool, etc.). */
   word *waker = find_waker(relro_lo, relro_hi, lo, hi);
   if (waker && (word)(waker + 4) > end)
     waker = NULL;
@@ -302,7 +300,9 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   active_mask = 1;
   if (waker) {
     wake_val = (void (*)(word *))waker[1];
+    wake_ref = (void (*)(word *))waker[2];
     waker[1] = (word)wrapped_val;
+    waker[2] = (word)wrapped_ref;
     active_mask |= 2;
   }
   if (mprotect((void *)start, end - start, PROT_READ))

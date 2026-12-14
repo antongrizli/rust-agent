@@ -138,6 +138,7 @@ int main(void) {
   word empty_relro[8] = {0};
   assert(find_waker((word)empty_relro, (word)(empty_relro + 8), 0x1000, 0x2000) == NULL);
   (void)wrapped_val;
+  (void)wrapped_ref;
 
   printf("tokio_corr unit tests: ok\n");
   return 0;
