@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+axum = { version = "0.8", optional = true }
 http = "1"
 libc = "0.2"
 rand = "0.9"
+reqwest = { version = "0.13", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
@@ -15,7 +17,10 @@ url = "2"
 
 [features]
 default = []
+axum = ["dep:axum"]
 postgres = ["dep:tokio-postgres"]
+reqwest = ["dep:reqwest"]
+full = ["axum", "postgres", "reqwest"]
 
 [dev-dependencies]
 axum = "0.8"

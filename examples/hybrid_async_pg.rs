@@ -1,162 +1,26 @@
-//! Hybrid LD_PRELOAD + async Tokio + PostgreSQL (`tokio-postgres`) + downstream HTTP demo.
-//! Run under `rust-agent-run --service orders-api --exporter jsonl --spans-out /tmp/spans.jsonl -- ./hybrid_async_pg`
-//! to verify end-to-end span export through `libtls_preload.so` -> `LiveDecoder` -> `BatchProcessor`.
+//! Hybrid LD_PRELOAD + async Tokio + real PostgreSQL (`tokio-postgres`) + downstream HTTP demo.
+//!
+//! Run with `--features full`:
+//!   DATABASE_URL="host=rust-agent-postgres port=5432 user=postgres password=postgres dbname=shop" \
+//!   rust-agent-run --config hybrid-jaeger.json -- ./hybrid_async_pg
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, MatchedPath, OriginalUri, Path, Request};
+use axum::extract::Path;
 use axum::http::StatusCode;
-use axum::middleware::{self, Next};
-use axum::response::Response;
 use axum::routing::post;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpSocket;
 use tokio_postgres::NoTls;
 
-use rust_agent::attributes::{self, Policy};
-use rust_agent::context;
-use rust_agent::postgres::TracedClient;
+use rust_agent::attributes::Policy;
+use rust_agent::axum as agent_axum;
+use rust_agent::postgres::TracedClient as PgClient;
+use rust_agent::reqwest::TracedClient as HttpClient;
 use rust_agent::scope;
-use rust_agent::span::{Attributes, Kind, Outcome, Recorder};
-
-fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + body.len());
-    out.push(tag);
-    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-    out.extend_from_slice(body);
-    out
-}
-
-fn cstr(buf: &[u8]) -> (&str, &[u8]) {
-    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    (
-        std::str::from_utf8(&buf[..nul]).unwrap_or(""),
-        if nul < buf.len() { &buf[nul + 1..] } else { &[] },
-    )
-}
-
-fn row_desc(col: &str) -> Vec<u8> {
-    let mut b = vec![];
-    b.extend_from_slice(&1u16.to_be_bytes());
-    b.extend_from_slice(col.as_bytes());
-    b.push(0);
-    b.extend_from_slice(&0u32.to_be_bytes());
-    b.extend_from_slice(&0u16.to_be_bytes());
-    b.extend_from_slice(&25u32.to_be_bytes());
-    b.extend_from_slice(&(-1i16).to_be_bytes());
-    b.extend_from_slice(&(-1i32).to_be_bytes());
-    b.extend_from_slice(&0u16.to_be_bytes());
-    pg_frame(b'T', &b)
-}
-
-fn data_row(val: &str) -> Vec<u8> {
-    let mut b = vec![];
-    b.extend_from_slice(&1u16.to_be_bytes());
-    b.extend_from_slice(&(val.len() as i32).to_be_bytes());
-    b.extend_from_slice(val.as_bytes());
-    pg_frame(b'D', &b)
-}
-
-async fn spawn_pg_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                loop {
-                    let mut hdr = [0u8; 8];
-                    if sock.read_exact(&mut hdr).await.is_err() { return; }
-                    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                    let code = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-                    if code == 80877103 { let _ = sock.write_all(b"N").await; continue; }
-                    let mut rest = vec![0u8; len.saturating_sub(8)];
-                    if !rest.is_empty() && sock.read_exact(&mut rest).await.is_err() { return; }
-                    break;
-                }
-                let mut g = pg_frame(b'R', &0u32.to_be_bytes());
-                g.extend_from_slice(&pg_frame(b'Z', b"I"));
-                if sock.write_all(&g).await.is_err() { return; }
-
-                let (mut prep, mut port) = (HashMap::<String, String>::new(), HashMap::<String, String>::new());
-                loop {
-                    let (mut tag, mut lb) = ([0u8; 1], [0u8; 4]);
-                    if sock.read_exact(&mut tag).await.is_err() || sock.read_exact(&mut lb).await.is_err() { break; }
-                    let mut body = vec![0u8; (u32::from_be_bytes(lb) as usize).saturating_sub(4)];
-                    if !body.is_empty() && sock.read_exact(&mut body).await.is_err() { break; }
-                    match tag[0] {
-                        b'X' => break,
-                        b'P' => {
-                            let (s, r) = cstr(&body);
-                            let (q, _) = cstr(r);
-                            prep.insert(s.into(), q.into());
-                            let _ = sock.write_all(&pg_frame(b'1', &[])).await;
-                        }
-                        b'B' => {
-                            let (p, r) = cstr(&body);
-                            let (s, _) = cstr(r);
-                            if let Some(q) = prep.get(s).cloned() { port.insert(p.into(), q); }
-                            let _ = sock.write_all(&pg_frame(b'2', &[])).await;
-                        }
-                        b'D' => {
-                            let kind = body.first().copied().unwrap_or(b'S');
-                            let name = cstr(body.get(1..).unwrap_or(&[])).0;
-                            let sql = if kind == b'S' { prep.get(name) } else { port.get(name) }.map(String::as_str).unwrap_or("");
-                            let mut out = vec![];
-                            if kind == b'S' {
-                                let n: u16 = if sql.contains("$1") { 1 } else { 0 };
-                                let mut pd = n.to_be_bytes().to_vec();
-                                if n == 1 { pd.extend_from_slice(&25u32.to_be_bytes()); }
-                                out.extend_from_slice(&pg_frame(b't', &pd));
-                            }
-                            out.extend_from_slice(&row_desc("val"));
-                            let _ = sock.write_all(&out).await;
-                        }
-                        b'E' => {
-                            let (p, _) = cstr(&body);
-                            let sql = port.get(p).map(String::as_str).unwrap_or("");
-                            tokio::time::sleep(Duration::from_millis(2)).await;
-                            let mut out = data_row(if sql.contains("inventory") { "stock=99" } else { "order=ok" });
-                            out.extend_from_slice(&pg_frame(b'C', b"SELECT 1\0"));
-                            let _ = sock.write_all(&out).await;
-                        }
-                        b'S' => { let _ = sock.write_all(&pg_frame(b'Z', b"I")).await; }
-                        b'C' => { let _ = sock.write_all(&pg_frame(b'3', &[])).await; }
-                        _ => {}
-                    }
-                }
-            });
-        }
-    });
-    addr
-}
-
-fn observe(router: Router, recorder: Recorder) -> Router {
-    let policy = Policy::default();
-    router.layer(middleware::from_fn(move |req: Request, next: Next| {
-        let recorder = recorder.clone();
-        let policy = policy.clone();
-        async move {
-            let remote = context::extract(req.headers());
-            let mut span = recorder.start(Kind::Server, remote.as_ref());
-            let uri = req.extensions().get::<OriginalUri>().map(|u| &u.0).unwrap_or_else(|| req.uri());
-            let route = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str);
-            let (name, mut attrs) = attributes::server(req.method(), uri, route, req.version(), req.headers(), &policy);
-            if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-                attributes::add_peer(&mut attrs, *peer);
-            }
-            span.set_request(name, attrs);
-            let ctx = span.context().clone();
-            let resp: Response = scope::within(ctx, next.run(req)).await;
-            let rattrs = attributes::response(Some(resp.version()), resp.headers(), &policy);
-            span.finish(Outcome::Response(resp.status().as_u16()), rattrs);
-            resp
-        }
-    }))
-}
+use rust_agent::span::Recorder;
 
 async fn serve(router: Router) -> SocketAddr {
     let sock = TcpSocket::new_v4().unwrap();
@@ -164,7 +28,11 @@ async fn serve(router: Router) -> SocketAddr {
     let listener = sock.listen(128).unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     addr
 }
@@ -172,79 +40,108 @@ async fn serve(router: Router) -> SocketAddr {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let preload_active = rust_agent::bridge::is_preload_active();
-    eprintln!("hybrid_async_pg: preload_bridge_active={preload_active}");
+    let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=shop".into()
+    });
+    eprintln!("hybrid_async_pg: preload_bridge_active={preload_active} db={db_url}");
 
-    let pg_addr = spawn_pg_server().await;
+    // 1. Downstream Service B (receives enriched order+inventory payload)
     let rec_b = Recorder::hybrid("downstream-api");
-    let addr_b = serve(observe(
-        Router::new().route("/notify", post(|body: String| async move { (StatusCode::CREATED, format!("ok:{body}")) })),
+    let addr_b = serve(agent_axum::observe(
+        Router::new().route(
+            "/notify",
+            post(|body: String| async move { (StatusCode::CREATED, format!("accepted:{body}")) }),
+        ),
         rec_b,
+        Policy::default(),
     ))
     .await;
 
+    // 2. Connect to real PostgreSQL 16 via tokio-postgres & wrap in TracedClient
     let rec_a = Recorder::hybrid("orders-api");
-    let (raw_pg, pg_conn) = tokio_postgres::connect(
-        &format!("host={} port={} user=postgres dbname=shop", pg_addr.ip(), pg_addr.port()),
-        NoTls,
-    )
-    .await
-    .unwrap();
-    tokio::spawn(async move { let _ = pg_conn.await; });
+    let (raw_pg, pg_conn) = tokio_postgres::connect(&db_url, NoTls)
+        .await
+        .expect("connect to PostgreSQL");
+    tokio::spawn(async move {
+        if let Err(e) = pg_conn.await {
+            eprintln!("postgres connection error: {e}");
+        }
+    });
     let pg = Arc::new(
-        TracedClient::new(raw_pg, rec_a.clone())
+        PgClient::new(raw_pg, rec_a.clone())
             .with_database("shop")
-            .with_server(pg_addr.ip().to_string(), pg_addr.port()),
+            .with_server("rust-agent-postgres", 5432),
     );
-    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let policy = Policy::default();
+    let http = HttpClient::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        rec_a.clone(),
+    );
 
-    let rec_for_app = rec_a.clone();
-    let addr_a = serve(observe(
+    // 3. Service A: incoming HTTP -> 2 parallel PostgreSQL queries (join! + scope::spawn) -> outgoing HTTP to Service B
+    let addr_a = serve(agent_axum::observe(
         Router::new().route(
             "/orders/{id}",
             post(move |Path(id): Path<String>| {
                 let pg = pg.clone();
-                let cli = http_client.clone();
-                let rec = rec_for_app.clone();
-                let policy = policy.clone();
+                let http = http.clone();
                 async move {
                     let pg2 = pg.clone();
-                    let q1 = async { pg.query_one("SELECT val FROM orders WHERE id = $1", &[&id]).await.unwrap().get::<_, String>(0) };
-                    let q2 = scope::spawn(async move {
-                        pg2.query_one("SELECT val FROM inventory WHERE sku = 'SECRET'", &[]).await.unwrap().get::<_, String>(0)
+                    let order_fut = async {
+                        let row = pg
+                            .query_one("SELECT sku, amount FROM orders WHERE id = $1", &[&id])
+                            .await
+                            .unwrap();
+                        (row.get::<_, String>(0), row.get::<_, i32>(1))
+                    };
+                    let inv_task = scope::spawn(async move {
+                        let row = pg2
+                            .query_one(
+                                "SELECT stock FROM inventory WHERE sku = 'WIDGET-1' -- internal",
+                                &[],
+                            )
+                            .await
+                            .unwrap();
+                        row.get::<_, i32>(0)
                     });
-                    let (v1, v2) = tokio::join!(q1, q2);
-                    let v2 = v2.unwrap();
+                    let ((sku, amount), stock_res) = tokio::join!(order_fut, inv_task);
+                    let stock = stock_res.unwrap();
 
-                    let parent = scope::current();
-                    let mut cspan = rec.start(Kind::Client, parent.as_ref());
-                    let mut req = cli.post(format!("http://{addr_b}/notify")).body(format!("{id}:{v1}:{v2}")).build().unwrap();
-                    let (cname, cattrs) = attributes::client(req.method(), req.url(), req.headers(), &policy);
-                    cspan.set_request(cname, cattrs);
-                    context::inject(cspan.context(), req.headers_mut());
-                    let resp = cli.execute(req).await.unwrap();
-                    let code = resp.status().as_u16();
-                    cspan.finish(Outcome::Response(code), Attributes::new());
+                    let req = http
+                        .inner()
+                        .post(format!("http://{addr_b}/notify"))
+                        .body(format!("id={id}&sku={sku}&amount={amount}&stock={stock}"))
+                        .build()
+                        .unwrap();
+                    let resp = http.execute(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::CREATED);
                     (StatusCode::OK, resp.text().await.unwrap())
                 }
             }),
         ),
         rec_a,
+        Policy::default(),
     ))
     .await;
 
+    // 4. Fire 4 concurrent overlapping requests
     let caller = reqwest::Client::builder().no_proxy().build().unwrap();
     let mut handles = vec![];
     for i in 0..4usize {
         let c = caller.clone();
         handles.push(tokio::spawn(async move {
-            let r = c.post(format!("http://{addr_a}/orders/ord-{i}")).send().await.unwrap();
+            let r = c
+                .post(format!("http://{addr_a}/orders/ord-{i}"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(r.status(), StatusCode::OK);
-            assert_eq!(r.text().await.unwrap(), format!("ok:ord-{i}:order=ok:stock=99"));
+            let txt = r.text().await.unwrap();
+            assert!(txt.starts_with(&format!("accepted:id=ord-{i}&")), "unexpected body: {txt}");
+            eprintln!("hybrid_async_pg: ord-{i} -> {txt}");
         }));
     }
     for h in handles {
         h.await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
 }
