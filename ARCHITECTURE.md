@@ -1,0 +1,83 @@
+# Архитектура автономного агента `rust-agent`
+
+Зафиксированная целевая модель: **внедрение через `LD_PRELOAD` при перезапуске
+приложения** (без live attach по PID, без пересборки приложения, без
+привилегий ядра в штатном режиме).
+
+## 1. Общая схема
+
+```mermaid
+flowchart LR
+    Bin["Готовый бинарник Rust\n(release / LTO / stripped)"] --> Probe["sensor-probe\n(ELF + .rodata + сигнатуры)"]
+    Probe --> Runner["rust-agent-run\n(автовыбор сенсоров)"]
+
+    Runner -->|"LD_PRELOAD (без привилегий)"| Preload["librust_agent_preload.so\n+ libtls_preload.so"]
+    Runner -->|"stderr tee (если есть Tower)"| Tower["tower-events"]
+    Runner -.->|"fallback для static-crt\n(при наличии CAP_BPF)"| Ebpf["ring-uprobe (libbpf)"]
+
+    Preload -->|"HTTP/1.1, HTTP/2 + HPACK,\nTLS (OpenSSL / ring / aws-lc-rs)"| Live["LiveDecoder\n(потоковый разбор)"]
+    Ebpf --> Live
+    Live --> Batch["span-export\nBatchProcessor\n(очередь + батчи по размеру/таймеру)"]
+    Tower --> Batch
+
+    Batch --> Trait["trait SpanExporter"]
+    Trait --> OTLP["OtlpHttpExporter\n(OpenTelemetry /v1/traces)"]
+    Trait --> OA["OneAgentExporter\n(Dynatrace OneAgent SDK)"]
+    Trait --> JSONL["JsonlExporter / MultiExporter"]
+    Trait --> Custom["Любой новый SDK\n(1 метод export_batch)"]
+```
+
+## 2. Компоненты репозитория
+
+| Компонент | Назначение | Ключевые файлы |
+|---|---|---|
+| **Ядро (`rust-agent`)** | Модель span, W3C-контекст, нормализация путей, фильтрация заголовков | [src/span.rs](src/span.rs), [src/context.rs](src/context.rs), [src/attributes.rs](src/attributes.rs) |
+| **`sensor-probe`** | Read-only инспектор ELF64 (`PT_INTERP`, `DT_NEEDED`, `.rodata`-маркеры, 64/48-байтовые сигнатуры AArch64 и `x86_64` для `ring`/`aws-lc-rs` AES-GCM и ChaCha20-Poly1305) | [sensor-probe/src/elf.rs](sensor-probe/src/elf.rs), [sensor-probe/src/matrix.rs](sensor-probe/src/matrix.rs) |
+| **`preload` (`librust_agent_preload.so`)** | `LD_PRELOAD`-перехват `libc`-сокетов: метрики TCP, открытый HTTP/1.1, TLS ClientHello/ALPN, прокси-участок HTTPS | [preload/README.md](preload/README.md) |
+| **`libtls_preload.so`** | Непривилегированный launch-time перехват TLS в `.init_array` до `main()`: `dlsym(RTLD_NEXT)` для OpenSSL (`SSL_write`/`SSL_read` + `_ex` + активная инъекция W3C `--inject-w3c`) и AArch64-трамплины для статического `rustls` (`ring` и `aws-lc-rs`: `enc`, `dec`, `gcm_gmult` для хвоста HTTP/2) | [experiments/launch-preload/src/tls_preload.c](experiments/launch-preload/src/tls_preload.c) |
+| **`tower-events`** | Адаптер NDJSON-событий `tower_http::trace::on_response` (если приложение уже публикует события Tower) | [tower-events/README.md](tower-events/README.md) |
+| **`span-export`** | Универсальная библиотека непрерывной батчевой выгрузки и подключения SDK (`BatchProcessor`, `SpanExporter`, `OtlpHttpExporter`, `OneAgentExporter`, `JsonlExporter`, `MultiExporter`) | [span-export/README.md](span-export/README.md) |
+| **`rust-agent-run` (`agent-runner`)** | Единая точка запуска: вызывает `sensor-probe`, автоматически включает нужные сенсоры, потоково разбирает HTTP/1.1 и HTTP/2 (HPACK RFC 7541) и непрерывно выгружает батчи через `span-export` | [agent-runner/README.md](agent-runner/README.md) |
+| **`ring-uprobe` (fallback)** | Нативный `libbpf`-помощник для полностью статических бинарников (`static-crt`, без `PT_INTERP`), где `LD_PRELOAD` не загружается | [experiments/rustls-uprobe/README.md](experiments/rustls-uprobe/README.md) |
+
+## 3. Логика автовыбора сенсоров при перезапуске (`--mode auto`)
+
+1. **`sensor-probe`** читает ELF запускаемого бинарника до старта процесса.
+2. Если бинарник динамический (`PT_INTERP` присутствует — стандартный случай для Linux glibc):
+   - **`ld_preload`** (`librust_agent_preload.so`) — TCP-метрики, открытый HTTP/1.1, TLS-метаданные.
+   - **`ld_preload_tls`** (`libtls_preload.so`, без привилегий) — прямой HTTPS HTTP/1.1 и HTTP/2 для `OpenSSL`/`native-tls`, `rustls+ring` и `rustls+aws-lc-rs`, включая `stripped` и `LTO`.
+   - **`tower_events`** — подключается параллельно на копию `stderr`, если в `.rodata` найден маркер `tower_http::trace::on_response`.
+3. Если бинарник статический (`+crt-static`, без `PT_INTERP`):
+   - При наличии `CAP_BPF` и `tracefs` используется fallback **`ebpf_rustls_ring`** (`ring-uprobe`) или **`ebpf_tcp`** (`kprobes`).
+   - При наличии событий Tower — **`tower_events`**.
+
+## 4. Подтверждённая матрица возможностей (Docker Linux ARM64, без правок кода)
+
+Все сценарии подтверждены в Docker с проверкой неизменности SHA-256 бинарников:
+
+| Профиль приложения | Привилегии | Открытый HTTP/1.1 | Прямой HTTPS HTTP/1.1 | Прямой HTTPS HTTP/2 | W3C `CLIENT → SERVER` | Непрерывный батчевый экспорт |
+|---|---|---|---|---|---|---|
+| Динамический Rust + `OpenSSL` / `native-tls` (`stripped`, `silent`) | **не нужны** | ✅ | ✅ | ✅ | ✅ (+ активная инъекция) | ✅ OTLP / OneAgent / JSONL |
+| Динамический Rust + `rustls` (`ring`, `stripped`, `silent`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13 out-of-order) | ✅ (13/13) | ✅ OTLP / OneAgent / JSONL |
+| Динамический Rust + `rustls` (`aws-lc-rs`, LTO+`stripped`, `silent`) | **не нужны** | ✅ | ✅ | ✅ | ✅ | ✅ OTLP / OneAgent / JSONL |
+| Любой Rust с событиями `Tower TraceLayer` (`stripped`, `static-crt`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13) | ✅ (при полях W3C) | ✅ OTLP / OneAgent / JSONL |
+| Полностью статический `static-crt` + `rustls` (`silent`) | `CAP_BPF` (fallback) | — | ✅ (13/13) | ✅ (13/13) | ✅ (13/13) | ✅ OTLP / OneAgent / JSONL |
+
+## 5. Зафиксированные границы и ограничения
+
+* **Внутрипроцессная связь `SERVER → CLIENT` в конкурентном Tokio:** без явного
+  переноса контекста в приложении (`Future::poll` / `tracing::Instrument`)
+  эвристики уровня ОС (`tid`, время) дают 83–92% ложных связей
+  ([async-correlation](experiments/async-correlation/README.md)). Агент
+  осознанно оставляет `parent_span_id = null` на исходящем `CLIENT` (0% ложных
+  связей), но точно коррелирует `CLIENT → удалённый SERVER` по W3C.
+* **Трамплины `rustls` в `libtls_preload.so`:** реализованы для AArch64 (`ring`
+  и `aws-lc-rs` AES-GCM); требуют `mprotect(..., RWX)` на этапе `.init_array`
+  (на системах со строгим SELinux `execmod` для `rustls` нужен eBPF-fallback,
+  для OpenSSL `dlsym` `mprotect` не нужен). Для `x86_64` и `ChaCha20-Poly1305`
+  сигнатуры уже добавлены в `sensor-probe`, трамплины `x86_64` — следующий шаг.
+* **HTTP/1.1 под высокой конкуренцией в `rustls`:** ключи `enc` и `dec` разные,
+  пары сопоставляются по FIFO; для **HTTP/2** этого ограничения нет (точное
+  сопоставление по `stream_id`).
+* **Лимит буфера захвата:** 4096 байт на TLS-запись; кадры `CONTINUATION` пока
+  не собираются.

@@ -56,4 +56,4 @@ sh experiments/launch-preload/run.sh > experiments/launch-preload/results.jsonl
   трамплинов `rustls` может быть запрещён (для OpenSSL `dlsym` `mprotect` не нужен).
 * Связь `SERVER → CLIENT` внутри async Tokio по-прежнему не решается на уровне
   перехвата транспорта без переноса контекста в приложении.
-* Полная зафиксированная архитектура: [docs/architecture.md](../../docs/architecture.md).
+* Полная зафиксированная архитектура: [docs/architecture.md](../../ARCHITECTURE.md).

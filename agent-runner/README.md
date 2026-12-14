@@ -15,7 +15,7 @@ rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
 порциями через [span-export](../span-export/README.md) (`jsonl`, `otlp` HTTP
 `/v1/traces`, `oneagent` SDK адаптер). Флаг `--inject-w3c` включает активную
 инъекцию исходящего W3C `traceparent` на `SSL_write`/`SSL_write_ex`.
-Зафиксированная архитектура: [docs/architecture.md](../docs/architecture.md).
+Зафиксированная архитектура: [docs/architecture.md](../ARCHITECTURE.md).
 
 Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
 `libagent_openssl.so`, а для `rustls` — `ring-uprobe` и `ring_uprobe.bpf.o`
