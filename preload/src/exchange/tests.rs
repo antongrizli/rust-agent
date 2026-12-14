@@ -271,3 +271,21 @@ fn header_limit_includes_terminator() {
         }
     }
 }
+
+#[test]
+fn lazy_addresses_cover_mixed_pipeline() {
+    let mut x = Exchange::new(Kind::Server);
+    let s = Sensor::default();
+    x.feed(true, GET, &s, 0.0, &mut |_| panic!(), |_| {})
+        .unwrap();
+    x.resolve_pending_endpoints(|| panic!("unsampled request"));
+    let mut events = vec![];
+    send(&mut x, true, &[GET, GET].concat(), &s, &mut events);
+    let peer = Some("127.0.0.1:8080".parse().unwrap());
+    x.resolve_pending_endpoints(|| Endpoints { local: None, peer });
+    for _ in 0..3 {
+        send(&mut x, false, EMPTY, &s, &mut events);
+    }
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.endpoints.peer == peer));
+}

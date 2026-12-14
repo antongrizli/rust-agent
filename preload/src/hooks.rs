@@ -58,7 +58,29 @@ fn table(fd: c_int) -> &'static Table {
     &TABLES[fd as usize % TABLES.len()]
 }
 
+fn lock_table(fd: c_int) -> std::sync::LockResult<std::sync::MutexGuard<'static, Slots>> {
+    let shard = table(fd);
+    #[cfg(not(feature = "io-profile"))]
+    return shard.lock();
+    #[cfg(feature = "io-profile")]
+    crate::hooks_profile::LOCK.measure(|| match shard.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Err(err),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            crate::hooks_profile::BUSY.fetch_add(1, Relaxed);
+            shard.lock()
+        }
+    })
+}
+
 fn cookie(fd: c_int) -> Option<u64> {
+    #[cfg(feature = "io-profile")]
+    return crate::hooks_profile::COOKIE.measure(|| read_cookie(fd));
+    #[cfg(not(feature = "io-profile"))]
+    read_cookie(fd)
+}
+
+fn read_cookie(fd: c_int) -> Option<u64> {
     let mut value = 0u64;
     let mut len = size_of::<u64>() as libc::socklen_t;
     let rc = unsafe {
@@ -135,7 +157,7 @@ pub fn register(fd: c_int, kind: Kind, connect: Option<(Instant, Duration)>, err
     }
     exchange.connection = Some(connection);
     config.log.send(kind.into(), "registered", fd as u64, 0);
-    if let Ok(mut map) = table(fd).lock() {
+    if let Ok(mut map) = lock_table(fd) {
         map.insert(
             fd,
             Socket {
@@ -153,6 +175,13 @@ enum Io {
 }
 
 fn address(fd: c_int, local: bool) -> Option<SocketAddr> {
+    #[cfg(feature = "io-profile")]
+    return crate::hooks_profile::ADDRESS.measure(|| read_address(fd, local));
+    #[cfg(not(feature = "io-profile"))]
+    read_address(fd, local)
+}
+
+fn read_address(fd: c_int, local: bool) -> Option<SocketAddr> {
     let mut storage = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
     let mut len = size_of_val(&storage) as libc::socklen_t;
     let get = if local {
@@ -203,7 +232,7 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
     let Some(Some(config)) = CONFIG.get() else {
         return;
     };
-    let Ok(mut map) = table(fd).lock() else {
+    let Ok(mut map) = lock_table(fd) else {
         return;
     };
     let Some(socket) = map.get_mut(&fd) else {
@@ -240,10 +269,6 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
         x.end(true, &mut complete);
         true
     } else {
-        if x.endpoints.peer.is_none() {
-            x.endpoints.local = address(fd, true);
-            x.endpoints.peer = address(fd, false);
-        }
         let request = matches!(event, Io::Receive) == (kind == Kind::Server);
         let mut disabled = false;
         let failed = consume(&mut |bytes| {
@@ -283,6 +308,12 @@ fn observe(fd: c_int, event: Io, consume: impl FnOnce(&mut dyn FnMut(&[u8]) -> b
             )
             .is_err()
         });
+        if request && x.endpoints.peer.is_none() {
+            x.resolve_pending_endpoints(|| crate::exchange::Endpoints {
+                local: address(fd, true),
+                peer: address(fd, false),
+            });
+        }
         if failed {
             config.log.send(kind.into(), "unsupported", fd as u64, 0);
             config.stats.invalid.fetch_add(1, Relaxed);
@@ -321,7 +352,7 @@ fn io_error(fd: c_int, read: bool) {
     };
     crate::preserve_errno(|| {
         let Some(Some(c)) = CONFIG.get() else { return };
-        let Ok(mut slots) = table(fd).lock() else {
+        let Ok(mut slots) = lock_table(fd) else {
             return;
         };
         let Some(mut socket) = slots.remove(&fd) else {
@@ -384,7 +415,7 @@ unsafe extern "C" fn getsockopt(
             let Some(Some(config)) = CONFIG.get() else {
                 return;
             };
-            let Ok(mut slots) = table(fd).lock() else {
+            let Ok(mut slots) = lock_table(fd) else {
                 return;
             };
             let Some(socket) = slots.get_mut(&fd) else {
@@ -494,7 +525,7 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
     let mut pending = None;
     if let Some(Some(_)) = CONFIG.get() {
         crate::preserve_errno(|| {
-            if let Ok(mut map) = table(fd).lock()
+            if let Ok(mut map) = lock_table(fd)
                 && let Some(s) = map.remove(&fd)
                 && s.exchange.active()
                 && cookie(fd) == Some(s.id)

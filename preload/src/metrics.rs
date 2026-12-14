@@ -113,7 +113,7 @@ impl Stats {
         }
     }
     pub fn snapshot(&self, service: &str, capacity: usize, final_report: bool) -> Value {
-        json!({"type":"metrics","final":final_report,"service.name":service,
+        let snapshot = json!({"type":"metrics","final":final_report,"service.name":service,
         "unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "bounds_ns":NS,"bounds_bytes":BYTES,
         "tls.client":self.client.tls.value(),"tls.server":self.server.tls.value(),
@@ -136,7 +136,14 @@ impl Stats {
         "exported":self.exported.load(Relaxed),"queue_lost":self.dropped.load(Relaxed),
         "export_failed":self.failed.load(Relaxed),"write_errors":self.write_errors.load(Relaxed),
         "sampled_out":self.sampled_out.load(Relaxed)
-        }})
+        }});
+        #[cfg(feature = "io-profile")]
+        let snapshot = {
+            let mut value = snapshot;
+            value["agent"]["io_profile"] = crate::hooks_profile::snapshot();
+            value
+        };
+        snapshot
     }
 }
 

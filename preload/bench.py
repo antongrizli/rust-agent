@@ -229,6 +229,14 @@ os.execv(sys.argv[1],sys.argv[1:])
 
 
 async def main():
+    if sys.argv[1:] == ["--io-profile"]:
+        for rate in (1, .1, 0):
+            stats = {}
+            await run("ordinary", True, 6000, bench=True, export_stats=stats,
+                      library="/target/io-profile/release/librust_agent_preload.so",
+                      config={"sample_rate": rate, "runtime": {"metrics_interval_ms": 100}})
+            print(json.dumps(dict(rate=rate, **stats["io_profile"])))
+        return
     if len(sys.argv) == 3 and sys.argv[1] in ("--compare", "--compare-sample10"):
         cfg = {"sample_rate": .1} if sys.argv[1] == "--compare-sample10" else None
         modes = [("control", None), ("before", sys.argv[2]), ("after", LIB)]

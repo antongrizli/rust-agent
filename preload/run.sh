@@ -17,4 +17,5 @@ docker run --rm --platform "$platform" --network none --read-only --tmpfs /tmp \
     python3 -u experiments/observer/disconnect.py /target/ordinary /target/stage2/release/librust_agent_preload.so
     timeout 15 python3 -u preload/wire.py
     timeout 20 python3 -u preload/runtime_test.py
+    timeout 20 python3 -u preload/fd_reuse.py
     python3 -u preload/bench.py'

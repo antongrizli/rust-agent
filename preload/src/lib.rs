@@ -4,6 +4,8 @@ mod config;
 mod exchange;
 mod framing;
 mod hooks;
+#[cfg(feature = "io-profile")]
+mod hooks_profile;
 mod logging;
 mod metrics;
 mod settings;

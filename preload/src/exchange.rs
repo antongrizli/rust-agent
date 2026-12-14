@@ -496,7 +496,7 @@ pub struct Exchange {
     reused: bool,
     input: Stream,
     output: Stream,
-    start: Option<(Instant, SystemTime)>,
+    start: Option<(Instant, Option<SystemTime>)>,
     pending: VecDeque<Pending>,
 }
 impl Exchange {
@@ -519,6 +519,17 @@ impl Exchange {
     }
     pub fn active(&self) -> bool {
         !self.pending.is_empty()
+    }
+    // One read may contain multiple requests, including sampled-out ones.
+    pub fn resolve_pending_endpoints(&mut self, lookup: impl FnOnce() -> Endpoints) {
+        let mut events = self.pending.iter_mut().filter_map(|p| p.event.as_mut());
+        if let Some(first) = events.next() {
+            self.endpoints = lookup();
+            first.endpoints = self.endpoints;
+            for e in events {
+                e.endpoints = self.endpoints;
+            }
+        }
     }
     pub fn feed(
         &mut self,
@@ -572,11 +583,18 @@ impl Exchange {
                 continue;
             }
             if request && self.start.is_none() {
-                self.start = Some((Instant::now(), SystemTime::now()))
+                let start = Instant::now();
+                let sampled = rate >= 1.0 || (rate > 0.0 && rand::random::<f64>() < rate);
+                self.start = Some((start, sampled.then(SystemTime::now)))
             }
             if !request
                 && stream.buf.is_empty()
                 && let Some(p) = self.pending.front_mut()
+                && (p
+                    .event
+                    .as_ref()
+                    .is_some_and(|e| e.timing.first_byte.is_none())
+                    || p.measurement.as_ref().is_some_and(|m| m.first.is_none()))
             {
                 let elapsed = p.start.elapsed();
                 if let Some(e) = &mut p.event {
@@ -629,13 +647,7 @@ impl Exchange {
                 let mut event = if excluded {
                     log("excluded");
                     None
-                } else if rate == 0.0 || (rate < 1.0 && rand::random::<f64>() >= rate) {
-                    if let Some(c) = &self.connection {
-                        c.stats().sampled_out.fetch_add(1, Relaxed);
-                    }
-                    log("sampled_out");
-                    None
-                } else {
+                } else if let Some(wall) = wall {
                     log("request");
                     let mut query_mask = 0u16;
                     if !s.query_keys.is_empty() {
@@ -680,6 +692,12 @@ impl Exchange {
                         },
                         response: Size::default(),
                     })
+                } else {
+                    if let Some(c) = &self.connection {
+                        c.stats().sampled_out.fetch_add(1, Relaxed);
+                    }
+                    log("sampled_out");
+                    None
                 };
                 if let Some(e) = &mut event
                     && !e.budget_ok()
