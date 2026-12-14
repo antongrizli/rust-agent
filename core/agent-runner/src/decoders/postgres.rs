@@ -106,6 +106,7 @@ struct PendingQuery {
     is_ping: bool,
     wait_for_ready: bool,
     error_code: Option<String>,
+    last_data_ts: Option<u64>,
 }
 
 pub struct PgDecoder {
@@ -157,6 +158,7 @@ impl PgDecoder {
             is_ping,
             wait_for_ready,
             error_code: None,
+            last_data_ts: None,
         });
     }
 
@@ -304,11 +306,16 @@ impl PgDecoder {
         } else if l.dir == 'R' {
             for (tag, body) in &frames {
                 match *tag {
+                    b'D' => {
+                        if let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::front_mut) {
+                            p.last_data_ts = Some(l.ts);
+                        }
+                    }
                     b'C' | b'I' | b's' => {
                         // 'C' = CommandComplete, 'I' = EmptyQueryResponse,
                         // 's' = PortalSuspended (sent by Postgres on Execute with max_rows=1, e.g. sqlx fetch_one()).
-                        // Multi-statement Simple Queries ('Q') emit multiple 'C' messages
-                        // before one final 'Z' (ReadyForQuery).
+                        // For 's', sqlx returns the row to the app immediately on DataRow ('D') and may lazily
+                        // drain 's'+'Z' on connection Drop after HTTP 200 OK; use last_data_ts when available.
                         let wait_ready = self
                             .pending
                             .get(&l.conn)
@@ -318,7 +325,12 @@ impl PgDecoder {
                             && let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front)
                             && !p.is_ping
                         {
-                            out.push(self.build_span(p, l.ts, None, None, next_id));
+                            let end_ts = if *tag == b's' {
+                                p.last_data_ts.unwrap_or(l.ts)
+                            } else {
+                                l.ts
+                            };
+                            out.push(self.build_span(p, end_ts, None, None, next_id));
                         }
                     }
                     b'E' => {

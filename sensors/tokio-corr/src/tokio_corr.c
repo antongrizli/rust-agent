@@ -33,6 +33,8 @@ typedef void (*poll_fn)(word *);
 static struct {
   word *table;
   poll_fn poll;
+  poll_fn dealloc;
+  uint8_t dealloc_idx;
 } hooks[256];
 static unsigned hook_count;
 static int active_mask; /* 0 = off, 1 = Vtable, 3 = Vtable + Hyper Waker */
@@ -126,6 +128,41 @@ static void finish_poll(word p, const void *owner_token) {
   pthread_mutex_unlock(stripe(p));
 }
 
+static void drop_task(word p) {
+  pthread_mutex_lock(stripe(p));
+  struct entry *e = slot(p);
+  if (e->key == p)
+    *e = (struct entry){0};
+  pthread_mutex_unlock(stripe(p));
+}
+
+static poll_fn find_hook(word *task, int is_dealloc) {
+  word *v = (word *)task[2];
+  for (unsigned i = 0; i < hook_count; i++) {
+    if (hooks[i].table == v)
+      return is_dealloc ? hooks[i].dealloc : hooks[i].poll;
+  }
+  /* Legacy Tokio 1.x may store vtable at a different Header word offset (e.g. task[1..6]). */
+  for (unsigned off = 1; off <= 6; off++) {
+    if (off == 2)
+      continue;
+    word *cand = (word *)task[off];
+    for (unsigned i = 0; i < hook_count; i++) {
+      if (hooks[i].table == cand)
+        return is_dealloc ? hooks[i].dealloc : hooks[i].poll;
+    }
+  }
+  return NULL;
+}
+
+__attribute__((unused)) static void observed_dealloc(word *task) {
+  poll_fn target = find_hook(task, 1);
+  drop_task((word)task);
+  if (!target)
+    __builtin_trap();
+  target(task);
+}
+
 static void observed_poll(word *task) {
   struct frame saved = current;
   struct task_ctx prev_tls = {.valid = 0};
@@ -134,28 +171,7 @@ static void observed_poll(word *task) {
       tls_get_ctx(prev_tls.trace_id, prev_tls.span_id, &prev_tls.flags))
     prev_tls.valid = 1;
 
-  word *v = (word *)task[2];
-  poll_fn target = NULL;
-  for (unsigned i = 0; i < hook_count; i++) {
-    if (hooks[i].table == v) {
-      target = hooks[i].poll;
-      break;
-    }
-  }
-  if (!target) {
-    /* Legacy Tokio 1.x may store vtable at a different Header word offset (e.g. task[1..6]). */
-    for (unsigned off = 1; off <= 6 && !target; off++) {
-      if (off == 2)
-        continue;
-      word *cand = (word *)task[off];
-      for (unsigned i = 0; i < hook_count; i++) {
-        if (hooks[i].table == cand) {
-          target = hooks[i].poll;
-          break;
-        }
-      }
-    }
-  }
+  poll_fn target = find_hook(task, 0);
   if (!target)
     __builtin_trap();
 
@@ -291,7 +307,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
       return 1;
     }
     shape = candidate;
-    hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0]};
+    hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[2], 2};
   }
   /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), strictly gated by poll_shape. */
   if (hook_count == 0) {
@@ -309,7 +325,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
         return 1;
       }
       shape = candidate;
-      hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0]};
+      hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[1], 1};
       v += 5;
     }
   }
@@ -334,8 +350,10 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     hook_count = 0;
     return 1;
   }
-  for (unsigned i = 0; i < hook_count; i++)
+  for (unsigned i = 0; i < hook_count; i++) {
     hooks[i].table[0] = (word)observed_poll;
+    hooks[i].table[hooks[i].dealloc_idx] = (word)observed_dealloc;
+  }
   active_mask = 1;
   if (waker) {
     wake_val = (void (*)(word *))waker[1];
