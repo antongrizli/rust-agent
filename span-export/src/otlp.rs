@@ -97,52 +97,101 @@ pub fn encode_otlp_json(batch: &[SpanRecord]) -> Value {
     json!({ "resourceSpans": resource_spans })
 }
 
-pub struct OtlpHttpExporter {
+pub(crate) struct HttpTransport {
     addr: String,
     host: String,
+    hostname: String,
     path: String,
-    headers: Vec<(String, String)>,
+    use_tls: bool,
     timeout: Duration,
-    max_retries: usize,
-    base_backoff: Duration,
+    #[cfg(feature = "tls")]
+    tls_cfg: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
 
-impl OtlpHttpExporter {
-    /// Parses `http://host:port/v1/traces` (OTLP/HTTP JSON endpoint).
-    pub fn from_endpoint(endpoint: &str, headers: Vec<(String, String)>) -> Result<Self, String> {
-        let rest = endpoint
-            .strip_prefix("http://")
-            .ok_or_else(|| "OtlpHttpExporter requires an http:// endpoint".to_owned())?;
+impl HttpTransport {
+    pub(crate) fn parse(endpoint: &str, default_path: &str, timeout: Duration) -> Result<Self, String> {
+        let (use_tls, rest) = if let Some(r) = endpoint.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = endpoint.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err("endpoint requires an http:// or https:// scheme".to_owned());
+        };
         let (host_port, path) = match rest.find('/') {
             Some(i) => (&rest[..i], rest[i..].to_owned()),
-            None => (rest, "/v1/traces".to_owned()),
+            None => (rest, default_path.to_owned()),
         };
-        let addr = if host_port.contains(':') {
-            host_port.to_owned()
-        } else {
-            format!("{host_port}:80")
+        let default_port = if use_tls { 443 } else { 80 };
+        let (hostname, addr) = match host_port.rsplit_once(':') {
+            Some((h, _)) => (h.to_owned(), host_port.to_owned()),
+            None => (host_port.to_owned(), format!("{host_port}:{default_port}")),
         };
+        #[cfg(not(feature = "tls"))]
+        if use_tls {
+            return Err("https:// endpoint requires the `tls` feature".to_owned());
+        }
+        #[cfg(feature = "tls")]
+        let tls_cfg = if use_tls { Some(Self::build_tls_config(None)?) } else { None };
         Ok(Self {
             addr,
             host: host_port.to_owned(),
+            hostname,
             path,
-            headers,
-            timeout: Duration::from_secs(3),
-            max_retries: 2,
-            base_backoff: Duration::from_millis(50),
+            use_tls,
+            timeout,
+            #[cfg(feature = "tls")]
+            tls_cfg,
         })
     }
 
-    pub fn with_retries(mut self, max_retries: usize, base_backoff: Duration) -> Self {
-        self.max_retries = max_retries;
-        self.base_backoff = base_backoff;
-        self
+    #[cfg(feature = "tls")]
+    fn build_tls_config(extra_ca_der: Option<&[u8]>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(der) = extra_ca_der {
+            roots
+                .add(rustls_pki_types::CertificateDer::from(der.to_vec()))
+                .map_err(|e| format!("invalid CA DER: {e}"))?;
+        } else {
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+        }
+        #[allow(deprecated)]
+        let cfg = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(std::sync::Arc::new(cfg))
     }
 
-    fn send_once(&self, wire: &[u8]) -> Result<u16, String> {
-        let mut stream = TcpStream::connect(&self.addr).map_err(|e| e.to_string())?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_ca_der(&mut self, ca_der: &[u8]) -> Result<(), String> {
+        if self.use_tls {
+            self.tls_cfg = Some(Self::build_tls_config(Some(ca_der))?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn build_post(&self, body: &[u8], headers: &[(String, String)]) -> Vec<u8> {
+        let mut req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            self.path,
+            self.host,
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(body);
+        wire
+    }
+
+    fn exchange<S: Read + Write>(&self, stream: &mut S, wire: &[u8]) -> Result<u16, String> {
         stream.write_all(wire).map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
         let mut resp = [0u8; 256];
@@ -162,6 +211,61 @@ impl OtlpHttpExporter {
             Err(format!("status {code} ({status_line})"))
         }
     }
+
+    pub(crate) fn send_once(&self, wire: &[u8]) -> Result<u16, String> {
+        let mut stream = TcpStream::connect(&self.addr).map_err(|e| e.to_string())?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        if self.use_tls {
+            #[cfg(feature = "tls")]
+            {
+                let cfg = self.tls_cfg.as_ref().ok_or("missing TLS config")?.clone();
+                let name = rustls_pki_types::ServerName::try_from(self.hostname.clone())
+                    .map_err(|e| e.to_string())?;
+                let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| e.to_string())?;
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                return self.exchange(&mut tls, wire);
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                let _ = &self.hostname;
+                return Err("TLS not enabled".into());
+            }
+        }
+        self.exchange(&mut stream, wire)
+    }
+}
+
+pub struct OtlpHttpExporter {
+    transport: HttpTransport,
+    headers: Vec<(String, String)>,
+    max_retries: usize,
+    base_backoff: Duration,
+}
+
+impl OtlpHttpExporter {
+    /// Parses `http://host:port/v1/traces` or `https://host:port/v1/traces`.
+    pub fn from_endpoint(endpoint: &str, headers: Vec<(String, String)>) -> Result<Self, String> {
+        let transport = HttpTransport::parse(endpoint, "/v1/traces", Duration::from_secs(3))?;
+        Ok(Self {
+            transport,
+            headers,
+            max_retries: 2,
+            base_backoff: Duration::from_millis(50),
+        })
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn with_ca_der(mut self, ca_der: &[u8]) -> Result<Self, String> {
+        self.transport.set_ca_der(ca_der)?;
+        Ok(self)
+    }
+
+    pub fn with_retries(mut self, max_retries: usize, base_backoff: Duration) -> Self {
+        self.max_retries = max_retries;
+        self.base_backoff = base_backoff;
+        self
+    }
 }
 
 impl SpanExporter for OtlpHttpExporter {
@@ -171,22 +275,11 @@ impl SpanExporter for OtlpHttpExporter {
 
     fn export_batch(&mut self, batch: &[SpanRecord]) -> Result<(), String> {
         let body = serde_json::to_vec(&encode_otlp_json(batch)).map_err(|e| e.to_string())?;
-        let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.path,
-            self.host,
-            body.len()
-        );
-        for (k, v) in &self.headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        let mut wire = req.into_bytes();
-        wire.extend_from_slice(&body);
+        let wire = self.transport.build_post(&body, &self.headers);
 
         let mut last_err = String::new();
         for attempt in 0..=self.max_retries {
-            match self.send_once(&wire) {
+            match self.transport.send_once(&wire) {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     last_err = e;

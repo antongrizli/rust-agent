@@ -205,4 +205,121 @@ mod tests {
         let metrics = body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"].as_array().unwrap();
         assert!(metrics.len() >= 4);
     }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn otlp_https_exports_traces_and_metrics_over_tls() {
+        use rustls::ServerConfig;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("span-export-tls-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ca_key = dir.join("ca.key");
+        let ca_pem = dir.join("ca.pem");
+        let ca_der_path = dir.join("ca.der");
+        let leaf_key_pem = dir.join("leaf.key");
+        let leaf_key_der = dir.join("leaf.key.der");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_der_path = dir.join("leaf.der");
+        let ext_file = dir.join("ext.cnf");
+        std::fs::write(
+            &ext_file,
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        )
+        .unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("openssl").args(args).status().expect("openssl required");
+            assert!(st.success(), "openssl failed: {args:?}");
+        };
+        run(&[
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1", "-subj", "/CN=Test CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", ca_key.to_str().unwrap(),
+            "-out", ca_pem.to_str().unwrap(),
+        ]);
+        run(&["x509", "-in", ca_pem.to_str().unwrap(), "-outform", "DER", "-out", ca_der_path.to_str().unwrap()]);
+        run(&[
+            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-subj", "/CN=localhost",
+            "-keyout", leaf_key_pem.to_str().unwrap(),
+            "-out", leaf_csr.to_str().unwrap(),
+        ]);
+        run(&[
+            "x509", "-req", "-in", leaf_csr.to_str().unwrap(),
+            "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(), "-CAcreateserial",
+            "-days", "1", "-extfile", ext_file.to_str().unwrap(),
+            "-outform", "DER", "-out", leaf_der_path.to_str().unwrap(),
+        ]);
+        run(&[
+            "pkcs8", "-topk8", "-nocrypt", "-in", leaf_key_pem.to_str().unwrap(),
+            "-outform", "DER", "-out", leaf_key_der.to_str().unwrap(),
+        ]);
+
+        let ca_der = std::fs::read(&ca_der_path).unwrap();
+        let cert_der = std::fs::read(&leaf_der_path).unwrap();
+        let key_der = std::fs::read(&leaf_key_der).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        #[allow(deprecated)]
+        let srv_cfg = Arc::new(
+            ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+                )
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec2 = received.clone();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = vec![0u8; 8192];
+                let n = tls.read(&mut buf).unwrap();
+                rec2.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                let _ = tls.flush();
+            }
+        });
+
+        let mut trace_exp = OtlpHttpExporter::from_endpoint(
+            &format!("https://127.0.0.1:{port}/v1/traces"),
+            vec![("Authorization".into(), "Bearer test".into())],
+        )
+        .unwrap()
+        .with_ca_der(&ca_der)
+        .unwrap();
+        trace_exp.export_batch(&[sample_span("SERVER", "/tls", 200)]).unwrap();
+
+        let metrics_exp = OtlpMetricsExporter::from_endpoint(
+            &format!("https://127.0.0.1:{port}/v1/metrics"),
+        )
+        .unwrap()
+        .with_ca_der(&ca_der)
+        .unwrap();
+        let snap = MetricSnapshot::from_preload_json(
+            r#"{"tls.server":{"tls13":1}}"#, "orders", 1_000,
+        )
+        .unwrap();
+        metrics_exp.export_snapshot(&snap).unwrap();
+
+        srv.join().unwrap();
+        let reqs = received.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("POST /v1/traces HTTP/1.1"));
+        assert!(reqs[0].contains("Authorization: Bearer test"));
+        assert!(reqs[1].starts_with("POST /v1/metrics HTTP/1.1"));
+    }
 }

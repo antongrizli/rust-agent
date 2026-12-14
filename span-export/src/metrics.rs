@@ -1,8 +1,7 @@
 //! OpenTelemetry OTLP/HTTP JSON Metrics exporter (/v1/metrics) for TCP/TLS/agent counters.
+use crate::otlp::HttpTransport;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -83,57 +82,34 @@ pub fn encode_otlp_metrics_json(snap: &MetricSnapshot) -> Value {
 }
 
 pub struct OtlpMetricsExporter {
-    addr: String,
-    host: String,
-    path: String,
-    timeout: Duration,
+    transport: HttpTransport,
+    headers: Vec<(String, String)>,
 }
 
 impl OtlpMetricsExporter {
+    /// Parses `http://host:port/v1/metrics` or `https://host:port/v1/metrics`.
     pub fn from_endpoint(endpoint: &str) -> Result<Self, String> {
-        let rest = endpoint
-            .strip_prefix("http://")
-            .ok_or_else(|| "OtlpMetricsExporter requires an http:// endpoint".to_owned())?;
-        let (host_port, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_owned()),
-            None => (rest, "/v1/metrics".to_owned()),
-        };
-        let addr = if host_port.contains(':') {
-            host_port.to_owned()
-        } else {
-            format!("{host_port}:80")
-        };
-        Ok(Self {
-            addr,
-            host: host_port.to_owned(),
-            path,
-            timeout: Duration::from_secs(2),
-        })
+        let transport = HttpTransport::parse(endpoint, "/v1/metrics", Duration::from_secs(2))?;
+        Ok(Self { transport, headers: Vec::new() })
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn with_ca_der(mut self, ca_der: &[u8]) -> Result<Self, String> {
+        self.transport.set_ca_der(ca_der)?;
+        Ok(self)
     }
 
     pub fn export_snapshot(&self, snap: &MetricSnapshot) -> Result<(), String> {
         let body = serde_json::to_vec(&encode_otlp_metrics_json(snap)).map_err(|e| e.to_string())?;
-        let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.path,
-            self.host,
-            body.len()
-        );
-        let mut wire = req.into_bytes();
-        wire.extend_from_slice(&body);
-        let mut stream = TcpStream::connect(&self.addr).map_err(|e| e.to_string())?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
-        stream.write_all(&wire).map_err(|e| e.to_string())?;
-        stream.flush().map_err(|e| e.to_string())?;
-        let mut resp = [0u8; 256];
-        let n = stream.read(&mut resp).map_err(|e| e.to_string())?;
-        let line = std::str::from_utf8(&resp[..n]).ok().and_then(|s| s.lines().next()).unwrap_or("");
-        let code: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        if (200..300).contains(&code) {
-            Ok(())
-        } else {
-            Err(format!("OTLP metrics endpoint returned {code}"))
-        }
+        let wire = self.transport.build_post(&body, &self.headers);
+        self.transport
+            .send_once(&wire)
+            .map(|_| ())
+            .map_err(|e| format!("OTLP metrics export failed: {e}"))
     }
 }

@@ -80,6 +80,42 @@ if ARCH == "arm64":
 else:
     # On x86_64, also verify AES-GCM (requests >= 96B captured by aesni_gcm_decrypt, responses by aesni_gcm_encrypt).
     run_chacha_preload("ECDHE-RSA-AES128-GCM-SHA256", "aes128_gcm")
+    # Also verify x86_64 AES-GCM CLIENT receiving short <96B responses (captured by aes_hw_ctr32_encrypt_blocks!).
+    import threading
+    ev = Path("/tmp/amd64-aes128_gcm_short_read.ev")
+    ev.unlink(missing_ok=True)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.minimum_version = sctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    sctx.set_ciphers("ECDHE-RSA-AES128-GCM-SHA256")
+    sctx.load_cert_chain("cert.pem", "key.pem")
+    srv_sock = socket.create_server(("127.0.0.1", 0))
+    srv_port = srv_sock.getsockname()[1]
+    neg_holder = []
+
+    def serve():
+        conn, _ = srv_sock.accept()
+        with conn, sctx.wrap_socket(conn, server_side=True) as tls:
+            neg_holder.append(tls.cipher()[0])
+            for rq, rs in exchanges():
+                d = b""
+                while len(d) < len(rq):
+                    d += tls.recv(len(rq) - len(d))
+                assert d == rq
+                tls.sendall(rs)
+        srv_sock.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    env = dict(ENV, LD_PRELOAD=str(PRELOAD), RUST_AGENT_TLS_EVENTS=str(ev))
+    p = subprocess.run([str(BIN), str(srv_port)], capture_output=True, env=env, timeout=15)
+    t.join(10)
+    assert p.returncode == 0, p.stderr
+    lines = ev.read_text().splitlines()
+    reqs = [l for l in lines if "GET /TLS_TEST_ONLY/" in l]
+    resps = [l for l in lines if "HTTP/1.1 200 OK" in l or "HTTP/1.1 503 Busy" in l]
+    emit(arch=ARCH, label="aes128_gcm_short_read_client", negotiated_cipher=neg_holder[0],
+         total_events=len(lines), captured_requests=len(reqs), captured_responses=len(resps))
+    assert len(reqs) == 2 and len(resps) == 2, (ARCH, "short_read", lines)
 
 assert BEFORE == hashlib.sha256(BIN.read_bytes()).hexdigest()
 emit(arch=ARCH, kind="sha256_unchanged")

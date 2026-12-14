@@ -6,6 +6,13 @@ publish = false
 
 [workspace]
 
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "=0.8.5", optional = true }
+rustls-pki-types = { version = "=1.16.0", optional = true }
