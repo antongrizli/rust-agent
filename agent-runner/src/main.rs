@@ -220,6 +220,7 @@ fn main() -> ExitCode {
     let tool = |n: &str| bin_dir.join(n);
     let preload_lib = env::var_os("RUST_AGENT_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("librust_agent_preload.so"));
     let openssl_lib = env::var_os("RUST_AGENT_OPENSSL_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libagent_openssl.so"));
+    let tls_preload_lib = env::var_os("RUST_AGENT_TLS_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libtls_preload.so"));
 
     let target = if let Some(pid) = o.attach_pid {
         match fs::read_link(format!("/proc/{pid}/exe")) {
@@ -253,6 +254,7 @@ fn main() -> ExitCode {
         tower_markers: marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: o.attach_pid.is_none() && preload_lib.exists(),
+        tls_preload_lib: o.attach_pid.is_none() && tls_preload_lib.exists(),
         tower_bin: o.attach_pid.is_none() && tool("tower-events").exists(),
         bpftrace: in_path("bpftrace"),
         ring_uprobe: ring_bin.exists() && ring_obj.exists(),
@@ -281,6 +283,7 @@ fn main() -> ExitCode {
     let mut tower = None;
     let mut tower_reader = None;
     let mut tee = None;
+    let mut tls_tail: Option<(Arc<AtomicBool>, thread::JoinHandle<usize>)> = None;
 
     let pid = if let Some(attach_pid) = o.attach_pid {
         attach_pid
@@ -294,6 +297,55 @@ fn main() -> ExitCode {
             c.args(&o.cmd[1..]);
             c
         };
+        let mut preload_libs: Vec<String> = vec![];
+        if has(Strategy::PreloadTls) {
+            let ev_file = tmp.join("tls-events.log");
+            let _ = fs::write(&ev_file, "");
+            preload_libs.push(tls_preload_lib.display().to_string());
+            cmd.env("RUST_AGENT_TLS_EVENTS", &ev_file);
+            let done = Arc::new(AtomicBool::new(false));
+            let d2 = done.clone();
+            let b_tls = batcher.clone();
+            let (srv_role, svc, is_rustls) = (o.server, o.service.clone(), !facts.libssl);
+            let handle = thread::spawn(move || {
+                let mut dec = LiveDecoder::new(
+                    srv_role,
+                    svc,
+                    if is_rustls { "preload_rustls_trampoline" } else { "preload_ssl_interpose" }.into(),
+                    is_rustls,
+                );
+                let mut count = 0usize;
+                let Ok(f) = fs::File::open(&ev_file) else { return 0 };
+                let mut r = BufReader::new(f);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match r.read_line(&mut line) {
+                        Ok(0) => {
+                            if d2.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            if !trimmed.is_empty() {
+                                count += 1;
+                                for span in dec.push_line(now_ns(), trimmed) {
+                                    b_tls.enqueue(span);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for span in dec.finish() {
+                    b_tls.enqueue(span);
+                }
+                count
+            });
+            tls_tail = Some((done, handle));
+        }
         if has(Strategy::Preload) {
             let cfg = tmp.join("agent.json");
             let conf = json!({"enabled": true, "service_name": o.service,
@@ -301,11 +353,14 @@ fn main() -> ExitCode {
                 "runtime": {"metrics_interval_ms": 10000, "shutdown_ms": 500}});
             let _ = fs::write(&cfg, conf.to_string());
             let lib = if facts.libssl && openssl_lib.exists() { &openssl_lib } else { &preload_lib };
-            let mut v = lib.display().to_string();
+            preload_libs.push(lib.display().to_string());
+            cmd.env("RUST_AGENT_CONFIG", &cfg);
+        }
+        if !preload_libs.is_empty() {
             if let Some(old) = env::var_os("LD_PRELOAD").filter(|s| !s.is_empty()) {
-                v = format!("{v}:{}", old.to_string_lossy());
+                preload_libs.push(old.to_string_lossy().into_owned());
             }
-            cmd.env("LD_PRELOAD", v).env("RUST_AGENT_CONFIG", &cfg);
+            cmd.env("LD_PRELOAD", preload_libs.join(":"));
         }
         cmd.stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
@@ -438,6 +493,11 @@ fn main() -> ExitCode {
     };
 
     if let Some(t) = tee { let _ = t.join(); }
+    if let Some((done, h)) = tls_tail {
+        done.store(true, Ordering::SeqCst);
+        let n = h.join().unwrap_or(0);
+        notes.push(format!("preload_tls_events={n}"));
+    }
     let mut tcp = Value::Null;
     if let Some(p) = probe {
         let (raw_events, tcp_lines) = stop_live_probe(p);

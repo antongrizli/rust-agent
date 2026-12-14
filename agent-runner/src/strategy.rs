@@ -2,6 +2,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
     Preload,
+    PreloadTls,
     Tower,
     EbpfOpenssl,
     EbpfRustls,
@@ -12,6 +13,7 @@ impl Strategy {
     pub fn name(self) -> &'static str {
         match self {
             Strategy::Preload => "ld_preload",
+            Strategy::PreloadTls => "ld_preload_tls",
             Strategy::Tower => "tower_events",
             Strategy::EbpfOpenssl => "ebpf_openssl",
             Strategy::EbpfRustls => "ebpf_rustls_ring",
@@ -37,6 +39,7 @@ pub struct Facts {
     pub tower_markers: bool,
     pub bpf_ok: bool,
     pub preload_lib: bool,
+    pub tls_preload_lib: bool,
     pub tower_bin: bool,
     pub bpftrace: bool,
     pub ring_uprobe: bool,
@@ -44,6 +47,7 @@ pub struct Facts {
 
 pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let preload = f.pt_interp && f.libc_io && f.preload_lib;
+    let preload_tls = f.pt_interp && f.tls_preload_lib && (f.libssl || f.rustls_ring);
     let tower = f.tower_markers && f.tower_bin;
     let openssl_ok = f.bpf_ok && f.libssl && (f.ring_uprobe || f.bpftrace);
     let rustls_ok = f.bpf_ok && f.rustls_ring && f.ring_uprobe;
@@ -51,6 +55,10 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let mut out = vec![];
     if matches!(mode, Mode::Auto | Mode::Preload) && preload {
         out.push(Strategy::Preload);
+    }
+    // Unprivileged launch-time TLS preload when eBPF is unavailable (or explicit preload mode).
+    if preload_tls && (mode == Mode::Preload || (mode == Mode::Auto && !openssl_ok && !rustls_ok)) {
+        out.push(Strategy::PreloadTls);
     }
     if matches!(mode, Mode::Auto | Mode::Tower) && tower {
         out.push(Strategy::Tower);
@@ -123,6 +131,14 @@ mod tests {
         assert_eq!(select(&f, Mode::Ebpf), [Strategy::EbpfRustls]);
         let static_f = Facts { pt_interp: false, libc_io: false, ..f };
         assert_eq!(select(&static_f, Mode::Auto), [Strategy::EbpfRustls]);
+    }
+
+    #[test]
+    fn unprivileged_auto_selects_preload_tls_for_rustls_and_openssl() {
+        let f = Facts { rustls_ring: true, tls_preload_lib: true, bpf_ok: false, ..dynamic() };
+        assert_eq!(select(&f, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
+        let ssl = Facts { libssl: true, tls_preload_lib: true, bpf_ok: false, ..dynamic() };
+        assert_eq!(select(&ssl, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
     }
 
     #[test]
