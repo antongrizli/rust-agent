@@ -29,6 +29,7 @@
     "tls_openssl": true,
     "http_plain": true,
     "postgres": true,
+    "redis": true,
     "tower_events": true,
     "metrics": true,
     "crash_flush": true

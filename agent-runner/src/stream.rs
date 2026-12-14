@@ -1,6 +1,6 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
-use crate::{http1, http2, postgres};
+use crate::{http1, http2, postgres, redis};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -28,6 +28,8 @@ pub struct LiveDecoder {
     traceparent_extract: bool,
     postgres_enabled: bool,
     pg: postgres::PgDecoder,
+    redis_enabled: bool,
+    redis: redis::RedisDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_by_conn: HashMap<(bool, String), Pending>,
@@ -46,6 +48,7 @@ impl LiveDecoder {
     /// Auto-detects SERVER and CLIENT spans per connection/stream direction.
     pub fn new_auto(service: String, source: String, fifo_h1: bool) -> Self {
         let pg = postgres::PgDecoder::new(service.clone(), source.clone());
+        let redis = redis::RedisDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -55,6 +58,8 @@ impl LiveDecoder {
             traceparent_extract: true,
             postgres_enabled: true,
             pg,
+            redis_enabled: true,
+            redis,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_by_conn: HashMap::new(),
@@ -84,6 +89,11 @@ impl LiveDecoder {
 
     pub fn with_postgres(mut self, enabled: bool) -> Self {
         self.postgres_enabled = enabled;
+        self
+    }
+
+    pub fn with_redis(mut self, enabled: bool) -> Self {
+        self.redis_enabled = enabled;
         self
     }
 
@@ -296,7 +306,7 @@ impl LiveDecoder {
             self.process_h1(&line, out);
             self.process_h2(&line, out);
         }
-        if self.postgres_enabled {
+        if self.postgres_enabled || self.redis_enabled {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
                 rnd_seq = rnd_seq.wrapping_add(1);
@@ -310,7 +320,12 @@ impl LiveDecoder {
                 }
                 format!("{:0w$x}", rnd_seq | 1, w = bytes * 2)
             };
-            self.pg.process(&line, out, &mut next_id);
+            if self.postgres_enabled {
+                self.pg.process(&line, out, &mut next_id);
+            }
+            if self.redis_enabled {
+                self.redis.process(&line, out, &mut next_id);
+            }
             self.rnd_seq = rnd_seq;
         }
     }
@@ -387,13 +402,18 @@ impl LiveDecoder {
         for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
             out.push(self.build_span(p, end_ts, None, Some(sig_name)));
         }
-        if self.postgres_enabled {
+        if self.postgres_enabled || self.redis_enabled {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
                 rnd_seq = rnd_seq.wrapping_add(1);
                 format!("{:0w$x}", rnd_seq | 1, w = bytes * 2)
             };
-            self.pg.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
+            if self.postgres_enabled {
+                self.pg.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
+            }
+            if self.redis_enabled {
+                self.redis.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
+            }
             self.rnd_seq = rnd_seq;
         }
         out

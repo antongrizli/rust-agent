@@ -34,6 +34,7 @@ static int enable_openssl = 1;
 static int enable_plain = 1;
 static int capture_plain_http = 0;
 static int enable_postgres = 1;
+static int enable_redis = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
 
@@ -393,6 +394,39 @@ static int looks_like_pg_v3(const uint8_t *buf, size_t len)
     }
 }
 
+static int looks_like_redis_resp(char dir, const uint8_t *buf, size_t len)
+{
+    if (len < 4)
+        return 0;
+    if (dir == 'W') {
+        if (buf[0] != '*' || len < 8 || buf[1] < '1' || buf[1] > '9')
+            return 0;
+        size_t i = 1;
+        while (i < len && i < 6 && buf[i] >= '0' && buf[i] <= '9')
+            i++;
+        return (i + 2 < len && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '$');
+    }
+    /* Server reply ('R'): +OK\r\n, -ERR...\r\n, :123\r\n, $5\r\n..., $-1\r\n, *2\r\n..., _\r\n */
+    uint8_t t = buf[0];
+    if (t == '+' || t == '-') {
+        if (buf[1] < 0x20 || buf[1] >= 0x7f)
+            return 0;
+    } else if (t == ':' || t == '$' || t == '*') {
+        if (!(buf[1] == '-' || (buf[1] >= '0' && buf[1] <= '9')))
+            return 0;
+    } else if (t == '_') {
+        return len >= 3 && buf[1] == '\r' && buf[2] == '\n';
+    } else {
+        return 0;
+    }
+    size_t scan = len < 64 ? len : 64;
+    for (size_t i = 1; i + 1 < scan; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n')
+            return 1;
+    }
+    return 0;
+}
+
 static int looks_like_plain_http(const uint8_t *buf, size_t len)
 {
     if (is_http1_request(buf, len))
@@ -420,11 +454,12 @@ static inline const void *plain_fd_key(int fd)
 
 static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
 {
-    if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len < 5)
+    if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len < 4)
         return;
     int is_pg = enable_postgres && looks_like_pg_v3(buf, len);
+    int is_redis = enable_redis && looks_like_redis_resp(dir, buf, len);
     int is_http = capture_plain_http && looks_like_plain_http(buf, len);
-    if (!is_pg && !is_http)
+    if (!is_pg && !is_redis && !is_http)
         return;
     if (!is_tcp_socket(fd))
         return;
@@ -1040,6 +1075,9 @@ static void agent_tls_preload_init(void)
     const char *d_pg = getenv("RUST_AGENT_DISABLE_POSTGRES");
     if (d_pg && d_pg[0] == '1')
         enable_postgres = 0;
+    const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
+    if (d_redis && d_redis[0] == '1')
+        enable_redis = 0;
     const char *d_rustls = getenv("RUST_AGENT_DISABLE_RUSTLS");
     if (d_rustls && d_rustls[0] == '1')
         enable_rustls = 0;

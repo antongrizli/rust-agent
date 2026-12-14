@@ -12,7 +12,8 @@ use axum::Router;
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::routing::post;
-use tokio::net::TcpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_postgres::NoTls;
 
 use rust_agent::attributes::Policy;
@@ -43,7 +44,11 @@ async fn main() {
     let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         "host=127.0.0.1 port=5432 user=postgres password=postgres dbname=shop".into()
     });
-    eprintln!("hybrid_async_pg: preload_bridge_active={preload_active} db={db_url}");
+    let redis_addr: Option<Arc<str>> = std::env::var("REDIS_ADDR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(Arc::from);
+    eprintln!("hybrid_async_pg: preload_bridge_active={preload_active} db={db_url} redis={redis_addr:?}");
 
     // 1. Downstream Service B (receives enriched order+inventory payload)
     let rec_b = Recorder::hybrid("downstream-api");
@@ -86,6 +91,8 @@ async fn main() {
                 let http = http.clone();
                 async move {
                     let pg2 = pg.clone();
+                    let redis_addr = redis_addr.clone();
+                    let id_for_redis = id.clone();
                     let order_fut = async {
                         let row = pg
                             .query_one("SELECT sku, amount FROM orders WHERE id = $1", &[&id])
@@ -103,13 +110,35 @@ async fn main() {
                             .unwrap();
                         row.get::<_, i32>(0)
                     });
-                    let ((sku, amount), stock_res) = tokio::join!(order_fut, inv_task);
+                    // Parallel zero-wrapper Redis 7 call (SET + GET over raw TcpStream inside scope::spawn):
+                    // captured & correlated automatically by libtls_preload.so + tls_ctx!
+                    let redis_task = scope::spawn(async move {
+                        let Some(addr) = redis_addr else { return String::from("none"); };
+                        let mut s = TcpStream::connect(addr.as_ref()).await.unwrap();
+                        let key = format!("cache:{id_for_redis}");
+                        let val = "TOP_SECRET_CACHE_VAL";
+                        let set_cmd = format!(
+                            "*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${}\r\n{val}\r\n",
+                            key.len(),
+                            val.len()
+                        );
+                        s.write_all(set_cmd.as_bytes()).await.unwrap();
+                        let mut buf = [0u8; 64];
+                        let _ = s.read(&mut buf).await.unwrap();
+                        let get_cmd = format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len());
+                        s.write_all(get_cmd.as_bytes()).await.unwrap();
+                        let n = s.read(&mut buf).await.unwrap();
+                        if n > 0 { "hit".into() } else { "miss".into() }
+                    });
+                    let ((sku, amount), stock_res, cache_res) =
+                        tokio::join!(order_fut, inv_task, redis_task);
                     let stock = stock_res.unwrap();
+                    let cache = cache_res.unwrap();
 
                     let req = http
                         .inner()
                         .post(format!("http://{addr_b}/notify"))
-                        .body(format!("id={id}&sku={sku}&amount={amount}&stock={stock}"))
+                        .body(format!("id={id}&sku={sku}&amount={amount}&stock={stock}&cache={cache}"))
                         .build()
                         .unwrap();
                     let resp = http.execute(req).await.unwrap();
