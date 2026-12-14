@@ -67,7 +67,7 @@ for name, path in {**RUSTLS_BINS, **NON_RUSTLS_BINS}.items():
          pt_interp=rep["elf"]["has_pt_interp"], offsets={k: hex(v) for k, v in offs.items()},
          sensor_status=status)
     if name in RUSTLS_BINS:
-        assert set(offs) == {"aes_gcm_enc_kernel", "aes_gcm_dec_kernel"}, (name, offs)
+        assert set(offs) == {"aes_gcm_enc_kernel", "aes_gcm_dec_kernel", "gcm_gmult_clmul"}, (name, offs)
         assert status == "ready", (name, status)
     else:
         assert not offs and status == "unavailable", (name, offs, status)
@@ -126,60 +126,80 @@ for ver in ("13", "12"):
         run_fixture(role, ver)
 
 
-# 3. Autonomous rust-agent-run on completely silent Axum/Hyper/Reqwest/Tokio/rustls (stripped & static-crt, HTTP/1.1).
+# 3. Autonomous rust-agent-run on completely silent Axum/Hyper/Reqwest/Tokio/rustls (stripped & static-crt, HTTP/1.1 and HTTP/2).
+def check_axum_h2_spans(sp, role):
+    assert len(sp) == 13, (role, len(sp), sp[:2])
+    assert "SECRET" not in json.dumps(sp)
+    by_path = {}
+    for s in sp:
+        a = s["attributes"]
+        assert s["kind"] == role.upper(), s
+        assert a["network.protocol.version"] == "2", a
+        assert a["url.scheme"] == "https" and a["http.request.method"] == "GET", a
+        assert a["agent.https.source"] == "ebpf_rustls_ring_uprobe", a
+        path = a["url.path"]
+        idx = int(path.rsplit("/", 1)[1])
+        expected_code = 503 if idx % 3 == 0 else 200
+        assert a["http.response.status_code"] == expected_code, (path, a)
+        assert s["status"] == ("ERROR" if expected_code == 503 else "UNSET"), s
+        seed = idx + 1
+        assert s["trace_id"] == f"{seed:032x}", (path, s)
+        if role == "server":
+            assert s.get("parent_span_id") == f"{seed:016x}" and s["span_id"] != f"{seed:016x}", (path, s)
+        else:
+            assert s["span_id"] == f"{seed:016x}" and "parent_span_id" not in s, (path, s)
+        by_path[path] = (s["trace_id"], s.get("parent_span_id"), s["span_id"])
+    assert len(by_path) == 13
+    return by_path
+
+
 def run_rrp(build, proto):
-    spans_path, meta_path = f"/tmp/rrp-{build}-{proto}.jsonl", f"/tmp/rrp-{build}-{proto}.meta"
-    for f in (spans_path, meta_path):
+    s_spans, s_meta = f"/tmp/rrp-{build}-{proto}-s.jsonl", f"/tmp/rrp-{build}-{proto}-s.meta"
+    c_spans, c_meta = f"/tmp/rrp-{build}-{proto}-c.jsonl", f"/tmp/rrp-{build}-{proto}-c.meta"
+    for f in (s_spans, s_meta, c_spans, c_meta):
         Path(f).unlink(missing_ok=True)
     app = RRP / build
-    proc = subprocess.Popen([RUNNER, "--role", "server", "--service", "orders", "--spans-out", spans_path,
-                             "--meta-out", meta_path, "--mode", "auto", "--", app, "silent", "server"],
+    proc = subprocess.Popen([RUNNER, "--role", "server", "--service", "orders", "--spans-out", s_spans,
+                             "--meta-out", s_meta, "--mode", "auto", "--", app, "silent", "server"],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV)
     port = proc.stdout.readline().strip().decode()
     assert port.isdigit(), port
-    client = subprocess.run([app, "silent", port, proto], capture_output=True, timeout=30, env=ENV)
+    if proto == "h2":
+        client = subprocess.run([RUNNER, "--role", "client", "--service", "inventory", "--spans-out", c_spans,
+                                 "--meta-out", c_meta, "--mode", "auto", "--", app, "silent", port, proto],
+                                capture_output=True, timeout=30, env=ENV)
+    else:
+        client = subprocess.run([app, "silent", port, proto], capture_output=True, timeout=30, env=ENV)
     assert client.returncode == 0, client.stderr[-300:]
     assert sorted(map(int, client.stdout.splitlines())) == list(range(13))
     time.sleep(0.3)
     subprocess.run(["pkill", "-TERM", "-f", f"^{app} silent server$"], check=True)
     proc.wait(timeout=20)
-    m = json.loads(Path(meta_path).read_text())
-    sp = spans_of(spans_path)
+    ms = json.loads(Path(s_meta).read_text())
+    sp = spans_of(s_spans)
+    rec = dict(kind="runner_axum_silent", build=build, protocol=proto, strategies=ms["strategies"],
+               server_spans=len(sp), ebpf_spans=ms["ebpf_spans"], notes=ms["notes"],
+               unique_paths=len({s["attributes"]["url.path"] for s in sp}))
     if proto == "h1":
-        assert len(sp) == 13, (build, len(sp), m)
+        assert len(sp) == 13, (build, len(sp), ms)
         assert "SECRET" not in json.dumps(sp)
         codes = sorted(s["attributes"]["http.response.status_code"] for s in sp)
         assert codes == [200] * 8 + [503] * 5, codes
-    emit(kind="runner_axum_silent", build=build, protocol=proto, strategies=m["strategies"],
-         server_spans=len(sp), ebpf_spans=m["ebpf_spans"], notes=m["notes"],
-         unique_paths=len({s["attributes"]["url.path"] for s in sp}))
+    else:
+        s_map = check_axum_h2_spans(sp, "server")
+        csp = spans_of(c_spans)
+        c_map = check_axum_h2_spans(csp, "client")
+        # Verify exact distributed CLIENT -> SERVER W3C correlation for all 13 streams.
+        linked = sum(1 for p in s_map if s_map[p][0] == c_map[p][0] and s_map[p][1] == c_map[p][2])
+        assert linked == 13, linked
+        rec["client_spans"] = len(csp)
+        rec["linked_w3c_pairs"] = linked
+    emit(**rec)
 
 
 for build in ("stripped", "static-crt"):
-    run_rrp(build, "h1")
-
-# 4. HTTP/2 plaintext visibility check at the AEAD boundary on silent stripped Axum/Hyper/h2/rustls.
-app = RRP / "stripped"
-offs = discovered["stripped"]
-srv = subprocess.Popen([app, "silent", "server"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV)
-port = srv.stdout.readline().strip().decode()
-u = subprocess.Popen([RING_UPROBE, RING_BPF, str(srv.pid), app,
-                      hex(offs["aes_gcm_enc_kernel"]), hex(offs["aes_gcm_dec_kernel"])],
-                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV)
-assert u.stdout.readline().strip() == "READY"
-client = subprocess.run([app, "silent", port, "h2"], capture_output=True, timeout=30, env=ENV)
-assert client.returncode == 0
-time.sleep(0.2)
-u.send_signal(signal.SIGTERM)
-out, _ = u.communicate(timeout=10)
-srv.terminate(); srv.wait(timeout=5)
-lines = out.splitlines()
-preface = sum("PRI * HTTP/2.0" in l for l in lines)
-r_events = sum(l.startswith("R ") for l in lines)
-w_events = sum(l.startswith("W ") for l in lines)
-assert preface == 1 and r_events > 0 and w_events > 0, (preface, r_events, w_events)
-emit(kind="h2_aead_visibility", build="stripped", h2_preface_seen=preface,
-     decrypt_events=r_events, encrypt_events=w_events)
+    for proto in ("h1", "h2"):
+        run_rrp(build, proto)
 
 assert BEFORE == [sha(b) for b in ALL_BINS]
 emit(kind="sha256_unchanged", builds=len(ALL_BINS))

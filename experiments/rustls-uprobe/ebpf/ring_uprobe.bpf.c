@@ -4,7 +4,7 @@
 #include <asm/ptrace.h>
 #include <bpf/bpf_helpers.h>
 
-#define CAP 256
+#define CAP 4096
 #define ARG(c, i) (((struct user_pt_regs *)(c))->regs[i])
 
 struct event {
@@ -22,6 +22,7 @@ struct saved {
     __u64 out;
     __u64 key;
     __u32 len;
+    __u32 ready;
 };
 
 struct {
@@ -61,14 +62,16 @@ static __always_inline int emit(char dir, __u64 ptr, __u32 len, __u64 key)
 SEC("uprobe")
 int ring_enc(struct pt_regs *ctx)
 {
-    return emit('W', ARG(ctx, 0), (__u32)(ARG(ctx, 1) >> 3), ARG(ctx, 5));
+    __u32 len = (__u32)(ARG(ctx, 1) >> 3);
+    /* Include up to 15 trailing bytes from the same contiguous Rust slice. */
+    return emit('W', ARG(ctx, 0), len + 15, ARG(ctx, 5));
 }
 
 SEC("uprobe")
 int ring_dec(struct pt_regs *ctx)
 {
     __u64 id = bpf_get_current_pid_tgid();
-    struct saved s = { .out = ARG(ctx, 2), .key = ARG(ctx, 5), .len = (__u32)(ARG(ctx, 1) >> 3) };
+    struct saved s = { .out = ARG(ctx, 2), .key = ARG(ctx, 5), .len = (__u32)(ARG(ctx, 1) >> 3), .ready = 0 };
     bpf_map_update_elem(&dec_args, &id, &s, BPF_ANY);
     return 0;
 }
@@ -80,9 +83,24 @@ int ring_dec_ret(struct pt_regs *ctx)
     struct saved *s = bpf_map_lookup_elem(&dec_args, &id);
     if (!s)
         return 0;
+    s->ready = 1;
+    return 0;
+}
+
+SEC("uprobe")
+int ring_gmult(struct pt_regs *ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct saved *s = bpf_map_lookup_elem(&dec_args, &id);
+    if (!s || s->ready == 0)
+        return 0;
     struct saved v = *s;
-    bpf_map_delete_elem(&dec_args, &id);
-    return emit('R', v.out, v.len, v.key);
+    if (s->ready == 1) {
+        s->ready = 2;
+    } else {
+        bpf_map_delete_elem(&dec_args, &id);
+    }
+    return emit('R', v.out, v.len + 15, v.key);
 }
 
 char LICENSE[] SEC("license") = "GPL";

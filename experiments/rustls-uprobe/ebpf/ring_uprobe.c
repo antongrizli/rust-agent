@@ -9,7 +9,7 @@ struct event {
     uint64_t ts, key;
     uint32_t tid, len, cap;
     uint8_t dir, pad[3];
-    uint8_t buf[256];
+    uint8_t buf[4096];
 };
 
 static volatile sig_atomic_t stop;
@@ -47,12 +47,12 @@ static struct bpf_link *attach(struct bpf_object *o, const char *name, int ret, 
 
 int main(int argc, char **argv)
 {
-    if (argc != 6) {
-        fprintf(stderr, "usage: ring-uprobe <bpf.o> <pid> <binary> <enc_hex_off> <dec_hex_off>\n");
+    if (argc != 7) {
+        fprintf(stderr, "usage: ring-uprobe <bpf.o> <pid> <binary> <enc_hex_off> <dec_hex_off> <gmult_hex_off>\n");
         return 2;
     }
     int pid = atoi(argv[2]);
-    size_t enc = strtoul(argv[4], NULL, 16), dec = strtoul(argv[5], NULL, 16);
+    size_t enc = strtoul(argv[4], NULL, 16), dec = strtoul(argv[5], NULL, 16), gmult = strtoul(argv[6], NULL, 16);
     struct bpf_object *obj = bpf_object__open_file(argv[1], NULL);
     if (!obj || bpf_object__load(obj)) {
         fprintf(stderr, "ring-uprobe: cannot load %s\n", argv[1]);
@@ -61,7 +61,9 @@ int main(int argc, char **argv)
     struct bpf_link *l1 = attach(obj, "ring_enc", 0, pid, argv[3], enc);
     struct bpf_link *l2 = attach(obj, "ring_dec", 0, pid, argv[3], dec);
     struct bpf_link *l3 = attach(obj, "ring_dec_ret", 1, pid, argv[3], dec);
-    if (libbpf_get_error(l1) || libbpf_get_error(l2) || libbpf_get_error(l3) || !l1 || !l2 || !l3) {
+    struct bpf_link *l4 = attach(obj, "ring_gmult", 0, pid, argv[3], gmult);
+    if (libbpf_get_error(l1) || libbpf_get_error(l2) || libbpf_get_error(l3) || libbpf_get_error(l4) ||
+        !l1 || !l2 || !l3 || !l4) {
         fprintf(stderr, "ring-uprobe: attach failed\n");
         return 1;
     }

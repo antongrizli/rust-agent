@@ -1,4 +1,5 @@
 mod http1;
+mod http2;
 mod strategy;
 
 use serde_json::{Value, json};
@@ -134,13 +135,14 @@ fn start_bpf(script: &str, pid: u32, lib: &str, dir: &Path) -> Option<Bpf> {
     None
 }
 
-fn start_ring_uprobe(bin: &Path, bpf_obj: &Path, pid: u32, target: &str, enc: u64, dec: u64) -> Option<Bpf> {
+fn start_ring_uprobe(bin: &Path, bpf_obj: &Path, pid: u32, target: &str, enc: u64, dec: u64, gmult: u64) -> Option<Bpf> {
     let mut child = Command::new(bin)
         .arg(bpf_obj)
         .arg(pid.to_string())
         .arg(target)
         .arg(format!("{enc:x}"))
         .arg(format!("{dec:x}"))
+        .arg(format!("{gmult:x}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -214,13 +216,14 @@ fn main() -> ExitCode {
     let ring_offs = &elf["rustls_ring_offsets"];
     let enc_off = ring_offs["aes_gcm_enc_kernel"].as_u64();
     let dec_off = ring_offs["aes_gcm_dec_kernel"].as_u64();
+    let gmult_off = ring_offs["gcm_gmult_clmul"].as_u64();
     let ring_bin = tool("ring-uprobe");
     let ring_obj = tool("ring_uprobe.bpf.o");
     let facts = Facts {
         pt_interp: elf["has_pt_interp"].as_bool().unwrap_or(false),
         libc_io: elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         libssl: libssl_name.is_some(),
-        rustls_ring: enc_off.is_some() && dec_off.is_some(),
+        rustls_ring: enc_off.is_some() && dec_off.is_some() && gmult_off.is_some(),
         tower_markers: marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
@@ -315,8 +318,8 @@ fn main() -> ExitCode {
                 None => notes.push("libssl_not_found".into()),
             }
         } else if has(Strategy::EbpfRustls) {
-            if let (Some(e), Some(d)) = (enc_off, dec_off) {
-                bpf = start_ring_uprobe(&ring_bin, &ring_obj, pid, target, e, d);
+            if let (Some(e), Some(d), Some(g)) = (enc_off, dec_off, gmult_off) {
+                bpf = start_ring_uprobe(&ring_bin, &ring_obj, pid, target, e, d, g);
             }
         } else {
             bpf = start_bpf(include_str!("../bpf/tcp_kprobe.bt"), pid, "", &tmp);
@@ -333,17 +336,25 @@ fn main() -> ExitCode {
         let lines = if has(Strategy::EbpfRustls) { stop_ring_uprobe(b) } else { stop_bpf(b) };
         if has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) {
             let parsed: Vec<_> = lines.iter().filter_map(|(w, l)| http1::parse_line(l, *w)).collect();
+            let deduped: Vec<_> = http2::dedup_ring_reads(&parsed)
+                .into_iter()
+                .map(|l| http1::Line {
+                    dir: l.dir, ts: l.ts, conn: l.conn.clone(),
+                    payload: l.payload.clone(), wall_ns: l.wall_ns,
+                })
+                .collect();
             let mut rnd = |n: usize| rand_hex(n);
             let (source, fifo) = if has(Strategy::EbpfRustls) {
                 ("ebpf_rustls_ring_uprobe", true)
             } else {
                 ("ebpf_ssl_uprobe", false)
             };
-            let spans = http1::spans_with_source(&parsed, o.server, &o.service, source, fifo, &mut rnd);
+            let mut spans = http1::spans_with_source(&deduped, o.server, &o.service, source, fifo, &mut rnd);
+            spans.extend(http2::spans(&deduped, o.server, &o.service, source, &mut rnd));
             let mut f = spans_file.lock().unwrap();
             for s in &spans { let _ = writeln!(f, "{s}"); }
             written += spans.len();
-            notes.push(format!("{}_events={}", if fifo { "rustls" } else { "ssl" }, parsed.len()));
+            notes.push(format!("{}_events={}", if fifo { "rustls" } else { "ssl" }, deduped.len()));
         } else {
             let n = |c: char| lines.iter().filter(|(_, l)| l.starts_with(c)).count();
             tcp = json!({"connect": n('C'), "accept": n('A'), "close": n('X')});

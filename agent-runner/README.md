@@ -17,9 +17,9 @@ rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
 Правила auto: динамический бинарник с libc I/O → `ld_preload`; маркер
 `tower_http::trace::on_response` → `tower_events` (разбор stderr, пересылка
 сохраняется); динамический `libssl` + eBPF → `ebpf_openssl` (uprobes, span
-HTTP/1.1); сигнатуры `ring` AES-GCM + `ring-uprobe` → `ebpf_rustls_ring`
-(uprobes по смещению, работает на stripped и static-crt); статический без
-сигнатур + eBPF → `ebpf_tcp` (счётчики соединений). Для eBPF
+HTTP/1.1 и HTTP/2); сигнатуры `ring` AES-GCM + `ring-uprobe` → `ebpf_rustls_ring`
+(uprobes по смещению, HTTP/1.1 и HTTP/2 с HPACK, работает на stripped и
+static-crt); статический без сигнатур + eBPF → `ebpf_tcp` (счётчики соединений). Для eBPF
 процесс стартует остановленным, зонды подключаются, затем SIGCONT.
 Итог (стратегии, ограничения, счётчики) — одной JSON-строкой в `--meta-out`
 или stderr. Span пишутся в `--spans-out` (по умолчанию rust-agent-spans.jsonl).

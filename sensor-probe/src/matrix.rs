@@ -69,7 +69,8 @@ pub fn plan(i: &Inputs) -> Plan {
         "depends on .symtab, degraded by inlining and LTO");
     let bpf_ok = i.host.bpf_fs_accessible && i.host.tracefs_accessible;
     let ring_sig = e.rustls_ring_offsets.contains_key("aes_gcm_enc_kernel")
-        && e.rustls_ring_offsets.contains_key("aes_gcm_dec_kernel");
+        && e.rustls_ring_offsets.contains_key("aes_gcm_dec_kernel")
+        && e.rustls_ring_offsets.contains_key("gcm_gmult_clmul");
     add("ebpf_rustls_ring_sig",
         if !ring_sig { Unavailable } else if bpf_ok { Ready } else { RequiresPrivileges },
         "AArch64 ring AES-GCM code-signature uprobe; works without symbols");
