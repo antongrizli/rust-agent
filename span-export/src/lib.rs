@@ -152,4 +152,27 @@ mod tests {
         let _ = proc.shutdown_with_timeout(Duration::from_millis(120));
         assert!(start.elapsed() < Duration::from_millis(600));
     }
+
+    #[test]
+    fn otlp_retries_on_transient_503_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                if attempt == 0 {
+                    let _ = s.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                }
+            }
+        });
+        let mut exp = OtlpHttpExporter::from_endpoint(&format!("http://127.0.0.1:{port}/v1/traces"), vec![])
+            .unwrap()
+            .with_retries(2, Duration::from_millis(10));
+        exp.export_batch(&[sample_span("SERVER", "/retry", 200)]).unwrap();
+        srv.join().unwrap();
+    }
 }
