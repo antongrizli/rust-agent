@@ -30,12 +30,13 @@ struct task_ctx {
 };
 
 typedef void (*poll_fn)(word *);
+#define MAX_HOOKS 1024
 static struct {
   word *table;
   poll_fn poll;
   poll_fn dealloc;
   uint8_t dealloc_idx;
-} hooks[256];
+} hooks[MAX_HOOKS];
 static unsigned hook_count;
 static int active_mask; /* 0 = off, 1 = Vtable, 3 = Vtable + Hyper Waker */
 
@@ -57,6 +58,53 @@ static struct entry {
   int notified;
   const void *poll_owner;
 } tasks[16384][4];
+
+/* Separate direct-mapped hint table for malloc-allocated Tokio tasks (e.g. spawn_blocking).
+ * Cleared on free(p) and consumed on first poll_frame(p) -> zero false links, zero tasks[] pollution. */
+#define SPAWN_HINT_BITS 12
+#define SPAWN_HINT_SIZE (1u << SPAWN_HINT_BITS)
+static pthread_mutex_t hint_stripes[64] = {[0 ... 63] = PTHREAD_MUTEX_INITIALIZER};
+static struct {
+  _Atomic word key;
+  struct task_ctx ctx;
+} spawn_hints[SPAWN_HINT_SIZE];
+
+static inline uint32_t hint_idx(word p) {
+  return (uint32_t)(((p >> 4) * 11400714819323198485ull) >> (64 - SPAWN_HINT_BITS));
+}
+
+__attribute__((unused)) static void record_spawn_hint(word p, const struct task_ctx *ctx) {
+  uint32_t idx = hint_idx(p);
+  pthread_mutex_lock(&hint_stripes[idx & 63]);
+  spawn_hints[idx].ctx = *ctx;
+  __atomic_store_n(&spawn_hints[idx].key, p, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&hint_stripes[idx & 63]);
+}
+
+static int take_spawn_hint(word p, struct task_ctx *out) {
+  uint32_t idx = hint_idx(p);
+  if (__atomic_load_n(&spawn_hints[idx].key, __ATOMIC_ACQUIRE) != p)
+    return 0;
+  int hit = 0;
+  pthread_mutex_lock(&hint_stripes[idx & 63]);
+  if (__atomic_load_n(&spawn_hints[idx].key, __ATOMIC_RELAXED) == p) {
+    *out = spawn_hints[idx].ctx;
+    __atomic_store_n(&spawn_hints[idx].key, 0, __ATOMIC_RELEASE);
+    hit = 1;
+  }
+  pthread_mutex_unlock(&hint_stripes[idx & 63]);
+  return hit;
+}
+
+__attribute__((unused)) static void clear_spawn_hint(word p) {
+  uint32_t idx = hint_idx(p);
+  if (__atomic_load_n(&spawn_hints[idx].key, __ATOMIC_RELAXED) != p)
+    return;
+  pthread_mutex_lock(&hint_stripes[idx & 63]);
+  if (__atomic_load_n(&spawn_hints[idx].key, __ATOMIC_RELAXED) == p)
+    __atomic_store_n(&spawn_hints[idx].key, 0, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&hint_stripes[idx & 63]);
+}
 
 static struct entry *slot(word p) {
   struct entry *bucket = tasks[((p >> 7) * 11400714819323198485ull) >> 50];
@@ -113,8 +161,14 @@ static struct frame poll_frame(word p, const void *owner_token) {
     e->source.valid = 0;
     e->notified = 0;
   } else {
-    /* Lazy registration for tasks allocated via non-glibc allocators (jemalloc/mimalloc). */
-    *e = (struct entry){.key = p, .poll_owner = owner_token};
+    /* First poll of a task allocated via malloc (e.g. spawn_blocking) or non-glibc allocator. */
+    struct task_ctx hinted = {.valid = 0};
+    if (take_spawn_hint(p, &hinted)) {
+      *e = (struct entry){.key = p, .ctx = hinted, .poll_owner = owner_token};
+      result.ctx = hinted;
+    } else {
+      *e = (struct entry){.key = p, .poll_owner = owner_token};
+    }
   }
   pthread_mutex_unlock(stripe(p));
   return result;
@@ -184,12 +238,16 @@ static void observed_poll(word *task) {
   apply_tls_ctx(&prev_tls);
 }
 
-/* Inherit active task context across tokio::spawn (glibc system allocator). */
+/* Inherit active task context across tokio::spawn & tokio::task::spawn_blocking (glibc allocator). */
 static int (*real_align)(void **, size_t, size_t);
+static void *(*real_malloc)(size_t);
+static void (*real_free)(void *);
 static pthread_once_t alloc_once = PTHREAD_ONCE_INIT;
 
 static void resolve_alloc(void) {
   real_align = dlsym(RTLD_NEXT, "posix_memalign");
+  real_malloc = dlsym(RTLD_NEXT, "malloc");
+  real_free = dlsym(RTLD_NEXT, "free");
 }
 
 int posix_memalign(void **out, size_t align, size_t size) {
@@ -197,14 +255,42 @@ int posix_memalign(void **out, size_t align, size_t size) {
   if (!real_align)
     return ENOMEM;
   int rc = real_align(out, align, size);
-  if (!rc && align == 128 && active_mask) {
-    struct task_ctx inherited = current.ctx;
-    if (inherited.valid != 1)
-      inherited.valid = 0;
-    put_task((word)*out, &inherited);
+  if (!rc && active_mask) {
+    if (align == 128) {
+      struct task_ctx inherited = current.ctx;
+      if (inherited.valid != 1)
+        inherited.valid = 0;
+      put_task((word)*out, &inherited);
+    } else if (__builtin_expect(current.ctx.valid == 1 && size >= 64 && size <= 16384, 0)) {
+      record_spawn_hint((word)*out, &current.ctx);
+    }
   }
   return rc;
 }
+
+#ifndef TOKIO_CORR_UNIT_TEST
+void *malloc(size_t size) {
+  pthread_once(&alloc_once, resolve_alloc);
+  if (!real_malloc)
+    return NULL;
+  void *p = real_malloc(size);
+  if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
+                       size >= 64 && size <= 16384, 0)) {
+    record_spawn_hint((word)p, &current.ctx);
+  }
+  return p;
+}
+
+void free(void *p) {
+  if (!p)
+    return;
+  pthread_once(&alloc_once, resolve_alloc);
+  if (__builtin_expect(active_mask != 0, 1))
+    clear_spawn_hint((word)p);
+  if (real_free)
+    real_free(p);
+}
+#endif
 
 /* ---------- Exported C ABI for libtls_preload.so ---------- */
 
@@ -271,7 +357,6 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   return 1;
 #endif
   int has_tokio = 0;
-  enum tokio_shape shape = SHAPE_UNKNOWN;
   word start = 0, end = 0, lo = 0, hi = 0;
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr) *ph = info->dlpi_phdr + i;
@@ -292,9 +377,11 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   if (!has_tokio || !start || !lo || start % sizeof(word))
     return 1;
 
-  /* Pass 1: modern Tokio 1.28+ Vtable (7 fn ptrs + trailer_offset + scheduler_offset=32 + id_offset=40). */
+  /* Pass 1: modern Tokio 1.28+ Vtable (7 fn ptrs + trailer_offset + scheduler_offset + id_offset).
+   * Note: BlockingTask uses a ZST BlockingSchedule so id_offset=32 while scheduler_offset!=32. */
   for (word *v = (word *)start; (word)(v + 10) <= end; v++) {
-    if (v[7] < 48 || v[7] > 1048576 || v[7] % 8 || v[8] != 32 || v[9] != 40)
+    if (v[7] < 32 || v[7] > 1048576 || v[7] % 8 || v[8] > 64 || v[9] > 64 ||
+        (v[8] != 32 && v[9] != 32))
       continue;
     int n = 0;
     while (n < 7 && v[n] >= lo && v[n] < hi)
@@ -302,11 +389,10 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     if (n != 7)
       continue;
     enum tokio_shape candidate = poll_shape(v[0], lo, hi);
-    if (!candidate || (shape && shape != candidate) || hook_count == 256) {
+    if (!candidate || hook_count == MAX_HOOKS) {
       hook_count = 0;
       return 1;
     }
-    shape = candidate;
     hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[2], 2};
   }
   /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), strictly gated by poll_shape. */
@@ -320,11 +406,10 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
       enum tokio_shape candidate = poll_shape(v[0], lo, hi);
       if (!candidate)
         continue;
-      if ((shape && shape != candidate) || hook_count == 256) {
+      if (hook_count == MAX_HOOKS) {
         hook_count = 0;
         return 1;
       }
-      shape = candidate;
       hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[1], 1};
       v += 5;
     }
