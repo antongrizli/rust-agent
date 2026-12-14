@@ -12,6 +12,89 @@ const MAX_PENDING_PER_CONN: usize = 512;
 const MAX_CONNS: usize = 1024;
 const MAX_PREPARED: usize = 2048;
 const MAX_SQL_LEN: usize = 1024;
+const MAX_FRAME_BUF: usize = 65536;
+const CAPTURE_TRUNC_THRESHOLD: usize = 3800;
+
+#[derive(Default)]
+struct PgStreamBuf {
+    buf: Vec<u8>,
+    skip: usize,
+}
+
+impl PgStreamBuf {
+    fn feed(&mut self, chunk: &[u8], is_write: bool) -> Vec<(u8, Vec<u8>)> {
+        let mut slice = chunk;
+        if self.skip > 0 {
+            if slice.len() <= self.skip {
+                self.skip -= slice.len();
+                return vec![];
+            }
+            slice = &slice[self.skip..];
+            self.skip = 0;
+        }
+        self.buf.extend_from_slice(slice);
+
+        let mut out = vec![];
+        let mut pos = 0;
+        while pos + 5 <= self.buf.len() {
+            let tag = self.buf[pos];
+            if !is_known_pg_tag(tag) {
+                // Lost framing (e.g. startup packet or truncated >4KB capture); resync.
+                self.buf.clear();
+                return out;
+            }
+            let mlen = u32::from_be_bytes([
+                self.buf[pos + 1],
+                self.buf[pos + 2],
+                self.buf[pos + 3],
+                self.buf[pos + 4],
+            ]) as usize;
+            if mlen < 4 || mlen > 16 * 1024 * 1024 {
+                self.buf.clear();
+                return out;
+            }
+            let total = 1 + mlen;
+            // libtls_preload caps each captured write() at ~4KB; if a large Q/P SQL message
+            // (e.g. a 5KB migration) was truncated at capture time, emit its captured prefix
+            // immediately and clear w_buf so subsequent writes never get appended to it.
+            if is_write
+                && matches!(tag, b'Q' | b'P')
+                && pos + total > self.buf.len()
+                && chunk.len() >= CAPTURE_TRUNC_THRESHOLD
+            {
+                let mut body = self.buf[pos + 5..].to_vec();
+                body.push(0);
+                out.push((tag, body));
+                self.buf.clear();
+                return out;
+            }
+            if total > MAX_FRAME_BUF {
+                // Skip oversized frame (e.g. huge DataRow) without losing alignment for trailing 'C'/'Z'.
+                let avail = self.buf.len() - pos;
+                if avail >= total {
+                    pos += total;
+                    continue;
+                } else {
+                    self.skip = total - avail;
+                    self.buf.clear();
+                    return out;
+                }
+            }
+            if pos + total > self.buf.len() {
+                break;
+            }
+            out.push((tag, self.buf[pos + 5..pos + total].to_vec()));
+            pos += total;
+        }
+        if pos > 0 {
+            self.buf.drain(..pos);
+        }
+        if self.buf.len() > MAX_FRAME_BUF {
+            self.buf.clear();
+        }
+        out
+    }
+}
 
 struct PendingQuery {
     wall_ns: u128,
@@ -20,6 +103,9 @@ struct PendingQuery {
     operation: String,
     table: Option<String>,
     parent_ctx: Option<(String, String, u8)>,
+    is_ping: bool,
+    wait_for_ready: bool,
+    error_code: Option<String>,
 }
 
 pub struct PgDecoder {
@@ -28,6 +114,8 @@ pub struct PgDecoder {
     prepared: HashMap<(String, String), String>,
     portals: HashMap<(String, String), String>,
     pending: HashMap<String, VecDeque<PendingQuery>>,
+    w_bufs: HashMap<String, PgStreamBuf>,
+    r_bufs: HashMap<String, PgStreamBuf>,
 }
 
 impl PgDecoder {
@@ -38,6 +126,8 @@ impl PgDecoder {
             prepared: HashMap::new(),
             portals: HashMap::new(),
             pending: HashMap::new(),
+            w_bufs: HashMap::new(),
+            r_bufs: HashMap::new(),
         }
     }
 
@@ -46,11 +136,12 @@ impl PgDecoder {
         self.pending.values().map(VecDeque::len).sum()
     }
 
-    fn enqueue(&mut self, conn: &str, l: &Line, raw_sql: &str) {
+    fn enqueue(&mut self, conn: &str, l: &Line, raw_sql: &str, wait_for_ready: bool) {
         if self.pending.len() >= MAX_CONNS && !self.pending.contains_key(conn) {
             self.pending.clear();
         }
         let sql = sanitize_sql(raw_sql);
+        let is_ping = sql.is_empty();
         let (operation, table) = parse_sql_meta(&sql);
         let q = self.pending.entry(conn.to_owned()).or_default();
         if q.len() >= MAX_PENDING_PER_CONN {
@@ -63,6 +154,9 @@ impl PgDecoder {
             operation,
             table,
             parent_ctx: l.parent_ctx.clone(),
+            is_ping,
+            wait_for_ready,
+            error_code: None,
         });
     }
 
@@ -126,18 +220,33 @@ impl PgDecoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
-        let frames = parse_pg_frames(&l.payload);
+        let frames = if l.dir == 'W' {
+            if self.w_bufs.len() >= MAX_CONNS && !self.w_bufs.contains_key(&l.conn) {
+                self.w_bufs.clear();
+            }
+            self.w_bufs.entry(l.conn.clone()).or_default().feed(&l.payload, true)
+        } else if l.dir == 'R' {
+            if self.r_bufs.len() >= MAX_CONNS && !self.r_bufs.contains_key(&l.conn) {
+                self.r_bufs.clear();
+            }
+            self.r_bufs.entry(l.conn.clone()).or_default().feed(&l.payload, false)
+        } else {
+            return;
+        };
         if frames.is_empty() {
             return;
         }
         if l.dir == 'W' {
-            for (tag, body) in frames {
-                match tag {
+            for (tag, body) in &frames {
+                match *tag {
                     b'Q' => {
                         if let Some((sql, _)) = read_cstr(body)
                             && !sql.trim().is_empty()
                         {
-                            self.enqueue(&l.conn, l, sql);
+                            let clean = sanitize_sql(sql);
+                            let multi = l.payload.len() >= CAPTURE_TRUNC_THRESHOLD
+                                || clean.trim_end_matches(';').contains(';');
+                            self.enqueue(&l.conn, l, sql, multi);
                         }
                     }
                     b'P' => {
@@ -174,7 +283,7 @@ impl PgDecoder {
                                         .cloned()
                                 });
                             if let Some(sql) = sql {
-                                self.enqueue(&l.conn, l, &sql);
+                                self.enqueue(&l.conn, l, &sql, false);
                             }
                         }
                     }
@@ -193,17 +302,54 @@ impl PgDecoder {
                 }
             }
         } else if l.dir == 'R' {
-            for (tag, body) in frames {
-                match tag {
-                    b'C' | b'I' => {
-                        if let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front) {
+            for (tag, body) in &frames {
+                match *tag {
+                    b'C' | b'I' | b's' => {
+                        // 'C' = CommandComplete, 'I' = EmptyQueryResponse,
+                        // 's' = PortalSuspended (sent by Postgres on Execute with max_rows=1, e.g. sqlx fetch_one()).
+                        // Multi-statement Simple Queries ('Q') emit multiple 'C' messages
+                        // before one final 'Z' (ReadyForQuery).
+                        let wait_ready = self
+                            .pending
+                            .get(&l.conn)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|p| p.wait_for_ready);
+                        if !wait_ready
+                            && let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front)
+                            && !p.is_ping
+                        {
                             out.push(self.build_span(p, l.ts, None, None, next_id));
                         }
                     }
                     b'E' => {
                         let code = extract_error_sqlstate(body).unwrap_or("PGERR");
-                        if let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front) {
+                        let wait_ready = self
+                            .pending
+                            .get(&l.conn)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|p| p.wait_for_ready);
+                        if wait_ready {
+                            if let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::front_mut) {
+                                p.error_code = Some(code.to_owned());
+                            }
+                        } else if let Some(p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front)
+                            && !p.is_ping
+                        {
                             out.push(self.build_span(p, l.ts, Some(code), None, next_id));
+                        }
+                    }
+                    b'Z' => {
+                        let wait_ready = self
+                            .pending
+                            .get(&l.conn)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|p| p.wait_for_ready);
+                        if wait_ready
+                            && let Some(mut p) = self.pending.get_mut(&l.conn).and_then(VecDeque::pop_front)
+                            && !p.is_ping
+                        {
+                            let err = p.error_code.take();
+                            out.push(self.build_span(p, l.ts, err.as_deref(), None, next_id));
                         }
                     }
                     _ => {}
@@ -222,7 +368,9 @@ impl PgDecoder {
         let drained: Vec<_> = self.pending.drain().collect();
         for (_, mut q) in drained {
             while let Some(p) = q.pop_front() {
-                out.push(self.build_span(p, end_ts, None, Some(sig_name), next_id));
+                if !p.is_ping {
+                    out.push(self.build_span(p, end_ts, None, Some(sig_name), next_id));
+                }
             }
         }
     }
@@ -235,25 +383,6 @@ fn is_known_pg_tag(tag: u8) -> bool {
             | b'1' | b'2' | b'3' | b'T' | b'Z' | b'I' | b'n' | b't' | b's' | b'N' | b'A'
             | b'K' | b'R' | b'v'
     )
-}
-
-fn parse_pg_frames(buf: &[u8]) -> Vec<(u8, &[u8])> {
-    let mut out = vec![];
-    let mut pos = 0;
-    while pos + 5 <= buf.len() {
-        let tag = buf[pos];
-        if !is_known_pg_tag(tag) {
-            break;
-        }
-        let mlen = u32::from_be_bytes([buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4]]) as usize;
-        if mlen < 4 || pos + 1 + mlen > buf.len() {
-            break;
-        }
-        let body = &buf[pos + 5..pos + 1 + mlen];
-        out.push((tag, body));
-        pos += 1 + mlen;
-    }
-    out
 }
 
 fn read_cstr(buf: &[u8]) -> Option<(&str, &[u8])> {
@@ -557,5 +686,104 @@ mod tests {
         assert_eq!(spans[0].duration_ns, 100);
         assert_eq!(spans[1].name, "SELECT orders");
         assert_eq!(spans[1].duration_ns, 150);
+    }
+
+    #[test]
+    fn reassembles_sqlx_split_header_and_body_reads_and_skips_sqlx_ping() {
+        let mut pg = PgDecoder::new("svc".into(), "preload_plain_pg".into());
+        let mut next_id = |n: usize| "3".repeat(n * 2);
+        let mut spans = vec![];
+
+        // 1. SQLx ping (/* SQLx ping */) followed by EmptyQueryResponse ('I') -> skipped, no queue shift
+        pg.process(
+            &Line {
+                dir: 'W',
+                ts: 10,
+                conn: "0x7".into(),
+                payload: pg_msg(b'Q', b"/* SQLx ping */\0"),
+                wall_ns: 10,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        pg.process(
+            &Line {
+                dir: 'R',
+                ts: 20,
+                conn: "0x7".into(),
+                payload: pg_msg(b'I', b""),
+                wall_ns: 20,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        assert!(spans.is_empty());
+        assert_eq!(pg.pending_count(), 0);
+
+        // 2. Real SQLx query where 'C' (CommandComplete) arrives in two separate read()s: 5B header + body
+        let mut p_body = b"sqlx_s_6\0select distinct tag from article\0".to_vec();
+        p_body.extend_from_slice(&[0, 0]);
+        pg.process(
+            &Line {
+                dir: 'W',
+                ts: 100,
+                conn: "0x7".into(),
+                payload: pg_msg(b'P', &p_body),
+                wall_ns: 100,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        let mut be = pg_msg(b'B', b"\0sqlx_s_6\0\0\0\0\0\0\0");
+        be.extend(pg_msg(b'E', b"\0\0\0\0\0"));
+        pg.process(
+            &Line {
+                dir: 'W',
+                ts: 200,
+                conn: "0x7".into(),
+                payload: be,
+                wall_ns: 200,
+                parent_ctx: Some(("4bf92f3577b34da6a3ce929d0e0e4736".into(), "00f067aa0ba902b7".into(), 1)),
+            },
+            &mut spans,
+            &mut next_id,
+        );
+
+        let full_c = pg_msg(b'C', b"SELECT 3\0");
+        // Split exactly at 5 bytes like sqlx does!
+        pg.process(
+            &Line {
+                dir: 'R',
+                ts: 300,
+                conn: "0x7".into(),
+                payload: full_c[..5].to_vec(),
+                wall_ns: 300,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        assert!(spans.is_empty());
+        pg.process(
+            &Line {
+                dir: 'R',
+                ts: 350,
+                conn: "0x7".into(),
+                payload: full_c[5..].to_vec(),
+                wall_ns: 350,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut next_id,
+        );
+
+        assert_eq!(spans.len(), 1);
+        assert_eq!(pg.pending_count(), 0);
+        assert_eq!(spans[0].name, "SELECT article");
+        assert_eq!(spans[0].duration_ns, 150);
+        assert_eq!(spans[0].parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
     }
 }

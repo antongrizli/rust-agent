@@ -135,19 +135,37 @@ static void observed_poll(word *task) {
     prev_tls.valid = 1;
 
   word *v = (word *)task[2];
+  poll_fn target = NULL;
+  for (unsigned i = 0; i < hook_count; i++) {
+    if (hooks[i].table == v) {
+      target = hooks[i].poll;
+      break;
+    }
+  }
+  if (!target) {
+    /* Legacy Tokio 1.x may store vtable at a different Header word offset (e.g. task[1..6]). */
+    for (unsigned off = 1; off <= 6 && !target; off++) {
+      if (off == 2)
+        continue;
+      word *cand = (word *)task[off];
+      for (unsigned i = 0; i < hook_count; i++) {
+        if (hooks[i].table == cand) {
+          target = hooks[i].poll;
+          break;
+        }
+      }
+    }
+  }
+  if (!target)
+    __builtin_trap();
+
   current = poll_frame((word)task, &saved);
   apply_tls_ctx(&current.ctx);
 
-  for (unsigned i = 0; i < hook_count; i++) {
-    if (hooks[i].table == v) {
-      hooks[i].poll(task);
-      finish_poll(current.task, &saved);
-      current = saved;
-      apply_tls_ctx(&prev_tls);
-      return;
-    }
-  }
-  __builtin_trap();
+  target(task);
+  finish_poll(current.task, &saved);
+  current = saved;
+  apply_tls_ctx(&prev_tls);
 }
 
 /* Inherit active task context across tokio::spawn (glibc system allocator). */
@@ -258,6 +276,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   if (!has_tokio || !start || !lo || start % sizeof(word))
     return 1;
 
+  /* Pass 1: modern Tokio 1.28+ Vtable (7 fn ptrs + trailer_offset + scheduler_offset=32 + id_offset=40). */
   for (word *v = (word *)start; (word)(v + 10) <= end; v++) {
     if (v[7] < 48 || v[7] > 1048576 || v[7] % 8 || v[8] != 32 || v[9] != 40)
       continue;
@@ -273,6 +292,26 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     }
     shape = candidate;
     hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0]};
+  }
+  /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), strictly gated by poll_shape. */
+  if (hook_count == 0) {
+    for (word *v = (word *)start; (word)(v + 6) <= end; v++) {
+      int n = 0;
+      while (n < 6 && v[n] >= lo && v[n] < hi)
+        n++;
+      if (n != 6)
+        continue;
+      enum tokio_shape candidate = poll_shape(v[0], lo, hi);
+      if (!candidate)
+        continue;
+      if ((shape && shape != candidate) || hook_count == 256) {
+        hook_count = 0;
+        return 1;
+      }
+      shape = candidate;
+      hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0]};
+      v += 5;
+    }
   }
   if (hook_count == 0)
     return 1;

@@ -38,8 +38,8 @@ static inline enum tokio_shape poll_shape(word pc, word lo, word hi) {
     if (thunk && code[i] >> 26 == 0x25 && code[i + 1] == 0x12001c08 &&
         code[i + 2] == 0x7100051f)
       return SHAPE_OUTLINED;
-    /* Inlined transition checks RUNNING/COMPLETE and refcount. */
-    if (!thunk && (code[i] & ~0x3e0u) == 0xf240041f &&
+    /* Inlined transition checks RUNNING/COMPLETE and refcount (direct or via B thunk). */
+    if ((code[i] & ~0x3e0u) == 0xf240041f &&
         (code[i + 1] & 0xff00001f) == 0x54000000 &&
         (code[i + 2] & ~0x3e0u) == 0xf100fc1f &&
         (code[i] & 0x3e0u) == (code[i + 2] & 0x3e0u))

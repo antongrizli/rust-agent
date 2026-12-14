@@ -740,7 +740,7 @@ static inline const void *plain_fd_key(int fd)
 
 static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
 {
-    if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len < 4)
+    if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len == 0)
         return;
     int is_h2c = 0;
     if (enable_h2c && fd < 4096) {
@@ -793,6 +793,8 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             return;
         }
     }
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && len < 4)
+        return;
     int is_redis = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && enable_redis && looks_like_redis_resp(dir, buf, len);
     int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
     int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_pg && capture_plain_http
@@ -932,7 +934,7 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
                 total += take;
             }
         }
-        if (total >= 5)
+        if (total > 0)
             maybe_emit_plain('W', fd, flat, total);
     }
     return real_writev(fd, iov, iovcnt);
@@ -959,7 +961,7 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
                 rem -= take;
             }
         }
-        if (total >= 5)
+        if (total > 0)
             maybe_emit_plain('R', fd, flat, total);
     }
     return r;
