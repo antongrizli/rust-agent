@@ -42,6 +42,7 @@ static int enable_kafka = 1;
 static int enable_rabbitmq = 1;
 static int enable_mongodb = 1;
 static int enable_cql = 1;
+static int enable_websocket = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -52,6 +53,7 @@ static uint8_t kafka_fds[4096];
 static uint8_t amqp_fds[4096];
 static uint8_t mongodb_fds[4096];
 static uint8_t cql_fds[4096];
+static uint8_t ws_fds[4096];
 static uint8_t pg_fds[4096];
 static uint8_t redis_fds[4096];
 static uint8_t http_hdr_fds[4096];
@@ -774,6 +776,10 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
 {
     if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len == 0)
         return;
+    if (enable_websocket && fd < 4096 && ws_fds[fd]) {
+        emit_event(dir, buf, len, plain_fd_key(fd));
+        return;
+    }
     int is_h2c = 0;
     if (enable_h2c && fd < 4096) {
         if (h2c_fds[fd]) {
@@ -862,6 +868,9 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && capture_plain_http
                        && dir == 'R' && fd < 4096 && http_hdr_fds[fd];
     int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
+    if (is_http && enable_websocket && fd < 4096 && len >= 12 && memcmp(buf, "HTTP/1.1 101", 12) == 0) {
+        ws_fds[fd] = 1;
+    }
     if (is_http && dir == 'R' && fd < 4096) {
         if (is_http1_request(buf, len) && !memmem(buf, len, "\r\n\r\n", 4))
             http_hdr_fds[fd] = 1;
@@ -888,6 +897,7 @@ int close(int fd)
         amqp_fds[fd] = 0;
         mongodb_fds[fd] = 0;
         cql_fds[fd] = 0;
+        ws_fds[fd] = 0;
         kafka_fds[fd] = 0;
         pg_fds[fd] = 0;
         redis_fds[fd] = 0;
@@ -1512,6 +1522,9 @@ static void agent_tls_preload_init(void)
     const char *d_cql = getenv("RUST_AGENT_DISABLE_CQL");
     if (d_cql && d_cql[0] == '1')
         enable_cql = 0;
+    const char *d_ws = getenv("RUST_AGENT_DISABLE_WEBSOCKET");
+    if (d_ws && d_ws[0] == '1')
+        enable_websocket = 0;
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;

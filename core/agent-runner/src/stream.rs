@@ -1,7 +1,7 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
 use crate::decoders::tokio_events::{self, TokioCorrelator};
-use crate::{amqp, cql, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic};
+use crate::{amqp, cql, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic, websocket};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -97,6 +97,8 @@ pub struct LiveDecoder {
     mongo: mongodb::MongoDecoder,
     cql_enabled: bool,
     cql: cql::CqlDecoder,
+    websocket_enabled: bool,
+    ws: websocket::WebSocketDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_partial_req: HashMap<String, http1::Line>,
@@ -124,6 +126,7 @@ impl LiveDecoder {
         let amqp = amqp::AmqpDecoder::new(service.clone(), source.clone());
         let mongo = mongodb::MongoDecoder::new(service.clone(), source.clone());
         let cql = cql::CqlDecoder::new(service.clone(), source.clone());
+        let ws = websocket::WebSocketDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -147,6 +150,8 @@ impl LiveDecoder {
             mongo,
             cql_enabled: true,
             cql,
+            websocket_enabled: true,
+            ws,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_partial_req: HashMap::new(),
@@ -213,6 +218,11 @@ impl LiveDecoder {
 
     pub fn with_cql(mut self, enabled: bool) -> Self {
         self.cql_enabled = enabled;
+        self
+    }
+
+    pub fn with_websocket(mut self, enabled: bool) -> Self {
+        self.websocket_enabled = enabled;
         self
     }
 
@@ -767,6 +777,7 @@ impl LiveDecoder {
             || self.rabbitmq_enabled
             || self.mongodb_enabled
             || self.cql_enabled
+            || self.websocket_enabled
         {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
@@ -804,6 +815,9 @@ impl LiveDecoder {
             }
             if self.cql_enabled {
                 self.cql.process(&line, out, &mut next_id);
+            }
+            if self.websocket_enabled {
+                self.ws.process(&line, out, &mut next_id);
             }
             self.rnd_seq = rnd_seq;
         }

@@ -12,3 +12,4 @@ pub mod postgres;
 pub mod redis;
 pub mod semantic;
 pub mod tokio_events;
+pub mod websocket;
