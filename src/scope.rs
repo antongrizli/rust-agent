@@ -1,18 +1,106 @@
 use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 
+use crate::bridge::PollGuard;
 use crate::context::Context;
 
 tokio::task_local! {
     static CURRENT: Context;
 }
 
+/// Returns a clone of the active W3C trace context for the current async task, if any.
 pub fn current() -> Option<Context> {
     CURRENT.try_with(Clone::clone).ok()
 }
 
-pub async fn within<F: Future>(ctx: Context, future: F) -> F::Output {
-    CURRENT.scope(ctx, future).await
+/// Future wrapper that binds a trace `Context` to both Tokio's `task_local!`
+/// and `libtls_preload.so`'s native thread-local slot on every `poll()`.
+pub struct ScopedFuture<F> {
+    ctx: Context,
+    future: F,
 }
+
+impl<F: Future> Future for ScopedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let ctx = self.ctx.clone();
+        // SAFETY: `ctx` is never pinned; `future` is structurally pinned.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.future) };
+        CURRENT.sync_scope(ctx.clone(), || {
+            let _guard = PollGuard::enter(&ctx);
+            inner.poll(cx)
+        })
+    }
+}
+
+/// Future wrapper that optionally binds a captured `Context` if one was active.
+pub struct MaybeScopedFuture<F> {
+    ctx: Option<Context>,
+    future: F,
+}
+
+impl<F: Future> Future for MaybeScopedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let ctx = self.ctx.clone();
+        // SAFETY: `ctx` is never pinned; `future` is structurally pinned.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.future) };
+        match ctx {
+            Some(c) => CURRENT.sync_scope(c.clone(), || {
+                let _guard = PollGuard::enter(&c);
+                inner.poll(cx)
+            }),
+            None => inner.poll(cx),
+        }
+    }
+}
+
+/// Runs `future` with `ctx` active on every poll (across work-stealing threads and `join!`).
+pub fn within<F: Future>(ctx: Context, future: F) -> ScopedFuture<F> {
+    ScopedFuture { ctx, future }
+}
+
+/// Spawns a Tokio task that inherits the current task's trace context, if present.
+pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match current() {
+        Some(ctx) => tokio::spawn(within(ctx, future)),
+        None => tokio::spawn(future),
+    }
+}
+
+/// Spawns a Tokio task with an explicit trace context.
+pub fn spawn_with<F>(ctx: Context, future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(within(ctx, future))
+}
+
+/// Ergonomic combinators for attaching trace context to any `Future`.
+pub trait FutureExt: Future + Sized {
+    /// Binds `ctx` to every `poll()` of this future.
+    fn with_context(self, ctx: Context) -> ScopedFuture<Self> {
+        within(ctx, self)
+    }
+
+    /// Captures the current task's trace context (if any) and binds it to every `poll()`.
+    fn in_current_context(self) -> MaybeScopedFuture<Self> {
+        MaybeScopedFuture {
+            ctx: current(),
+            future: self,
+        }
+    }
+}
+
+impl<F: Future> FutureExt for F {}
 
 #[cfg(test)]
 mod tests {
@@ -31,29 +119,23 @@ mod tests {
 
         let b1 = barrier.clone();
         let l = left.clone();
-        let h1 = tokio::spawn(async move {
-            within(l, async move {
-                b1.wait().await;
-                tokio::task::yield_now().await;
-                let seen = current();
-                b1.wait().await;
-                seen
-            })
-            .await
-        });
+        let h1 = tokio::spawn(within(l, async move {
+            b1.wait().await;
+            tokio::task::yield_now().await;
+            let seen = current();
+            b1.wait().await;
+            seen
+        }));
 
         let b2 = barrier.clone();
         let r = right.clone();
-        let h2 = tokio::spawn(async move {
-            within(r, async move {
-                b2.wait().await;
-                tokio::task::yield_now().await;
-                let seen = current();
-                b2.wait().await;
-                seen
-            })
-            .await
-        });
+        let h2 = tokio::spawn(within(r, async move {
+            b2.wait().await;
+            tokio::task::yield_now().await;
+            let seen = current();
+            b2.wait().await;
+            seen
+        }));
 
         let (left_parent, right_parent) = tokio::join!(h1, h2);
         assert_eq!(left_parent.unwrap(), Some(left));
@@ -88,20 +170,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawn_snapshot() {
+    async fn spawn_propagates_context_across_parallel_tasks() {
         let root = Context::child(None);
-        let (plain_spawn, explicit_spawn) = within(root.clone(), async {
+        let (plain_spawn, auto_spawn, join_a, join_b) = within(root.clone(), async {
             let plain = tokio::spawn(async { current() }).await.unwrap();
-            let snapshot = current().expect("active context");
-            let explicit = tokio::spawn(within(snapshot, async { current() }))
-                .await
-                .unwrap();
-            (plain, explicit)
+            let auto = spawn(async {
+                tokio::task::yield_now().await;
+                current()
+            })
+            .await
+            .unwrap();
+            let (a, b) = tokio::join!(
+                spawn(async {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    current()
+                }),
+                tokio::spawn(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        current()
+                    }
+                    .in_current_context()
+                )
+            );
+            (plain, auto, a.unwrap(), b.unwrap())
         })
         .await;
 
         assert_eq!(plain_spawn, None);
-        assert_eq!(explicit_spawn, Some(root));
+        assert_eq!(auto_spawn, Some(root.clone()));
+        assert_eq!(join_a, Some(root.clone()));
+        assert_eq!(join_b, Some(root));
         assert_eq!(current(), None);
     }
 }

@@ -9,6 +9,7 @@ pub struct Line {
     pub conn: String,
     pub payload: Vec<u8>,
     pub wall_ns: u128,
+    pub parent_ctx: Option<(String, String, u8)>,
 }
 
 pub fn decode(s: &str) -> Vec<u8> {
@@ -37,14 +38,33 @@ pub fn decode(s: &str) -> Vec<u8> {
     out
 }
 
+fn parse_tid_ctx(tok: &str) -> Option<(String, String, u8)> {
+    let (_, raw) = tok.split_once('@')?;
+    let mut parts = raw.split('-');
+    let (tid, sid, fl) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(tid, 32) || !hex(sid, 16) || !hex(fl, 2) {
+        return None;
+    }
+    if tid.bytes().all(|b| b == b'0') || sid.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let flags = u8::from_str_radix(fl, 16).ok()?;
+    Some((tid.to_ascii_lowercase(), sid.to_ascii_lowercase(), flags))
+}
+
 pub fn parse_line(l: &str, wall_ns: u128) -> Option<Line> {
     let mut p = l.splitn(6, ' ');
     let dir = p.next()?.chars().next().filter(|c| *c == 'R' || *c == 'W')?;
     let ts = p.next()?.parse().ok()?;
-    p.next()?; // thread id
+    let tid_field = p.next()?; // thread id or tid@trace_id-span_id-flags
+    let parent_ctx = parse_tid_ctx(tid_field);
     let conn = p.next()?.to_owned();
     p.next()?; // total length
-    Some(Line { dir, ts, conn, payload: decode(p.next().unwrap_or("")), wall_ns })
+    Some(Line { dir, ts, conn, payload: decode(p.next().unwrap_or("")), wall_ns, parent_ctx })
 }
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
@@ -154,7 +174,7 @@ mod tests {
     use super::*;
 
     fn line(dir: char, ts: u64, payload: &str) -> Line {
-        Line { dir, ts, conn: "0x1".into(), payload: decode(payload), wall_ns: ts as u128 }
+        Line { dir, ts, conn: "0x1".into(), payload: decode(payload), wall_ns: ts as u128, parent_ctx: None }
     }
 
     #[test]
@@ -193,10 +213,10 @@ mod tests {
         let req1 = r"GET /orders/1?token=SECRET HTTP/1.1\x0d\x0atraceparent: 00-00000000000000000000000000000001-0000000000000001-01\x0d\x0a";
         let req2 = r"GET /orders/2?token=SECRET HTTP/1.1\x0d\x0atraceparent: 00-00000000000000000000000000000002-0000000000000002-01\x0d\x0a";
         let lines = [
-            Line { dir: 'R', ts: 10, conn: "0xdec".into(), payload: decode(req1), wall_ns: 10 },
-            Line { dir: 'W', ts: 25, conn: "0xenc".into(), payload: decode(r"HTTP/1.1 200 OK\x0d\x0a"), wall_ns: 25 },
-            Line { dir: 'R', ts: 40, conn: "0xdec".into(), payload: decode(req2), wall_ns: 40 },
-            Line { dir: 'W', ts: 70, conn: "0xenc".into(), payload: decode(r"HTTP/1.1 503 Busy\x0d\x0a"), wall_ns: 70 },
+            Line { dir: 'R', ts: 10, conn: "0xdec".into(), payload: decode(req1), wall_ns: 10, parent_ctx: None },
+            Line { dir: 'W', ts: 25, conn: "0xenc".into(), payload: decode(r"HTTP/1.1 200 OK\x0d\x0a"), wall_ns: 25, parent_ctx: None },
+            Line { dir: 'R', ts: 40, conn: "0xdec".into(), payload: decode(req2), wall_ns: 40, parent_ctx: None },
+            Line { dir: 'W', ts: 70, conn: "0xenc".into(), payload: decode(r"HTTP/1.1 503 Busy\x0d\x0a"), wall_ns: 70, parent_ctx: None },
         ];
         let mut n = 0;
         let mut rnd = |b: usize| { n += 1; format!("{:0w$x}", n, w = b * 2) };
@@ -214,6 +234,20 @@ mod tests {
         let lines = [line('W', 1, r"HTTP/1.1 200 OK\x0d\x0a"), line('R', 2, "\\x16\\x03\\x01")];
         assert!(spans(&lines, true, "s", &mut |b| "1".repeat(b * 2)).is_empty());
         assert!(parse_line("bad", 0).is_none());
-        assert!(parse_line("R 5 1 0xabc 3 GET /", 0).is_some());
+        let plain = parse_line("R 5 1 0xabc 3 GET /", 0).unwrap();
+        assert!(plain.parent_ctx.is_none());
+        let tagged = parse_line(
+            "W 5 42@4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 0xabc 3 GET /",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            tagged.parent_ctx,
+            Some((
+                "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+                "00f067aa0ba902b7".into(),
+                1
+            ))
+        );
     }
 }

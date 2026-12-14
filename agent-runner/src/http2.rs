@@ -519,8 +519,8 @@ mod tests {
         w_buf.push(0x17);
 
         let lines = [
-            Line { dir: 'R', ts: 100, conn: "0xdec".into(), payload: r_buf, wall_ns: 100 },
-            Line { dir: 'W', ts: 250, conn: "0xenc".into(), payload: w_buf, wall_ns: 250 },
+            Line { dir: 'R', ts: 100, conn: "0xdec".into(), payload: r_buf, wall_ns: 100, parent_ctx: None },
+            Line { dir: 'W', ts: 250, conn: "0xenc".into(), payload: w_buf, wall_ns: 250, parent_ctx: None },
         ];
         let mut n = 0;
         let mut rnd = |b: usize| { n += 1; format!("{:0w$x}", n, w = b * 2) };
@@ -545,8 +545,8 @@ mod tests {
         let mut b = PREFACE.to_vec();
         b.extend_from_slice(&[0x17; 7]);
         let lines = [
-            Line { dir: 'R', ts: 1000, conn: "0x1".into(), payload: a, wall_ns: 1000 },
-            Line { dir: 'R', ts: 1050, conn: "0x1".into(), payload: b.clone(), wall_ns: 1050 },
+            Line { dir: 'R', ts: 1000, conn: "0x1".into(), payload: a, wall_ns: 1000, parent_ctx: None },
+            Line { dir: 'R', ts: 1050, conn: "0x1".into(), payload: b.clone(), wall_ns: 1050, parent_ctx: None },
         ];
         let d = dedup_ring_reads(&lines);
         assert_eq!(d.len(), 1);

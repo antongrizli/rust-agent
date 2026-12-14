@@ -1,9 +1,9 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
-use crate::{http1, http2};
+use crate::{http1, http2, postgres};
 use serde_json::json;
 use span_export::SpanRecord;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MAX_PENDING: usize = 4096;
 const MAX_CONNS: usize = 1024;
@@ -16,6 +16,7 @@ struct Pending {
     path: String,
     proto: &'static str,
     ctx: Option<(String, String, u8)>,
+    parent_ctx: Option<(String, String, u8)>,
 }
 
 pub struct LiveDecoder {
@@ -25,6 +26,9 @@ pub struct LiveDecoder {
     http_server: bool,
     http_client: bool,
     traceparent_extract: bool,
+    postgres_enabled: bool,
+    pg: postgres::PgDecoder,
+    emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_by_conn: HashMap<(bool, String), Pending>,
     h1_fifo_srv: VecDeque<Pending>,
@@ -41,6 +45,7 @@ pub struct LiveDecoder {
 impl LiveDecoder {
     /// Auto-detects SERVER and CLIENT spans per connection/stream direction.
     pub fn new_auto(service: String, source: String, fifo_h1: bool) -> Self {
+        let pg = postgres::PgDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -48,6 +53,9 @@ impl LiveDecoder {
             http_server: true,
             http_client: true,
             traceparent_extract: true,
+            postgres_enabled: true,
+            pg,
+            emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_by_conn: HashMap::new(),
             h1_fifo_srv: VecDeque::new(),
@@ -71,6 +79,11 @@ impl LiveDecoder {
         self.http_server = http_server;
         self.http_client = http_client;
         self.traceparent_extract = traceparent_extract;
+        self
+    }
+
+    pub fn with_postgres(mut self, enabled: bool) -> Self {
+        self.postgres_enabled = enabled;
         self
     }
 
@@ -98,10 +111,14 @@ impl LiveDecoder {
 
     fn build_span(&mut self, p: Pending, end_ts: u64, status_code: Option<u16>, crash_sig: Option<&str>) -> SpanRecord {
         let ctx = if self.traceparent_extract { &p.ctx } else { &None };
-        let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, p.is_server) {
-            (Some((t, s, f)), true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
-            (Some((t, s, f)), false) => (t.clone(), s.clone(), None, *f),
-            (None, _) => (self.next_id(16), self.next_id(8), None, 1),
+        let (trace_id, span_id, parent_span_id, trace_flags) = match (ctx, &p.parent_ctx, p.is_server) {
+            (Some((t, s, f)), _, true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
+            (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => {
+                (t.clone(), s.clone(), Some(ps.clone()), *f)
+            }
+            (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
+            (None, Some((pt, ps, pf)), false) => (pt.clone(), self.next_id(8), Some(ps.clone()), *pf),
+            (None, _, _) => (self.next_id(16), self.next_id(8), None, 1),
         };
         let mut attributes = BTreeMap::new();
         attributes.insert("agent.https.source".into(), json!(self.source));
@@ -154,6 +171,7 @@ impl LiveDecoder {
                 path,
                 proto: "1.1",
                 ctx: http1::traceparent(&l.payload),
+                parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
             };
             if self.fifo_h1 {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
@@ -176,7 +194,10 @@ impl LiveDecoder {
                 self.h1_by_conn.remove(&(is_server, l.conn.clone()))
             };
             if let Some(p) = p {
-                out.push(self.build_span(p, l.ts, Some(code), None));
+                let sp = self.build_span(p, l.ts, Some(code), None);
+                if !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
+                    out.push(sp);
+                }
             }
         }
     }
@@ -242,7 +263,16 @@ impl LiveDecoder {
                     }
                     self.h2_pending.insert(
                         (is_server, stream_id),
-                        Pending { is_server, wall_ns: l.wall_ns, ts: l.ts, method, path, proto: "2", ctx },
+                        Pending {
+                            is_server,
+                            wall_ns: l.wall_ns,
+                            ts: l.ts,
+                            method,
+                            path,
+                            proto: "2",
+                            ctx,
+                            parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
+                        },
                     );
                 }
             } else if let Some(code) = status_code {
@@ -253,17 +283,36 @@ impl LiveDecoder {
             }
         }
         for (p, code) in completed {
-            out.push(self.build_span(p, l.ts, Some(code), None));
+            let sp = self.build_span(p, l.ts, Some(code), None);
+            if !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
+                out.push(sp);
+            }
         }
     }
 
     fn dispatch(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         self.last_ts = self.last_ts.max(line.ts);
-        if !self.http_server && !self.http_client {
-            return;
+        if self.http_server || self.http_client {
+            self.process_h1(&line, out);
+            self.process_h2(&line, out);
         }
-        self.process_h1(&line, out);
-        self.process_h2(&line, out);
+        if self.postgres_enabled {
+            let mut rnd_seq = self.rnd_seq;
+            let mut next_id = |bytes: usize| -> String {
+                rnd_seq = rnd_seq.wrapping_add(1);
+                let mut b = vec![0u8; bytes];
+                if std::fs::File::open("/dev/urandom")
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+                    .is_ok()
+                    && b.iter().any(|x| *x != 0)
+                {
+                    return b.iter().map(|x| format!("{x:02x}")).collect();
+                }
+                format!("{:0w$x}", rnd_seq | 1, w = bytes * 2)
+            };
+            self.pg.process(&line, out, &mut next_id);
+            self.rnd_seq = rnd_seq;
+        }
     }
 
     /// Feed a single raw line; returns any newly completed spans immediately.
@@ -272,6 +321,19 @@ impl LiveDecoder {
         if let Some(rest) = raw.strip_prefix("CRASH ") {
             if let Ok(sig) = rest.trim().parse::<i32>() {
                 self.crash_signal = Some(sig);
+            }
+            return out;
+        }
+        if let Some(rest) = raw.strip_prefix("SPAN ") {
+            if let Some(mut rec) = SpanRecord::from_json_line(rest) {
+                if rec.service_name.is_empty() {
+                    rec.service_name = self.service.clone();
+                }
+                if self.emitted_sdk.len() >= MAX_PENDING {
+                    self.emitted_sdk.clear();
+                }
+                self.emitted_sdk.insert((rec.trace_id.clone(), rec.span_id.clone()));
+                out.push(rec);
             }
             return out;
         }
@@ -324,6 +386,15 @@ impl LiveDecoder {
         let h2_p: Vec<_> = self.h2_pending.drain().map(|(_, v)| v).collect();
         for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
             out.push(self.build_span(p, end_ts, None, Some(sig_name)));
+        }
+        if self.postgres_enabled {
+            let mut rnd_seq = self.rnd_seq;
+            let mut next_id = |bytes: usize| -> String {
+                rnd_seq = rnd_seq.wrapping_add(1);
+                format!("{:0w$x}", rnd_seq | 1, w = bytes * 2)
+            };
+            self.pg.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
+            self.rnd_seq = rnd_seq;
         }
         out
     }
@@ -425,5 +496,68 @@ mod tests {
         assert_eq!(srv.attributes["url.path"], "/api/orders");
         assert_eq!(srv.attributes["http.response.status_code"], 201);
         assert_eq!(dec.pending_count(), 0);
+    }
+
+    #[test]
+    fn correlates_hybrid_async_postgres_and_outgoing_http_to_server_parent() {
+        let to_esc = |b: &[u8]| -> String { b.iter().map(|c| format!("\\x{c:02x}")).collect() };
+        let pg_msg = |tag: u8, body: &[u8]| -> Vec<u8> {
+            let len = (body.len() + 4) as u32;
+            let mut out = vec![tag];
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let srv_span = "1111111111111111";
+        let cli_span = "2222222222222222";
+        let tag = format!("7@{trace_id}-{srv_span}-01");
+
+        let mut dec = LiveDecoder::new_auto("orders-api".into(), "preload_ssl_interpose".into(), false);
+        let mut spans = vec![];
+
+        // 1. Two parallel PostgreSQL queries on different connections carrying the async SERVER parent context.
+        let q1 = pg_msg(b'Q', b"SELECT * FROM orders WHERE id = 42\0");
+        let q2 = pg_msg(b'Q', b"SELECT * FROM inventory WHERE sku = 'A1'\0");
+        spans.extend(dec.push_line(10, &format!("W 10 {tag} 0x100000005 {} {}", q1.len(), to_esc(&q1))));
+        spans.extend(dec.push_line(12, &format!("W 12 {tag} 0x100000006 {} {}", q2.len(), to_esc(&q2))));
+
+        // 2. Outgoing HTTP CLIENT call carrying traceparent (with cli_span) + async parent tag (srv_span).
+        let out_req = format!(
+            "POST /notify HTTP/1.1\\x0d\\x0atraceparent: 00-{trace_id}-{cli_span}-01\\x0d\\x0a\\x0d\\x0a"
+        );
+        spans.extend(dec.push_line(15, &format!("W 15 {tag} 0x200 {} {out_req}", out_req.len())));
+
+        // 3. Both DB responses and HTTP response complete out-of-order.
+        let ok_db = pg_msg(b'C', b"SELECT 1\0");
+        spans.extend(dec.push_line(20, &format!("R 20 7 0x100000006 {} {}", ok_db.len(), to_esc(&ok_db))));
+        spans.extend(dec.push_line(25, &format!("R 25 7 0x100000005 {} {}", ok_db.len(), to_esc(&ok_db))));
+        spans.extend(dec.push_line(30, "R 30 7 0x200 18 HTTP/1.1 202 OK\\x0d\\x0a\\x0d\\x0a"));
+
+        // 4. Hybrid SDK emits the authoritative SERVER span via `SPAN <json>`.
+        let srv_json = format!(
+            r#"SPAN {{"service.name":"orders-api","trace_id":"{trace_id}","span_id":"{srv_span}","trace_flags":1,"kind":"SERVER","name":"POST /orders","start_unix_ns":5,"duration_ns":35,"status":"UNSET","outcome":"response","attributes":{{"url.path":"/orders"}}}}"#
+        );
+        spans.extend(dec.push_line(40, &srv_json));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 4);
+        assert!(spans.iter().all(|s| s.trace_id == trace_id));
+        let db_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.attributes.get("db.system").and_then(|v| v.as_str()) == Some("postgresql"))
+            .collect();
+        assert_eq!(db_spans.len(), 2);
+        for db in &db_spans {
+            assert_eq!(db.parent_span_id.as_deref(), Some(srv_span));
+            assert_eq!(db.kind, "CLIENT");
+        }
+        let http_cli = spans
+            .iter()
+            .find(|s| s.kind == "CLIENT" && s.attributes.get("url.path").and_then(|v| v.as_str()) == Some("/notify"))
+            .unwrap();
+        assert_eq!(http_cli.span_id, cli_span);
+        assert_eq!(http_cli.parent_span_id.as_deref(), Some(srv_span));
     }
 }

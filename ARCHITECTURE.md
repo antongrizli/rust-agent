@@ -31,13 +31,13 @@ flowchart LR
 
 | Компонент | Назначение | Ключевые файлы |
 |---|---|---|
-| **Ядро (`rust-agent`)** | Модель span, W3C-контекст, нормализация путей, фильтрация заголовков | [src/span.rs](src/span.rs), [src/context.rs](src/context.rs), [src/attributes.rs](src/attributes.rs) |
+| **Ядро (`rust-agent`)** | Модель span, W3C-контекст, нормализация путей, фильтрация заголовков, асинхронный контекст (`scope::within`/`spawn`/`FutureExt`), C ABI мост в `LD_PRELOAD` (`bridge`), `tokio-postgres` (`postgres::TracedClient`) | [src/span.rs](src/span.rs), [src/context.rs](src/context.rs), [src/scope.rs](src/scope.rs), [src/bridge.rs](src/bridge.rs), [src/postgres.rs](src/postgres.rs) |
 | **`sensor-probe`** | Read-only инспектор ELF64 (`PT_INTERP`, `DT_NEEDED`, `.rodata`-маркеры, 64/48-байтовые сигнатуры AArch64 и `x86_64` для `ring`/`aws-lc-rs` AES-GCM и ChaCha20-Poly1305) | [sensor-probe/src/elf.rs](sensor-probe/src/elf.rs), [sensor-probe/src/matrix.rs](sensor-probe/src/matrix.rs) |
 | **`preload` (`librust_agent_preload.so`)** | `LD_PRELOAD`-перехват `libc`-сокетов: метрики TCP, открытый HTTP/1.1, TLS ClientHello/ALPN, прокси-участок HTTPS | [preload/README.md](preload/README.md) |
-| **`libtls_preload.so`** | Непривилегированный launch-time перехват TLS в `.init_array` до `main()`: `dlsym(RTLD_NEXT)` для OpenSSL (`SSL_write`/`SSL_read` + `_ex` + активная инъекция W3C `--inject-w3c`), AArch64-трамплины для статического `rustls` (`ring` и `aws-lc-rs`: `enc`, `dec`, `gcm_gmult`), неблокирующий FIFO-канал и async-signal-safe маркер краша `CRASH <sig>` | [tls-preload/README.md](tls-preload/README.md), [tls-preload/src/tls_preload.c](tls-preload/src/tls_preload.c) |
+| **`libtls_preload.so`** | Непривилегированный launch-time перехват TLS и PostgreSQL v3 в `.init_array` до `main()`: `dlsym(RTLD_NEXT)` для OpenSSL (`SSL_write`/`SSL_read` + `_ex` + активная инъекция W3C `--inject-w3c`), AArch64/`x86_64`-трамплины для статического `rustls` (`ring`/`aws-lc-rs`), plaintext PostgreSQL v3 (`send`/`recv`/`write`/`read`/`writev`/`readv`), C ABI `thread_local` мост контекста (`rust_agent_set_context`/`rust_agent_emit_span`), неблокирующий FIFO-канал и `CRASH <sig>` | [tls-preload/README.md](tls-preload/README.md), [tls-preload/src/tls_preload.c](tls-preload/src/tls_preload.c) |
 | **`tower-events`** | Адаптер NDJSON-событий `tower_http::trace::on_response` (если приложение уже публикует события Tower) | [tower-events/README.md](tower-events/README.md) |
 | **`span-export`** | Универсальная библиотека непрерывной батчевой выгрузки и подключения SDK (`BatchProcessor`, `SpanExporter`, `OtlpHttpExporter`, `OneAgentExporter`, `JsonlExporter`, `MultiExporter`) | [span-export/README.md](span-export/README.md) |
-| **`rust-agent-run` (`agent-runner`)** | Единая точка запуска: вызывает `sensor-probe`, автоматически включает нужные сенсоры, потоково разбирает HTTP/1.1 и HTTP/2 (HPACK RFC 7541) и непрерывно выгружает батчи через `span-export` | [agent-runner/README.md](agent-runner/README.md) |
+| **`rust-agent-run` (`agent-runner`)** | Единая точка запуска: вызывает `sensor-probe`, автоматически включает нужные сенсоры, потоково разбирает HTTP/1.1, HTTP/2 (HPACK RFC 7541), PostgreSQL v3 и гибридные `SPAN`-записи, непрерывно выгружает батчи через `span-export` | [agent-runner/README.md](agent-runner/README.md), [agent-runner/src/postgres.rs](agent-runner/src/postgres.rs) |
 | **`ring-uprobe` (fallback)** | Нативный `libbpf`-помощник для полностью статических бинарников (`static-crt`, без `PT_INTERP`), где `LD_PRELOAD` не загружается | [experiments/rustls-uprobe/README.md](experiments/rustls-uprobe/README.md) |
 
 ## 3. Логика автовыбора сенсоров при перезапуске (`--mode auto`)
@@ -65,12 +65,9 @@ flowchart LR
 
 ## 5. Зафиксированные границы и ограничения
 
-* **Внутрипроцессная связь `SERVER → CLIENT` в конкурентном Tokio:** без явного
-  переноса контекста в приложении (`Future::poll` / `tracing::Instrument`)
-  эвристики уровня ОС (`tid`, время) дают 83–92% ложных связей
-  ([async-correlation](experiments/async-correlation/README.md)). Агент
-  осознанно оставляет `parent_span_id = null` на исходящем `CLIENT` (0% ложных
-  связей), но точно коррелирует `CLIENT → удалённый SERVER` по W3C.
+* **Внутрипроцессная связь `SERVER → DB/CLIENT` в конкурентном Tokio:**
+  - В **zero-code режиме** (без правок кода) эвристики уровня ОС (`tid`, время) дают 83–92% ложных связей ([async-correlation](experiments/async-correlation/README.md)), поэтому агент оставляет `parent_span_id = null` на исходящем `CLIENT` (0% ложных связей), но точно коррелирует `CLIENT → удалённый SERVER` по W3C.
+  - В **гибридном режиме** (`rust_agent::scope::within`/`spawn` + `bridge` + `postgres::TracedClient` поверх `libtls_preload.so`) контекст переносится на каждом `Future::poll()`, обеспечивая **100% точную сквозную корреляцию** `HTTP SERVER → параллельные PostgreSQL CLIENT → HTTP CLIENT → удалённый HTTP SERVER` (подтверждено в [tests/async_postgres_http.rs](tests/async_postgres_http.rs) и Jaeger v2.23.0).
 * **Трамплины `rustls` в `libtls_preload.so`:** реализованы и проверены для
   **AArch64** (`ring` и `aws-lc-rs` AES-GCM + `ChaCha20-Poly1305`) и **`x86_64`**
   (`aesni_gcm_encrypt`/`decrypt` + `ChaCha20-Poly1305` SSE4.1/AVX2); требуют

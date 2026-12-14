@@ -19,7 +19,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
+#include <netinet/in.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,8 +32,74 @@ static int out_fd = -1;
 static int inject_w3c = 0;
 static int enable_openssl = 1;
 static int enable_plain = 1;
+static int capture_plain_http = 0;
+static int enable_postgres = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
+
+/* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
+struct agent_tls_ctx {
+    uint8_t active;
+    uint8_t flags;
+    char trace_id[33];
+    char span_id[17];
+};
+
+static __thread struct agent_tls_ctx tls_ctx;
+
+static inline ssize_t raw_write(int fd, const void *buf, size_t len)
+{
+    return (ssize_t)syscall(SYS_write, fd, buf, len);
+}
+
+__attribute__((visibility("default")))
+void rust_agent_set_context(const char *trace_id_hex, const char *span_id_hex, uint8_t flags)
+{
+    if (!trace_id_hex || !span_id_hex)
+        return;
+    memcpy(tls_ctx.trace_id, trace_id_hex, 32);
+    tls_ctx.trace_id[32] = '\0';
+    memcpy(tls_ctx.span_id, span_id_hex, 16);
+    tls_ctx.span_id[16] = '\0';
+    tls_ctx.flags = flags & 0x01;
+    tls_ctx.active = 1;
+}
+
+__attribute__((visibility("default")))
+void rust_agent_clear_context(void)
+{
+    tls_ctx.active = 0;
+}
+
+__attribute__((visibility("default")))
+int rust_agent_get_context(char *trace_id_out, char *span_id_out, uint8_t *flags_out)
+{
+    if (!tls_ctx.active)
+        return 0;
+    if (trace_id_out) {
+        memcpy(trace_id_out, tls_ctx.trace_id, 33);
+    }
+    if (span_id_out) {
+        memcpy(span_id_out, tls_ctx.span_id, 17);
+    }
+    if (flags_out) {
+        *flags_out = tls_ctx.flags;
+    }
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int rust_agent_emit_span(const char *json_line, size_t len)
+{
+    if (out_fd < 0 || !json_line || len == 0 || len > 16000)
+        return 0;
+    char buf[16016];
+    memcpy(buf, "SPAN ", 5);
+    memcpy(buf + 5, json_line, len);
+    buf[5 + len] = '\n';
+    ssize_t w = raw_write(out_fd, buf, 6 + len);
+    return w == (ssize_t)(6 + len) ? 1 : 0;
+}
 
 static uint64_t now_mono_ns(void)
 {
@@ -44,10 +113,19 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     if (out_fd < 0 || !buf || len == 0)
         return;
     size_t cap = len > CAP ? CAP : len;
-    char line[CAP * 4 + 128];
-    int pos = snprintf(line, sizeof(line), "%c %llu %ld %p %zu ",
+    char line[CAP * 4 + 192];
+    int pos;
+    if (tls_ctx.active) {
+        pos = snprintf(line, sizeof(line), "%c %llu %ld@%s-%s-%02x %p %zu ",
+                       dir, (unsigned long long)now_mono_ns(),
+                       (long)syscall(SYS_gettid),
+                       tls_ctx.trace_id, tls_ctx.span_id, (unsigned)tls_ctx.flags,
+                       key, len);
+    } else {
+        pos = snprintf(line, sizeof(line), "%c %llu %ld %p %zu ",
                        dir, (unsigned long long)now_mono_ns(),
                        (long)syscall(SYS_gettid), key, len);
+    }
     if (pos <= 0 || (size_t)pos >= sizeof(line) - 16)
         return;
     for (size_t i = 0; i < cap && (size_t)pos + 5 < sizeof(line); i++) {
@@ -66,7 +144,7 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
         }
     }
     line[pos++] = '\n';
-    ssize_t _ = write(out_fd, line, (size_t)pos);
+    ssize_t _ = raw_write(out_fd, line, (size_t)pos);
     (void)_;
 }
 
@@ -136,9 +214,15 @@ static uint8_t *maybe_inject_h2_traceparent(const uint8_t *buf, size_t len, size
             /* Build 69-byte HPACK literal-without-indexing field: 0x00 0x0b "traceparent" 0x37 "00-..-..-01" */
             uint8_t field[69];
             char tid[33], sid_hex[17], tp[64];
-            rand_hex(tid, 16); tid[32] = '\0';
+            uint8_t fl = 1;
+            if (tls_ctx.active) {
+                memcpy(tid, tls_ctx.trace_id, 33);
+                fl = tls_ctx.flags;
+            } else {
+                rand_hex(tid, 16); tid[32] = '\0';
+            }
             rand_hex(sid_hex, 8); sid_hex[16] = '\0';
-            snprintf(tp, sizeof(tp), "00-%s-%s-01", tid, sid_hex);
+            snprintf(tp, sizeof(tp), "00-%s-%s-%02x", tid, sid_hex, (unsigned)fl);
             field[0] = 0x00;
             field[1] = 0x0b;
             memcpy(field + 2, "traceparent", 11);
@@ -188,9 +272,15 @@ static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t 
             return NULL;
     }
     char tid[33], sid[17], hdr[96];
-    rand_hex(tid, 16); tid[32] = '\0';
+    uint8_t fl = 1;
+    if (tls_ctx.active) {
+        memcpy(tid, tls_ctx.trace_id, 33);
+        fl = tls_ctx.flags;
+    } else {
+        rand_hex(tid, 16); tid[32] = '\0';
+    }
     rand_hex(sid, 8);  sid[16] = '\0';
-    int hlen = snprintf(hdr, sizeof(hdr), "\r\ntraceparent: 00-%s-%s-01", tid, sid);
+    int hlen = snprintf(hdr, sizeof(hdr), "\r\ntraceparent: 00-%s-%s-%02x", tid, sid, (unsigned)fl);
     if (hlen <= 0)
         return NULL;
     uint8_t *copy = (uint8_t *)malloc(len + (size_t)hlen);
@@ -277,9 +367,83 @@ int SSL_read_ex(void *ssl, void *buf, size_t num, size_t *readbytes)
     return r;
 }
 
-/* ---------- 1b. Active W3C traceparent injection on plaintext HTTP/1.1 send() ---------- */
+/* ---------- 1b. Plaintext TCP capture (PostgreSQL v3 + optional HTTP) & W3C injection ---------- */
+static int looks_like_pg_v3(const uint8_t *buf, size_t len)
+{
+    if (len < 5)
+        return 0;
+    uint8_t tag = buf[0];
+    uint32_t mlen = ((uint32_t)buf[1] << 24) | ((uint32_t)buf[2] << 16)
+                  | ((uint32_t)buf[3] << 8)  | (uint32_t)buf[4];
+    if (mlen < 4 || mlen > 16u * 1024u * 1024u)
+        return 0;
+    switch (tag) {
+    case 'Q': return mlen >= 5 && buf[5] >= 0x09 && buf[5] < 0x7f;
+    case 'P': return mlen >= 8 && (1u + mlen) <= len;
+    case 'B': return mlen >= 8 && (1u + mlen) <= len;
+    case 'E': return mlen >= 9 && (1u + mlen) <= len; /* Execute (client) or ErrorResponse (server) */
+    case 'C': return mlen >= 5 && (1u + mlen) <= len; /* CommandComplete / Close */
+    case 'Z': return mlen == 5 && len >= 6 && (buf[5] == 'I' || buf[5] == 'T' || buf[5] == 'E');
+    case '1': case '2': case '3': case 'n': case 'I': case 'S':
+        return mlen == 4 && len >= 5;
+    case 'T': case 'D': case 't':
+        return mlen >= 6 && (1u + mlen) <= len;
+    default:
+        return 0;
+    }
+}
+
+static int looks_like_plain_http(const uint8_t *buf, size_t len)
+{
+    if (is_http1_request(buf, len))
+        return 1;
+    if (len >= 9 && memcmp(buf, "HTTP/1.", 7) == 0)
+        return 1;
+    if (len >= 24 && memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0)
+        return 1;
+    return 0;
+}
+
+static int is_tcp_socket(int fd)
+{
+    if (fd < 3 || fd == out_fd)
+        return 0;
+    int proto = 0;
+    socklen_t plen = sizeof(proto);
+    return getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &plen) == 0 && proto == IPPROTO_TCP;
+}
+
+static inline const void *plain_fd_key(int fd)
+{
+    return (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)fd);
+}
+
+static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
+{
+    if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len < 5)
+        return;
+    int is_pg = enable_postgres && looks_like_pg_v3(buf, len);
+    int is_http = capture_plain_http && looks_like_plain_http(buf, len);
+    if (!is_pg && !is_http)
+        return;
+    if (!is_tcp_socket(fd))
+        return;
+    emit_event(dir, buf, len, plain_fd_key(fd));
+}
+
 typedef ssize_t (*send_fn)(int, const void *, size_t, int);
+typedef ssize_t (*recv_fn)(int, void *, size_t, int);
+typedef ssize_t (*write_fn)(int, const void *, size_t);
+typedef ssize_t (*read_fn)(int, void *, size_t);
+typedef ssize_t (*writev_fn)(int, const struct iovec *, int);
+typedef ssize_t (*readv_fn)(int, const struct iovec *, int);
+
 static send_fn real_send;
+static recv_fn real_recv;
+static write_fn real_write_fn;
+static read_fn real_read_fn;
+static writev_fn real_writev;
+static readv_fn real_readv;
 
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
@@ -287,16 +451,119 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
         real_send = (send_fn)dlsym(RTLD_NEXT, "send");
     if (!real_send)
         return -1;
-    if (enable_plain && inject_w3c && len > 0) {
-        size_t mod_len = 0;
-        uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
-        if (mod) {
-            ssize_t r = real_send(fd, mod, mod_len, flags);
-            free(mod);
-            return (r == (ssize_t)mod_len) ? (ssize_t)len : r;
+    if (enable_plain && len > 0 && fd >= 3 && fd != out_fd) {
+        if (inject_w3c) {
+            size_t mod_len = 0;
+            uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
+            if (mod) {
+                if (capture_plain_http && is_tcp_socket(fd))
+                    emit_event('W', mod, mod_len, plain_fd_key(fd));
+                ssize_t r = real_send(fd, mod, mod_len, flags);
+                free(mod);
+                return (r == (ssize_t)mod_len) ? (ssize_t)len : r;
+            }
         }
+        maybe_emit_plain('W', fd, (const uint8_t *)buf, len);
     }
     return real_send(fd, buf, len, flags);
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags)
+{
+    if (!real_recv)
+        real_recv = (recv_fn)dlsym(RTLD_NEXT, "recv");
+    if (!real_recv)
+        return -1;
+    ssize_t r = real_recv(fd, buf, len, flags);
+    if (enable_plain && r > 0 && fd >= 3 && fd != out_fd)
+        maybe_emit_plain('R', fd, (const uint8_t *)buf, (size_t)r);
+    return r;
+}
+
+ssize_t write(int fd, const void *buf, size_t len)
+{
+    if (!real_write_fn)
+        real_write_fn = (write_fn)dlsym(RTLD_NEXT, "write");
+    if (!real_write_fn)
+        return raw_write(fd, buf, len);
+    if (enable_plain && len > 0 && fd >= 3 && fd != out_fd) {
+        if (inject_w3c && is_http1_request((const uint8_t *)buf, len) && is_tcp_socket(fd)) {
+            size_t mod_len = 0;
+            uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
+            if (mod) {
+                if (capture_plain_http)
+                    emit_event('W', mod, mod_len, plain_fd_key(fd));
+                ssize_t r = real_write_fn(fd, mod, mod_len);
+                free(mod);
+                return (r == (ssize_t)mod_len) ? (ssize_t)len : r;
+            }
+        }
+        maybe_emit_plain('W', fd, (const uint8_t *)buf, len);
+    }
+    return real_write_fn(fd, buf, len);
+}
+
+ssize_t read(int fd, void *buf, size_t len)
+{
+    if (!real_read_fn)
+        real_read_fn = (read_fn)dlsym(RTLD_NEXT, "read");
+    if (!real_read_fn)
+        return -1;
+    ssize_t r = real_read_fn(fd, buf, len);
+    if (enable_plain && r > 0 && fd >= 3 && fd != out_fd)
+        maybe_emit_plain('R', fd, (const uint8_t *)buf, (size_t)r);
+    return r;
+}
+
+ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
+{
+    if (!real_writev)
+        real_writev = (writev_fn)dlsym(RTLD_NEXT, "writev");
+    if (!real_writev)
+        return -1;
+    if (enable_plain && iov && iovcnt > 0 && fd >= 3 && fd != out_fd) {
+        uint8_t flat[CAP];
+        size_t total = 0;
+        for (int i = 0; i < iovcnt && total < CAP; i++) {
+            size_t take = iov[i].iov_len;
+            if (take > CAP - total)
+                take = CAP - total;
+            if (take > 0 && iov[i].iov_base) {
+                memcpy(flat + total, iov[i].iov_base, take);
+                total += take;
+            }
+        }
+        if (total >= 5)
+            maybe_emit_plain('W', fd, flat, total);
+    }
+    return real_writev(fd, iov, iovcnt);
+}
+
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
+{
+    if (!real_readv)
+        real_readv = (readv_fn)dlsym(RTLD_NEXT, "readv");
+    if (!real_readv)
+        return -1;
+    ssize_t r = real_readv(fd, iov, iovcnt);
+    if (enable_plain && r > 0 && iov && iovcnt > 0 && fd >= 3 && fd != out_fd) {
+        uint8_t flat[CAP];
+        size_t rem = (size_t)r;
+        size_t total = 0;
+        for (int i = 0; i < iovcnt && rem > 0 && total < CAP; i++) {
+            size_t take = iov[i].iov_len < rem ? iov[i].iov_len : rem;
+            if (take > CAP - total)
+                take = CAP - total;
+            if (take > 0 && iov[i].iov_base) {
+                memcpy(flat + total, iov[i].iov_base, take);
+                total += take;
+                rem -= take;
+            }
+        }
+        if (total >= 5)
+            maybe_emit_plain('R', fd, flat, total);
+    }
+    return r;
 }
 
 /* ---------- 2. Unprivileged AArch64 trampolines for static rustls (ring / aws-lc-rs) ---------- */
@@ -676,7 +943,7 @@ static void on_fatal_signal(int sig)
         if (sig >= 10) buf[i++] = (char)('0' + (sig / 10) % 10);
         buf[i++] = (char)('0' + (sig % 10));
         buf[i++] = '\n';
-        ssize_t _ = write(out_fd, buf, (size_t)i);
+        ssize_t _ = raw_write(out_fd, buf, (size_t)i);
         (void)_;
     }
     raise(sig);
@@ -767,6 +1034,12 @@ static void agent_tls_preload_init(void)
     const char *d_plain = getenv("RUST_AGENT_DISABLE_PLAIN");
     if (d_plain && d_plain[0] == '1')
         enable_plain = 0;
+    const char *c_http = getenv("RUST_AGENT_CAPTURE_PLAIN_HTTP");
+    if (c_http && c_http[0] == '1')
+        capture_plain_http = 1;
+    const char *d_pg = getenv("RUST_AGENT_DISABLE_POSTGRES");
+    if (d_pg && d_pg[0] == '1')
+        enable_postgres = 0;
     const char *d_rustls = getenv("RUST_AGENT_DISABLE_RUSTLS");
     if (d_rustls && d_rustls[0] == '1')
         enable_rustls = 0;

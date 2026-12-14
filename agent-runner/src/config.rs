@@ -25,6 +25,7 @@ pub struct SensorsConfig {
     pub tls_rustls: bool,
     pub tls_openssl: bool,
     pub http_plain: bool,
+    pub postgres: bool,
     pub tower_events: bool,
     pub metrics: bool,
     pub crash_flush: bool,
@@ -42,6 +43,7 @@ impl Default for SensorsConfig {
             tls_rustls: true,
             tls_openssl: true,
             http_plain: true,
+            postgres: true,
             tower_events: true,
             metrics: true,
             crash_flush: true,
@@ -229,6 +231,7 @@ impl AgentConfig {
             if let Some(v) = s.get("tls_rustls").and_then(Value::as_bool) { self.sensors.tls_rustls = v; }
             if let Some(v) = s.get("tls_openssl").and_then(Value::as_bool) { self.sensors.tls_openssl = v; }
             if let Some(v) = s.get("http_plain").and_then(Value::as_bool) { self.sensors.http_plain = v; }
+            if let Some(v) = s.get("postgres").and_then(Value::as_bool) { self.sensors.postgres = v; }
             if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
             if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
             if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }

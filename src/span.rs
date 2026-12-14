@@ -19,6 +19,7 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Response(u16),
+    Ok,
     Failure(&'static str),
     Dropped,
 }
@@ -71,6 +72,7 @@ pub struct Recorder {
 enum Sink {
     Memory(Mutex<Vec<Record>>),
     Queue(mpsc::SyncSender<Record>, AtomicU64),
+    Hybrid(Mutex<Vec<Record>>),
 }
 
 impl Recorder {
@@ -78,6 +80,15 @@ impl Recorder {
         Recorder {
             service: Arc::from(service),
             sink: Arc::new(Sink::Memory(Mutex::new(Vec::new()))),
+        }
+    }
+
+    /// Hybrid recorder: streams completed spans into `libtls_preload.so` when loaded
+    /// (O(1) memory), and falls back to in-memory storage when running standalone/in tests.
+    pub fn hybrid(service: &str) -> Recorder {
+        Recorder {
+            service: Arc::from(service),
+            sink: Arc::new(Sink::Hybrid(Mutex::new(Vec::new()))),
         }
     }
 
@@ -95,16 +106,18 @@ impl Recorder {
 
     pub fn lost(&self) -> u64 {
         match self.sink.as_ref() {
-            Sink::Memory(_) => 0,
+            Sink::Memory(_) | Sink::Hybrid(_) => 0,
             Sink::Queue(_, lost) => lost.load(Ordering::Relaxed),
         }
     }
 
     pub fn records(&self) -> Vec<Record> {
-        let Sink::Memory(records) = self.sink.as_ref() else {
-            return Vec::new();
-        };
-        records.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        match self.sink.as_ref() {
+            Sink::Memory(records) | Sink::Hybrid(records) => {
+                records.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            Sink::Queue(_, _) => Vec::new(),
+        }
     }
 
     pub fn start(&self, kind: Kind, parent: Option<&Context>) -> ActiveSpan {
@@ -147,6 +160,14 @@ impl Recorder {
             Sink::Queue(tx, lost) => {
                 if tx.try_send(record).is_err() {
                     lost.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Sink::Hybrid(records) => {
+                if !crate::bridge::emit_record(&record) {
+                    records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(record);
                 }
             }
         }
@@ -254,11 +275,16 @@ fn build(
                 ("response", "UNSET")
             }
         }
+        Outcome::Ok => {
+            pending.attributes.remove("error.type");
+            ("ok", "UNSET")
+        }
         Outcome::Failure(reason) => {
             pending.attributes.remove("http.response.status_code");
             pending
                 .attributes
-                .insert("error.type".to_owned(), serde_json::json!(reason));
+                .entry("error.type".to_owned())
+                .or_insert_with(|| serde_json::json!(reason));
             ("failure", "ERROR")
         }
         Outcome::Dropped => {

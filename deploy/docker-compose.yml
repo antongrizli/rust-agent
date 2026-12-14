@@ -1,9 +1,7 @@
 services:
   jaeger:
-    image: jaegertracing/all-in-one:latest
+    image: jaegertracing/jaeger:latest
     container_name: rust-agent-jaeger
-    environment:
-      - COLLECTOR_OTLP_ENABLED=true
     ports:
       - "127.0.0.1:16686:16686"
       - "127.0.0.1:4318:4318"

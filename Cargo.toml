@@ -5,15 +5,22 @@ edition = "2024"
 
 [dependencies]
 http = "1"
+libc = "0.2"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+tokio-postgres = { version = "0.7", optional = true }
 url = "2"
+
+[features]
+default = []
+postgres = ["dep:tokio-postgres"]
 
 [dev-dependencies]
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false }
+tokio-postgres = "0.7"
 tower = { version = "0.5", features = ["util"] }
 
 [workspace]

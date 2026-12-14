@@ -1,6 +1,7 @@
 mod config;
 mod http1;
 mod http2;
+mod postgres;
 mod strategy;
 mod stream;
 
@@ -348,6 +349,7 @@ fn main() -> ExitCode {
             && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         libssl: sensors.tls_openssl && libssl_name.is_some(),
         rustls_ring: sensors.tls_rustls && has_any_ring_sig,
+        postgres: sensors.postgres && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
@@ -421,19 +423,28 @@ fn main() -> ExitCode {
             if !sensors.http_plain {
                 cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
             }
+            if !sensors.postgres {
+                cmd.env("RUST_AGENT_DISABLE_POSTGRES", "1");
+            }
             if !sensors.crash_flush {
                 cmd.env("RUST_AGENT_DISABLE_CRASH_HANDLER", "1");
             }
             let b_tls = batcher.clone();
-            let (svc, is_rustls) = (svc_name.clone(), !facts.libssl);
-            let (s_srv, s_cli, s_tp) = (sensors.http_server, sensors.http_client, sensors.traceparent_extract);
+            let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
+            let (s_srv, s_cli, s_tp, s_pg) = (
+                sensors.http_server,
+                sensors.http_client,
+                sensors.traceparent_extract,
+                sensors.postgres,
+            );
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
                     svc,
                     if is_rustls { "preload_rustls_trampoline" } else { "preload_ssl_interpose" }.into(),
                     is_rustls,
                 )
-                .with_sensors(s_srv, s_cli, s_tp);
+                .with_sensors(s_srv, s_cli, s_tp)
+                .with_postgres(s_pg);
                 let mut count = 0usize;
                 let mut r = BufReader::new(rw_read);
                 let mut line = String::new();
