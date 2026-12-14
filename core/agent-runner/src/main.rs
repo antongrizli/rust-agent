@@ -4,7 +4,7 @@ mod sampler;
 mod strategy;
 mod stream;
 
-pub(crate) use decoders::{amqp, cql, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic, websocket};
+pub(crate) use decoders::{amqp, cql, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic, sqlite, websocket};
 
 use config::{AgentConfig, ExporterKind};
 use serde_json::{Value, json};
@@ -484,6 +484,9 @@ fn main() -> ExitCode {
             if !sensors.websocket {
                 cmd.env("RUST_AGENT_DISABLE_WEBSOCKET", "1");
             }
+            if !sensors.sqlite {
+                cmd.env("RUST_AGENT_DISABLE_SQLITE", "1");
+            }
             if !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_GRPC", "1");
             }
@@ -493,7 +496,7 @@ fn main() -> ExitCode {
             let b_tls = batcher.clone();
             let so_tls = sampled_out.clone();
             let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
-            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_cql, s_ws) = (
+            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_cql, s_ws, s_sq) = (
                 sensors.http_server,
                 sensors.http_client,
                 sensors.traceparent_extract,
@@ -506,6 +509,7 @@ fn main() -> ExitCode {
                 sensors.mongodb,
                 sensors.cql,
                 sensors.websocket,
+                sensors.sqlite,
             );
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
@@ -522,7 +526,8 @@ fn main() -> ExitCode {
                 .with_rabbitmq(s_rmq)
                 .with_mongodb(s_mongo)
                 .with_cql(s_cql)
-                .with_websocket(s_ws);
+                .with_websocket(s_ws)
+                .with_sqlite(s_sq);
                 let mut count = 0usize;
                 let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();
@@ -802,7 +807,7 @@ fn main() -> ExitCode {
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
-            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "cql": sensors.cql, "websocket": sensors.websocket, "grpc": sensors.grpc,
+            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "cql": sensors.cql, "websocket": sensors.websocket, "sqlite": sensors.sqlite, "grpc": sensors.grpc,
             "tokio_corr": if use_tokio_corr { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
             "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush

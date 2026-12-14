@@ -43,6 +43,7 @@ static int enable_rabbitmq = 1;
 static int enable_mongodb = 1;
 static int enable_cql = 1;
 static int enable_websocket = 1;
+static int enable_sqlite = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -884,6 +885,228 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
 
+/* ---------- 1c. In-process SQLite C ABI interposition (rusqlite / sqlx / libsql) ---------- */
+#define SQLITE_SLOTS 256
+#define SQLITE_SQL_CAP 256
+
+struct sqlite_slot {
+    void *stmt;
+    uint64_t start_ns;
+    int stepped;
+    char sql[SQLITE_SQL_CAP];
+};
+
+static pthread_mutex_t sqlite_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct sqlite_slot sqlite_slots[SQLITE_SLOTS];
+
+static void sqlite_record_sql(void *stmt, const char *sql, int nbyte)
+{
+    if (!stmt || !sql)
+        return;
+    size_t n = (nbyte < 0) ? strnlen(sql, SQLITE_SQL_CAP - 1) : (size_t)nbyte;
+    if (n >= SQLITE_SQL_CAP)
+        n = SQLITE_SQL_CAP - 1;
+    pthread_mutex_lock(&sqlite_mu);
+    int free_idx = -1;
+    for (int i = 0; i < SQLITE_SLOTS; i++) {
+        if (sqlite_slots[i].stmt == stmt) {
+            free_idx = i;
+            break;
+        }
+        if (free_idx < 0 && sqlite_slots[i].stmt == NULL)
+            free_idx = i;
+    }
+    if (free_idx < 0)
+        free_idx = (int)(((uintptr_t)stmt >> 4) & (SQLITE_SLOTS - 1));
+    sqlite_slots[free_idx].stmt = stmt;
+    sqlite_slots[free_idx].start_ns = 0;
+    sqlite_slots[free_idx].stepped = 0;
+    memcpy(sqlite_slots[free_idx].sql, sql, n);
+    sqlite_slots[free_idx].sql[n] = '\0';
+    for (size_t k = 0; k < n; k++) {
+        if (sqlite_slots[free_idx].sql[k] == '\r' || sqlite_slots[free_idx].sql[k] == '\n')
+            sqlite_slots[free_idx].sql[k] = ' ';
+    }
+    pthread_mutex_unlock(&sqlite_mu);
+}
+
+static void sqlite_emit_span(void *key, uint64_t dur_ns, int rc, const char *sql)
+{
+    if (!enable_sqlite || out_fd < 0 || !sql || !sql[0])
+        return;
+    char rec[SQLITE_SQL_CAP + 64];
+    int n = snprintf(rec, sizeof(rec), "SQLI %llu %d %s",
+                     (unsigned long long)dur_ns, rc, sql);
+    if (n > 0) {
+        size_t len = (size_t)n >= sizeof(rec) ? sizeof(rec) - 1 : (size_t)n;
+        emit_event('W', (const uint8_t *)rec, len, key);
+    }
+}
+
+typedef int (*sqlite3_prepare_v2_fn)(void *, const char *, int, void **, const char **);
+typedef int (*sqlite3_prepare_v3_fn)(void *, const char *, int, unsigned int, void **, const char **);
+typedef int (*sqlite3_step_fn)(void *);
+typedef int (*sqlite3_reset_fn)(void *);
+typedef int (*sqlite3_finalize_fn)(void *);
+typedef int (*sqlite3_exec_fn)(void *, const char *, int (*)(void *, int, char **, char **), void *, char **);
+
+static sqlite3_prepare_v2_fn real_sqlite3_prepare_v2;
+static sqlite3_prepare_v3_fn real_sqlite3_prepare_v3;
+static sqlite3_step_fn real_sqlite3_step;
+static sqlite3_reset_fn real_sqlite3_reset;
+static sqlite3_finalize_fn real_sqlite3_finalize;
+static sqlite3_exec_fn real_sqlite3_exec;
+
+int sqlite3_prepare_v2(void *db, const char *zSql, int nByte, void **ppStmt, const char **pzTail)
+{
+    if (!real_sqlite3_prepare_v2)
+        real_sqlite3_prepare_v2 = (sqlite3_prepare_v2_fn)dlsym(RTLD_NEXT, "sqlite3_prepare_v2");
+    if (!real_sqlite3_prepare_v2)
+        return 1;
+    int rc = real_sqlite3_prepare_v2(db, zSql, nByte, ppStmt, pzTail);
+    if (enable_sqlite && rc == 0 && ppStmt && *ppStmt)
+        sqlite_record_sql(*ppStmt, zSql, nByte);
+    return rc;
+}
+
+int sqlite3_prepare_v3(void *db, const char *zSql, int nByte, unsigned int prepFlags, void **ppStmt, const char **pzTail)
+{
+    if (!real_sqlite3_prepare_v3)
+        real_sqlite3_prepare_v3 = (sqlite3_prepare_v3_fn)dlsym(RTLD_NEXT, "sqlite3_prepare_v3");
+    if (!real_sqlite3_prepare_v3)
+        return 1;
+    int rc = real_sqlite3_prepare_v3(db, zSql, nByte, prepFlags, ppStmt, pzTail);
+    if (enable_sqlite && rc == 0 && ppStmt && *ppStmt)
+        sqlite_record_sql(*ppStmt, zSql, nByte);
+    return rc;
+}
+
+int sqlite3_step(void *pStmt)
+{
+    if (!real_sqlite3_step)
+        real_sqlite3_step = (sqlite3_step_fn)dlsym(RTLD_NEXT, "sqlite3_step");
+    if (!real_sqlite3_step)
+        return 1;
+    uint64_t t0 = enable_sqlite ? now_mono_ns() : 0;
+    if (enable_sqlite && pStmt) {
+        pthread_mutex_lock(&sqlite_mu);
+        for (int i = 0; i < SQLITE_SLOTS; i++) {
+            if (sqlite_slots[i].stmt == pStmt) {
+                if (!sqlite_slots[i].stepped) {
+                    sqlite_slots[i].start_ns = t0;
+                    sqlite_slots[i].stepped = 1;
+                }
+                break;
+            }
+        }
+        pthread_mutex_unlock(&sqlite_mu);
+    }
+    int rc = real_sqlite3_step(pStmt);
+    /* Emit once per execution when step finishes (SQLITE_DONE=101) or errors (rc != SQLITE_ROW=100). */
+    if (enable_sqlite && pStmt && rc != 100) {
+        uint64_t t1 = now_mono_ns();
+        char sql_copy[SQLITE_SQL_CAP] = {0};
+        uint64_t start = 0;
+        int emit = 0;
+        pthread_mutex_lock(&sqlite_mu);
+        for (int i = 0; i < SQLITE_SLOTS; i++) {
+            if (sqlite_slots[i].stmt == pStmt && sqlite_slots[i].stepped) {
+                start = sqlite_slots[i].start_ns;
+                sqlite_slots[i].stepped = 0;
+                memcpy(sql_copy, sqlite_slots[i].sql, sizeof(sql_copy));
+                emit = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&sqlite_mu);
+        if (emit)
+            sqlite_emit_span(pStmt, t1 >= start ? t1 - start : 0, rc, sql_copy);
+    }
+    return rc;
+}
+
+int sqlite3_reset(void *pStmt)
+{
+    if (!real_sqlite3_reset)
+        real_sqlite3_reset = (sqlite3_reset_fn)dlsym(RTLD_NEXT, "sqlite3_reset");
+    if (!real_sqlite3_reset)
+        return 1;
+    if (enable_sqlite && pStmt) {
+        uint64_t t1 = now_mono_ns();
+        char sql_copy[SQLITE_SQL_CAP] = {0};
+        uint64_t start = 0;
+        int emit = 0;
+        pthread_mutex_lock(&sqlite_mu);
+        for (int i = 0; i < SQLITE_SLOTS; i++) {
+            if (sqlite_slots[i].stmt == pStmt && sqlite_slots[i].stepped) {
+                start = sqlite_slots[i].start_ns;
+                sqlite_slots[i].stepped = 0;
+                memcpy(sql_copy, sqlite_slots[i].sql, sizeof(sql_copy));
+                emit = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&sqlite_mu);
+        if (emit)
+            sqlite_emit_span(pStmt, t1 >= start ? t1 - start : 0, 0, sql_copy);
+    }
+    return real_sqlite3_reset(pStmt);
+}
+
+int sqlite3_finalize(void *pStmt)
+{
+    if (!real_sqlite3_finalize)
+        real_sqlite3_finalize = (sqlite3_finalize_fn)dlsym(RTLD_NEXT, "sqlite3_finalize");
+    if (!real_sqlite3_finalize)
+        return 0;
+    if (enable_sqlite && pStmt) {
+        uint64_t t1 = now_mono_ns();
+        char sql_copy[SQLITE_SQL_CAP] = {0};
+        uint64_t start = 0;
+        int emit = 0;
+        pthread_mutex_lock(&sqlite_mu);
+        for (int i = 0; i < SQLITE_SLOTS; i++) {
+            if (sqlite_slots[i].stmt == pStmt) {
+                if (sqlite_slots[i].stepped) {
+                    start = sqlite_slots[i].start_ns;
+                    memcpy(sql_copy, sqlite_slots[i].sql, sizeof(sql_copy));
+                    emit = 1;
+                }
+                sqlite_slots[i].stmt = NULL;
+                sqlite_slots[i].stepped = 0;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&sqlite_mu);
+        if (emit)
+            sqlite_emit_span(pStmt, t1 >= start ? t1 - start : 0, 0, sql_copy);
+    }
+    return real_sqlite3_finalize(pStmt);
+}
+
+int sqlite3_exec(void *db, const char *sql, int (*cb)(void *, int, char **, char **), void *arg, char **errmsg)
+{
+    if (!real_sqlite3_exec)
+        real_sqlite3_exec = (sqlite3_exec_fn)dlsym(RTLD_NEXT, "sqlite3_exec");
+    if (!real_sqlite3_exec)
+        return 1;
+    uint64_t t0 = enable_sqlite ? now_mono_ns() : 0;
+    int rc = real_sqlite3_exec(db, sql, cb, arg, errmsg);
+    if (enable_sqlite && sql && sql[0]) {
+        uint64_t t1 = now_mono_ns();
+        char clean[SQLITE_SQL_CAP];
+        size_t n = strnlen(sql, SQLITE_SQL_CAP - 1);
+        memcpy(clean, sql, n);
+        clean[n] = '\0';
+        for (size_t k = 0; k < n; k++) {
+            if (clean[k] == '\r' || clean[k] == '\n')
+                clean[k] = ' ';
+        }
+        sqlite_emit_span(db, t1 >= t0 ? t1 - t0 : 0, rc, clean);
+    }
+    return rc;
+}
+
 typedef int (*close_fn)(int);
 static close_fn real_close;
 
@@ -1525,6 +1748,9 @@ static void agent_tls_preload_init(void)
     const char *d_ws = getenv("RUST_AGENT_DISABLE_WEBSOCKET");
     if (d_ws && d_ws[0] == '1')
         enable_websocket = 0;
+    const char *d_sq = getenv("RUST_AGENT_DISABLE_SQLITE");
+    if (d_sq && d_sq[0] == '1')
+        enable_sqlite = 0;
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;

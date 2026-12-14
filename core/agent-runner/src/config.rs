@@ -35,6 +35,7 @@ pub struct SensorsConfig {
     pub mongodb: bool,
     pub cql: bool,
     pub websocket: bool,
+    pub sqlite: bool,
     pub grpc: bool,
     pub tokio_corr: String,
     pub tower_events: bool,
@@ -63,6 +64,7 @@ impl Default for SensorsConfig {
             mongodb: true,
             cql: true,
             websocket: true,
+            sqlite: true,
             grpc: true,
             tokio_corr: "auto".into(),
             tower_events: true,
@@ -263,6 +265,7 @@ impl AgentConfig {
             if let Some(v) = s.get("mongodb").and_then(Value::as_bool) { self.sensors.mongodb = v; }
             if let Some(v) = s.get("cql").and_then(Value::as_bool) { self.sensors.cql = v; }
             if let Some(v) = s.get("websocket").and_then(Value::as_bool) { self.sensors.websocket = v; }
+            if let Some(v) = s.get("sqlite").and_then(Value::as_bool) { self.sensors.sqlite = v; }
             if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
             if let Some(v) = s.get("tokio_corr").and_then(Value::as_str)
                 && matches!(v, "auto" | "on" | "off")

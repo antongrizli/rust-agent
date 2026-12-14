@@ -8,7 +8,7 @@ const IO_IMPORTS: [&str; 8] = [
 const RUST_SYMS: [&str; 8] = [
     "axum", "hyper", "reqwest", "tokio", "2h2", "tower_http", "rustls", "tracing_core",
 ];
-const MARKERS: [&str; 13] = [
+const MARKERS: [&str; 14] = [
     "tower_http::trace::on_response",
     "tower_http::trace::on_request",
     "tracing_subscriber::fmt",
@@ -22,6 +22,7 @@ const MARKERS: [&str; 13] = [
     "tokio-runtime-w",
     "runtime.spawn",
     "/src/runtime/task/harness.rs",
+    "SQLite format 3",
 ];
 
 struct SigPattern {

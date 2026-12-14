@@ -11,5 +11,6 @@ pub mod nats;
 pub mod postgres;
 pub mod redis;
 pub mod semantic;
+pub mod sqlite;
 pub mod tokio_events;
 pub mod websocket;
