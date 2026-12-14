@@ -4,6 +4,7 @@ pub mod amqp;
 pub mod cql;
 pub mod http1;
 pub mod http2;
+pub mod http3;
 pub mod kafka;
 pub mod mongodb;
 pub mod mysql;

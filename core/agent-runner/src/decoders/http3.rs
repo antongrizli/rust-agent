@@ -1,0 +1,449 @@
+//! Zero-code HTTP/3 (RFC 9114) + QPACK static/literal (RFC 9204) + QUIC v1 `STREAM` (RFC 9000)
+//! decoder for `quinn` / `h3` / `reqwest(http3)`.
+//! Matches out-of-order HTTP/3 requests and responses by QUIC bidirectional `stream_id`,
+//! propagates W3C `traceparent` and Tokio `parent_ctx`, and applies Wave 1 semantic enrichment.
+
+use crate::http1::{self, HttpMeta, Line};
+use crate::http2::parse_traceparent;
+use crate::semantic;
+use serde_json::json;
+use span_export::SpanRecord;
+use std::collections::{BTreeMap, HashMap};
+
+const MAX_PENDING: usize = 4096;
+
+/// Subset of RFC 9204 Appendix A QPACK static table covering HTTP/3 pseudo-headers and common headers.
+fn qpack_static(idx: usize) -> Option<(&'static str, &'static str)> {
+    Some(match idx {
+        0 => (":authority", ""),
+        1 => (":path", "/"),
+        15 => (":method", "CONNECT"),
+        16 => (":method", "DELETE"),
+        17 => (":method", "GET"),
+        18 => (":method", "HEAD"),
+        19 => (":method", "OPTIONS"),
+        20 => (":method", "POST"),
+        21 => (":method", "PUT"),
+        22 => (":scheme", "http"),
+        23 => (":scheme", "https"),
+        24 => (":status", "103"),
+        25 => (":status", "200"),
+        26 => (":status", "304"),
+        27 => (":status", "404"),
+        28 => (":status", "503"),
+        63 => (":status", "100"),
+        64 => (":status", "204"),
+        65 => (":status", "206"),
+        66 => (":status", "302"),
+        67 => (":status", "400"),
+        68 => (":status", "403"),
+        69 => (":status", "421"),
+        70 => (":status", "425"),
+        71 => (":status", "500"),
+        84 => ("authorization", ""),
+        95 => ("user-agent", ""),
+        _ => return None,
+    })
+}
+
+/// RFC 9000 §16 QUIC variable-length integer.
+pub(crate) fn read_quic_varint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let first = *b.get(*i)?;
+    let prefix = first >> 6;
+    let len = 1usize << prefix;
+    if *i + len > b.len() {
+        return None;
+    }
+    let mut v = u64::from(first & 0x3f);
+    for &byte in &b[*i + 1..*i + len] {
+        v = (v << 8) | u64::from(byte);
+    }
+    *i += len;
+    Some(v)
+}
+
+/// RFC 7541 / RFC 9204 prefix integer.
+fn read_prefixed_int(b: &[u8], i: &mut usize, prefix_bits: u8) -> Option<usize> {
+    let first = *b.get(*i)?;
+    *i += 1;
+    let mask = ((1u16 << prefix_bits) - 1) as u8;
+    let mut val = usize::from(first & mask);
+    if val < usize::from(mask) {
+        return Some(val);
+    }
+    let mut shift = 0u32;
+    loop {
+        let byte = *b.get(*i)?;
+        *i += 1;
+        val = val.checked_add(usize::from(byte & 0x7f).checked_shl(shift)?)?;
+        if (byte & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+fn read_qpack_str(b: &[u8], i: &mut usize, prefix_bits: u8) -> Option<String> {
+    let first = *b.get(*i)?;
+    let huff_bit = 1u8 << prefix_bits;
+    let is_huff = (first & huff_bit) != 0;
+    let len = read_prefixed_int(b, i, prefix_bits)?;
+    if *i + len > b.len() {
+        return None;
+    }
+    let raw = &b[*i..*i + len];
+    *i += len;
+    if is_huff {
+        // Skip Huffman-encoded literals safely rather than emitting garbage.
+        return None;
+    }
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
+/// Decodes a QPACK field section (RFC 9204 §4.5) into `(name, value)` pairs.
+pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut i = 0usize;
+    let req_insert_count = read_prefixed_int(block, &mut i, 8)?;
+    let _delta_base = read_prefixed_int(block, &mut i, 7)?;
+    // Static-only fast path (also handles literal headers when req_insert_count == 0).
+    if req_insert_count != 0 {
+        return None;
+    }
+    let mut out = vec![];
+    while i < block.len() {
+        let b = block[i];
+        if (b & 0x80) != 0 {
+            // Indexed Field Line: 1 T Index(6+)
+            let is_static = (b & 0x40) != 0;
+            let idx = read_prefixed_int(block, &mut i, 6)?;
+            if is_static && let Some((k, v)) = qpack_static(idx) {
+                out.push((k.to_owned(), v.to_owned()));
+            }
+        } else if (b & 0x40) != 0 {
+            // Literal Field Line With Name Reference: 01 N T NameIdx(4+) H ValueLen(7+)
+            let is_static = (b & 0x10) != 0;
+            let idx = read_prefixed_int(block, &mut i, 4)?;
+            let val = read_qpack_str(block, &mut i, 7);
+            if is_static
+                && let (Some((k, _)), Some(v)) = (qpack_static(idx), val)
+            {
+                out.push((k.to_owned(), v));
+            }
+        } else if (b & 0x20) != 0 {
+            // Literal Field Line With Literal Name: 001 N H NameLen(3+) H ValueLen(7+)
+            let name = read_qpack_str(block, &mut i, 3);
+            let val = read_qpack_str(block, &mut i, 7);
+            if let (Some(k), Some(v)) = (name, val) {
+                out.push((k.to_ascii_lowercase(), v));
+            }
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Extracts `(quic_stream_id, h3_headers_block)` from a decrypted QUIC 1-RTT payload
+/// containing one or more QUIC `STREAM` frames (0x08..=0x0f) carrying HTTP/3 `HEADERS` (0x01).
+pub(crate) fn extract_h3_headers_from_quic(b: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut out = vec![];
+    let mut i = 0usize;
+    while i < b.len() {
+        let ftype = b[i];
+        // Skip PADDING (0x00)
+        if ftype == 0x00 {
+            i += 1;
+            continue;
+        }
+        // STREAM frame: 0x08..=0x0f
+        if (ftype & 0xf8) != 0x08 {
+            break;
+        }
+        i += 1;
+        let Some(stream_id) = read_quic_varint(b, &mut i) else { break };
+        if (ftype & 0x04) != 0 && read_quic_varint(b, &mut i).is_none() {
+            break;
+        }
+        let stream_data = if (ftype & 0x02) != 0 {
+            let Some(slen) = read_quic_varint(b, &mut i) else { break };
+            let slen = slen as usize;
+            if i + slen > b.len() {
+                break;
+            }
+            let slice = &b[i..i + slen];
+            i += slen;
+            slice
+        } else {
+            let slice = &b[i..];
+            i = b.len();
+            slice
+        };
+        // Only client-initiated bidirectional streams (stream_id % 4 == 0) carry HTTP/3 requests/responses.
+        if stream_id % 4 != 0 {
+            continue;
+        }
+        let mut j = 0usize;
+        while j < stream_data.len() {
+            let Some(h3_type) = read_quic_varint(stream_data, &mut j) else { break };
+            let Some(h3_len) = read_quic_varint(stream_data, &mut j) else { break };
+            let h3_len = h3_len as usize;
+            if j + h3_len > stream_data.len() {
+                break;
+            }
+            if h3_type == 0x01 && h3_len >= 2 {
+                out.push((stream_id, &stream_data[j..j + h3_len]));
+            }
+            j += h3_len;
+        }
+    }
+    out
+}
+
+struct PendingH3 {
+    is_server: bool,
+    wall_ns: u128,
+    ts: u64,
+    method: String,
+    path: String,
+    ctx: Option<(String, String, u8)>,
+    parent_ctx: Option<(String, String, u8)>,
+    meta: HttpMeta,
+}
+
+pub struct Http3Decoder {
+    service: String,
+    source: String,
+    pending: HashMap<(String, bool, u64), PendingH3>,
+}
+
+impl Http3Decoder {
+    pub fn new(service: String, source: String) -> Self {
+        Self {
+            service,
+            source,
+            pending: HashMap::new(),
+        }
+    }
+
+    pub fn process(
+        &mut self,
+        l: &Line,
+        out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        let blocks = extract_h3_headers_from_quic(&l.payload);
+        if blocks.is_empty() {
+            return;
+        }
+        for (stream_id, block) in blocks {
+            let Some(hdrs) = decode_qpack_block(block) else { continue };
+            let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
+            let mut meta = HttpMeta::default();
+            for (k, v) in hdrs {
+                match k.as_str() {
+                    ":method" => method = Some(v),
+                    ":path" => {
+                        if let Some((_, q)) = v.split_once('?') {
+                            let q = q.split('#').next().unwrap_or("");
+                            if !q.is_empty() {
+                                meta.query = Some(q.chars().take(512).collect());
+                            }
+                        }
+                        path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned());
+                    }
+                    ":authority" | "host" => meta.host = Some(v.chars().take(256).collect()),
+                    "user-agent" => meta.user_agent = Some(v.chars().take(256).collect()),
+                    "x-amz-target" => meta.amz_target = Some(v.chars().take(256).collect()),
+                    "authorization" => {
+                        if let Some(sig) = http1::parse_aws_sigv4(&v) {
+                            meta.aws_sigv4 = Some(sig);
+                        }
+                    }
+                    "x-clickhouse-database" => {
+                        meta.clickhouse_db = Some(v.chars().take(128).collect());
+                        meta.has_clickhouse_hdr = true;
+                    }
+                    "x-clickhouse-format" => {
+                        meta.clickhouse_format = Some(v.chars().take(64).collect());
+                        meta.has_clickhouse_hdr = true;
+                    }
+                    ":status" => status_code = v.parse::<u16>().ok(),
+                    "traceparent" => ctx = parse_traceparent(&v),
+                    _ => {}
+                }
+            }
+            if let (Some(method), Some(path)) = (method, path) {
+                let is_server = l.dir == 'R';
+                if self.pending.len() >= MAX_PENDING {
+                    self.pending.clear();
+                }
+                self.pending.insert(
+                    (l.conn.clone(), is_server, stream_id),
+                    PendingH3 {
+                        is_server,
+                        wall_ns: l.wall_ns,
+                        ts: l.ts,
+                        method,
+                        path,
+                        ctx,
+                        parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
+                        meta,
+                    },
+                );
+            } else if let Some(code) = status_code {
+                let is_server = l.dir == 'W';
+                let Some(p) = self.pending.remove(&(l.conn.clone(), is_server, stream_id)) else {
+                    continue;
+                };
+                let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, &p.parent_ctx, p.is_server) {
+                    (Some((t, s, f)), _, true) => (t.clone(), next_id(8), Some(s.clone()), *f),
+                    (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => (t.clone(), s.clone(), Some(ps.clone()), *f),
+                    (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
+                    (None, Some((pt, ps, pf)), false) => (pt.clone(), next_id(8), Some(ps.clone()), *pf),
+                    (None, _, _) => (next_id(16), next_id(8), None, 1),
+                };
+                let mut attributes = BTreeMap::new();
+                attributes.insert("agent.https.source".into(), json!(self.source));
+                attributes.insert("network.protocol.version".into(), json!("3"));
+                attributes.insert("network.transport".into(), json!("udp"));
+                attributes.insert("http.request.method".into(), json!(p.method));
+                attributes.insert("http.response.status_code".into(), json!(code));
+                attributes.insert("url.path".into(), json!(p.path));
+                attributes.insert("url.scheme".into(), json!("https"));
+
+                let mut kind = if p.is_server { "SERVER" } else { "CLIENT" };
+                let name = if !p.is_server
+                    && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
+                {
+                    for (k, v) in enr.attrs {
+                        attributes.insert(k.into(), v);
+                    }
+                    if let Some(ko) = enr.kind_override {
+                        kind = ko;
+                    }
+                    enr.span_name.unwrap_or(p.method)
+                } else {
+                    p.method
+                };
+
+                out.push(SpanRecord {
+                    service_name: self.service.clone(),
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    trace_flags,
+                    kind: kind.into(),
+                    name,
+                    start_unix_ns: p.wall_ns as u64,
+                    duration_ns: l.ts.saturating_sub(p.ts),
+                    status: if code >= 500 { "ERROR" } else { "UNSET" }.into(),
+                    outcome: Some("response".into()),
+                    attributes,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_varint(out: &mut Vec<u8>, v: u64) {
+        if v < 64 {
+            out.push(v as u8);
+        } else if v < 16384 {
+            out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+        } else {
+            out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+        }
+    }
+
+    fn qpack_lit_name_ref(out: &mut Vec<u8>, static_idx: u8, val: &str) {
+        // 01 N=0 T=1 idx(4+)
+        assert!(static_idx < 15);
+        out.push(0x50 | static_idx);
+        assert!(val.len() < 127);
+        out.push(val.len() as u8); // H=0
+        out.extend_from_slice(val.as_bytes());
+    }
+
+    fn qpack_lit(out: &mut Vec<u8>, name: &str, val: &str) {
+        // 001 N=0 H=0 name_len(3+)
+        if name.len() < 7 {
+            out.push(0x20 | (name.len() as u8));
+        } else {
+            out.push(0x27);
+            out.push((name.len() - 7) as u8);
+        }
+        out.extend_from_slice(name.as_bytes());
+        assert!(val.len() < 127);
+        out.push(val.len() as u8);
+        out.extend_from_slice(val.as_bytes());
+    }
+
+    fn quic_stream_h3_headers(stream_id: u64, qpack_payload: &[u8]) -> Vec<u8> {
+        let mut h3 = vec![0x01]; // HEADERS
+        put_varint(&mut h3, qpack_payload.len() as u64);
+        h3.extend_from_slice(qpack_payload);
+
+        let mut pkt = vec![0x0a]; // STREAM frame with LEN bit (0x08 | 0x02)
+        put_varint(&mut pkt, stream_id);
+        put_varint(&mut pkt, h3.len() as u64);
+        pkt.extend_from_slice(&h3);
+        pkt
+    }
+
+    #[test]
+    fn decodes_http3_qpack_out_of_order_streams_and_semantic_enrichment() {
+        let mut dec = Http3Decoder::new("edge-svc".into(), "preload_rustls_quic".into());
+        let mut seq = 0u64;
+        let mut next_id = |n: usize| { seq += 1; format!("{:0w$x}", seq, w = n * 2) };
+        let mut out = vec![];
+
+        // Stream 0: GET /v1/items?secret=XYZ with W3C traceparent
+        let mut q0 = vec![0x00, 0x00]; // QPACK prefix: RIC=0, DeltaBase=0
+        q0.push(0xc0 | 17); // :method GET (static 17)
+        qpack_lit_name_ref(&mut q0, 1, "/v1/items?secret=XYZ");
+        qpack_lit(&mut q0, "traceparent", "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01");
+        let w0 = quic_stream_h3_headers(0, &q0);
+
+        // Stream 4: POST / to AWS DynamoDB over HTTP/3
+        let mut q4 = vec![0x00, 0x00];
+        q4.push(0xc0 | 20); // :method POST (static 20)
+        q4.push(0xc0 | 1);  // :path / (static 1)
+        qpack_lit_name_ref(&mut q4, 0, "dynamodb.us-east-1.amazonaws.com");
+        qpack_lit(&mut q4, "x-amz-target", "DynamoDB_20120810.GetItem");
+        let w4 = quic_stream_h3_headers(4, &q4);
+
+        // Replies out of order: stream 4 (200) first, then stream 0 (503)
+        let r4 = quic_stream_h3_headers(4, &[0x00, 0x00, 0xc0 | 25]); // :status 200
+        let r0 = quic_stream_h3_headers(0, &[0x00, 0x00, 0xc0 | 28]); // :status 503
+
+        dec.process(&Line { dir: 'W', ts: 100, conn: "quic:1".into(), payload: w0, wall_ns: 100, parent_ctx: None }, &mut out, &mut next_id);
+        dec.process(&Line { dir: 'W', ts: 120, conn: "quic:1".into(), payload: w4, wall_ns: 120, parent_ctx: None }, &mut out, &mut next_id);
+        dec.process(&Line { dir: 'R', ts: 200, conn: "quic:1".into(), payload: r4, wall_ns: 200, parent_ctx: None }, &mut out, &mut next_id);
+        dec.process(&Line { dir: 'R', ts: 300, conn: "quic:1".into(), payload: r0, wall_ns: 300, parent_ctx: None }, &mut out, &mut next_id);
+
+        assert_eq!(out.len(), 2);
+        // Stream 4 enriched as AWS DynamoDB over HTTP/3
+        assert_eq!(out[0].name, "DynamoDB.GetItem");
+        assert_eq!(out[0].attributes["network.protocol.version"], "3");
+        assert_eq!(out[0].attributes["network.transport"], "udp");
+        assert_eq!(out[0].attributes["cloud.provider"], "aws");
+        assert_eq!(out[0].attributes["http.response.status_code"], 200);
+        assert_eq!(out[0].duration_ns, 80);
+
+        // Stream 0: 503 error, W3C trace_id, no query secret leak
+        assert_eq!(out[1].name, "GET");
+        assert_eq!(out[1].status, "ERROR");
+        assert_eq!(out[1].trace_id, "11111111111111111111111111111111");
+        assert_eq!(out[1].span_id, "aaaaaaaaaaaaaaaa");
+        assert_eq!(out[1].attributes["url.path"], "/v1/items");
+        assert_eq!(out[1].attributes["http.response.status_code"], 503);
+        assert!(!serde_json::to_string(&out).unwrap().contains("XYZ"));
+    }
+}

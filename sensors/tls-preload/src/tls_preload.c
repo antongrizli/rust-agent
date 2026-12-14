@@ -44,6 +44,7 @@ static int enable_mongodb = 1;
 static int enable_cql = 1;
 static int enable_websocket = 1;
 static int enable_sqlite = 1;
+static int enable_quic = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -1968,6 +1969,9 @@ static void agent_tls_preload_init(void)
     const char *d_sq = getenv("RUST_AGENT_DISABLE_SQLITE");
     if (d_sq && d_sq[0] == '1')
         enable_sqlite = 0;
+    const char *d_quic = getenv("RUST_AGENT_DISABLE_QUIC");
+    if (d_quic && d_quic[0] == '1')
+        enable_quic = 0;
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;

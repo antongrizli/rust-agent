@@ -8,7 +8,7 @@ const IO_IMPORTS: [&str; 8] = [
 const RUST_SYMS: [&str; 8] = [
     "axum", "hyper", "reqwest", "tokio", "2h2", "tower_http", "rustls", "tracing_core",
 ];
-const MARKERS: [&str; 19] = [
+const MARKERS: [&str; 21] = [
     "tower_http::trace::on_response",
     "tower_http::trace::on_request",
     "tracing_subscriber::fmt",
@@ -28,6 +28,8 @@ const MARKERS: [&str; 19] = [
     "rama::",
     "rayon-core",
     "rayon::",
+    "quinn_proto::",
+    "h3::",
 ];
 
 struct SigPattern {
