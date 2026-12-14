@@ -43,6 +43,7 @@ pub struct Facts {
     pub kafka: bool,
     pub rabbitmq: bool,
     pub mongodb: bool,
+    pub cql: bool,
     pub grpc: bool,
     pub tower_markers: bool,
     pub bpf_ok: bool,
@@ -57,7 +58,7 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     let preload = f.pt_interp && f.libc_io && f.preload_lib;
     let preload_tls = f.pt_interp
         && f.tls_preload_lib
-        && (f.libssl || f.rustls_ring || f.postgres || f.redis || f.mysql || f.nats || f.kafka || f.rabbitmq || f.mongodb || f.grpc);
+        && (f.libssl || f.rustls_ring || f.postgres || f.redis || f.mysql || f.nats || f.kafka || f.rabbitmq || f.mongodb || f.cql || f.grpc);
     let tower = f.tower_markers && f.tower_bin;
     let openssl_ok = f.bpf_ok && f.libssl && (f.ring_uprobe || f.bpftrace);
     let rustls_ok = f.bpf_ok && f.rustls_ring && f.ring_uprobe;

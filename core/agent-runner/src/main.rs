@@ -4,7 +4,7 @@ mod sampler;
 mod strategy;
 mod stream;
 
-pub(crate) use decoders::{amqp, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic};
+pub(crate) use decoders::{amqp, cql, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic};
 
 use config::{AgentConfig, ExporterKind};
 use serde_json::{Value, json};
@@ -378,6 +378,7 @@ fn main() -> ExitCode {
         kafka: sensors.kafka && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         rabbitmq: sensors.rabbitmq && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         mongodb: sensors.mongodb && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        cql: sensors.cql && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         grpc: sensors.grpc && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
@@ -452,7 +453,7 @@ fn main() -> ExitCode {
             if !sensors.tls_openssl {
                 cmd.env("RUST_AGENT_DISABLE_OPENSSL", "1");
             }
-            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.kafka && !sensors.rabbitmq && !sensors.mongodb && !sensors.grpc {
+            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.kafka && !sensors.rabbitmq && !sensors.mongodb && !sensors.cql && !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
             }
             if !sensors.postgres {
@@ -476,6 +477,9 @@ fn main() -> ExitCode {
             if !sensors.mongodb {
                 cmd.env("RUST_AGENT_DISABLE_MONGODB", "1");
             }
+            if !sensors.cql {
+                cmd.env("RUST_AGENT_DISABLE_CQL", "1");
+            }
             if !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_GRPC", "1");
             }
@@ -485,7 +489,7 @@ fn main() -> ExitCode {
             let b_tls = batcher.clone();
             let so_tls = sampled_out.clone();
             let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
-            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo) = (
+            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_cql) = (
                 sensors.http_server,
                 sensors.http_client,
                 sensors.traceparent_extract,
@@ -496,6 +500,7 @@ fn main() -> ExitCode {
                 sensors.kafka,
                 sensors.rabbitmq,
                 sensors.mongodb,
+                sensors.cql,
             );
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
@@ -510,7 +515,8 @@ fn main() -> ExitCode {
                 .with_nats(s_na)
                 .with_kafka(s_kf)
                 .with_rabbitmq(s_rmq)
-                .with_mongodb(s_mongo);
+                .with_mongodb(s_mongo)
+                .with_cql(s_cql);
                 let mut count = 0usize;
                 let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();
@@ -790,7 +796,7 @@ fn main() -> ExitCode {
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
-            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "grpc": sensors.grpc,
+            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "cql": sensors.cql, "grpc": sensors.grpc,
             "tokio_corr": if use_tokio_corr { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
             "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush

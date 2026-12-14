@@ -1,7 +1,7 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
 use crate::decoders::tokio_events::{self, TokioCorrelator};
-use crate::{amqp, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic};
+use crate::{amqp, cql, http1, http2, kafka, mongodb, mysql, nats, postgres, redis, semantic};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -95,6 +95,8 @@ pub struct LiveDecoder {
     amqp: amqp::AmqpDecoder,
     mongodb_enabled: bool,
     mongo: mongodb::MongoDecoder,
+    cql_enabled: bool,
+    cql: cql::CqlDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_partial_req: HashMap<String, http1::Line>,
@@ -121,6 +123,7 @@ impl LiveDecoder {
         let kafka = kafka::KafkaDecoder::new(service.clone(), source.clone());
         let amqp = amqp::AmqpDecoder::new(service.clone(), source.clone());
         let mongo = mongodb::MongoDecoder::new(service.clone(), source.clone());
+        let cql = cql::CqlDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -142,6 +145,8 @@ impl LiveDecoder {
             amqp,
             mongodb_enabled: true,
             mongo,
+            cql_enabled: true,
+            cql,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_partial_req: HashMap::new(),
@@ -203,6 +208,11 @@ impl LiveDecoder {
 
     pub fn with_mongodb(mut self, enabled: bool) -> Self {
         self.mongodb_enabled = enabled;
+        self
+    }
+
+    pub fn with_cql(mut self, enabled: bool) -> Self {
+        self.cql_enabled = enabled;
         self
     }
 
@@ -756,6 +766,7 @@ impl LiveDecoder {
             || self.kafka_enabled
             || self.rabbitmq_enabled
             || self.mongodb_enabled
+            || self.cql_enabled
         {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
@@ -790,6 +801,9 @@ impl LiveDecoder {
             }
             if self.mongodb_enabled {
                 self.mongo.process(&line, out, &mut next_id);
+            }
+            if self.cql_enabled {
+                self.cql.process(&line, out, &mut next_id);
             }
             self.rnd_seq = rnd_seq;
         }
@@ -878,7 +892,7 @@ impl LiveDecoder {
         for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
             out.push(self.build_span(p, end_ts, None, None, Some(sig_name)));
         }
-        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.mongodb_enabled {
+        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.mongodb_enabled || self.cql_enabled {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes: usize| -> String {
                 rnd_seq = rnd_seq.wrapping_add(1);
@@ -895,6 +909,9 @@ impl LiveDecoder {
             }
             if self.mongodb_enabled {
                 self.mongo.finish_crash(end_ts, sig_name, &mut out, &mut next_id);
+            }
+            if self.cql_enabled {
+                self.cql.finish_crash(end_ts, sig_name, &mut out, &mut next_id);
             }
             self.rnd_seq = rnd_seq;
         }
