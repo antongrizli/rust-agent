@@ -89,7 +89,7 @@ struct Pending {
 pub(crate) fn request(p: &[u8]) -> Option<(String, String)> {
     let line = std::str::from_utf8(p.split(|b| *b == b'\r').next()?).ok()?;
     let mut t = line.split(' ');
-    let (m, target, v) = (t.next()?, t.next()?, t.next().unwrap_or("HTTP/1.1"));
+    let (m, target, v) = (t.next()?, t.next()?, t.next()?);
     if !METHODS.contains(&m) || !v.starts_with("HTTP/1.") {
         return None;
     }
