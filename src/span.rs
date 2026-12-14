@@ -14,6 +14,7 @@ pub type Attributes = BTreeMap<String, serde_json::Value>;
 pub enum Kind {
     Server,
     Client,
+    Internal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +265,7 @@ fn build(
             let is_error = match pending.kind {
                 Kind::Server => code >= 500,
                 Kind::Client => code >= 400,
+                Kind::Internal => false,
             };
             if is_error {
                 pending

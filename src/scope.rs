@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -5,17 +6,43 @@ use std::task::{Context as TaskContext, Poll};
 use crate::bridge::PollGuard;
 use crate::context::Context;
 
-tokio::task_local! {
-    static CURRENT: Context;
+thread_local! {
+    static STACK: RefCell<Vec<Context>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Returns a clone of the active W3C trace context for the current async task, if any.
+/// RAII guard that activates a trace `Context` on the current thread (both in
+/// `scope::current()` and in `libtls_preload.so`'s native thread-local slot)
+/// and restores the previous context on drop.
+pub struct EnterGuard {
+    _preload: PollGuard,
+}
+
+impl EnterGuard {
+    #[inline]
+    pub fn enter(ctx: Context) -> Self {
+        let preload = PollGuard::enter(&ctx);
+        STACK.with(|s| s.borrow_mut().push(ctx));
+        Self { _preload: preload }
+    }
+}
+
+impl Drop for EnterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        STACK.with(|s| {
+            let _ = s.borrow_mut().pop();
+        });
+    }
+}
+
+/// Returns a clone of the active W3C trace context for the current async task or entered span.
+#[inline]
 pub fn current() -> Option<Context> {
-    CURRENT.try_with(Clone::clone).ok()
+    STACK.with(|s| s.borrow().last().cloned())
 }
 
-/// Future wrapper that binds a trace `Context` to both Tokio's `task_local!`
-/// and `libtls_preload.so`'s native thread-local slot on every `poll()`.
+/// Future wrapper that binds a trace `Context` to both `scope::current()` and
+/// `libtls_preload.so`'s native thread-local slot on every `poll()`.
 pub struct ScopedFuture<F> {
     ctx: Context,
     future: F,
@@ -25,13 +52,10 @@ impl<F: Future> Future for ScopedFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let ctx = self.ctx.clone();
+        let _guard = EnterGuard::enter(self.ctx.clone());
         // SAFETY: `ctx` is never pinned; `future` is structurally pinned.
         let inner = unsafe { self.map_unchecked_mut(|s| &mut s.future) };
-        CURRENT.sync_scope(ctx.clone(), || {
-            let _guard = PollGuard::enter(&ctx);
-            inner.poll(cx)
-        })
+        inner.poll(cx)
     }
 }
 
@@ -45,16 +69,10 @@ impl<F: Future> Future for MaybeScopedFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let ctx = self.ctx.clone();
+        let _guard = self.ctx.clone().map(EnterGuard::enter);
         // SAFETY: `ctx` is never pinned; `future` is structurally pinned.
         let inner = unsafe { self.map_unchecked_mut(|s| &mut s.future) };
-        match ctx {
-            Some(c) => CURRENT.sync_scope(c.clone(), || {
-                let _guard = PollGuard::enter(&c);
-                inner.poll(cx)
-            }),
-            None => inner.poll(cx),
-        }
+        inner.poll(cx)
     }
 }
 

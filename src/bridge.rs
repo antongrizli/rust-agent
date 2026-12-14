@@ -18,12 +18,17 @@ type SetContextFn = unsafe extern "C" fn(*const c_char, *const c_char, u8);
 type ClearContextFn = unsafe extern "C" fn();
 type GetContextFn = unsafe extern "C" fn(*mut c_char, *mut c_char, *mut u8) -> c_int;
 type EmitSpanFn = unsafe extern "C" fn(*const c_char, usize) -> c_int;
+type SetSdkModeFn = unsafe extern "C" fn(u32);
+
+pub const SDK_MODE_POSTGRES: u32 = 1;
+pub const SDK_MODE_REDIS: u32 = 2;
 
 struct PreloadApi {
     set_context: Option<SetContextFn>,
     clear_context: Option<ClearContextFn>,
     get_context: Option<GetContextFn>,
     emit_span: Option<EmitSpanFn>,
+    set_sdk_mode: Option<SetSdkModeFn>,
 }
 
 static API: OnceLock<PreloadApi> = OnceLock::new();
@@ -38,11 +43,13 @@ fn resolve() -> &'static PreloadApi {
         let p_clr = lookup(b"rust_agent_clear_context\0");
         let p_get = lookup(b"rust_agent_get_context\0");
         let p_emit = lookup(b"rust_agent_emit_span\0");
+        let p_mode = lookup(b"rust_agent_set_sdk_mode\0");
         PreloadApi {
             set_context: if p_set.is_null() { None } else { Some(std::mem::transmute(p_set)) },
             clear_context: if p_clr.is_null() { None } else { Some(std::mem::transmute(p_clr)) },
             get_context: if p_get.is_null() { None } else { Some(std::mem::transmute(p_get)) },
             emit_span: if p_emit.is_null() { None } else { Some(std::mem::transmute(p_emit)) },
+            set_sdk_mode: if p_mode.is_null() { None } else { Some(std::mem::transmute(p_mode)) },
         }
     })
 }
@@ -54,6 +61,7 @@ fn resolve() -> &'static PreloadApi {
         clear_context: None,
         get_context: None,
         emit_span: None,
+        set_sdk_mode: None,
     })
 }
 
@@ -122,6 +130,14 @@ impl Drop for PollGuard {
         } else if let Some(clear_fn) = api.clear_context {
             unsafe { clear_fn() };
         }
+    }
+}
+
+/// Notifies `libtls_preload.so` that the SDK is emitting spans for the given protocol
+/// bitmask (`SDK_MODE_POSTGRES`, `SDK_MODE_REDIS`) so duplicate raw wire spans are suppressed.
+pub fn notify_sdk_mode(mask: u32) {
+    if let Some(f) = resolve().set_sdk_mode {
+        unsafe { f(mask) };
     }
 }
 

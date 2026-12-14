@@ -102,6 +102,16 @@ int rust_agent_emit_span(const char *json_line, size_t len)
     return w == (ssize_t)(6 + len) ? 1 : 0;
 }
 
+/* SDK capability bitmask: 1 = SDK owns PostgreSQL spans, 2 = SDK owns Redis spans. */
+__attribute__((visibility("default")))
+void rust_agent_set_sdk_mode(uint32_t mask)
+{
+    if (mask & 1u)
+        enable_postgres = 0;
+    if (mask & 2u)
+        enable_redis = 0;
+}
+
 static uint64_t now_mono_ns(void)
 {
     struct timespec ts;

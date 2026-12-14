@@ -218,6 +218,7 @@ mod client {
 
     impl TracedClient {
         pub fn new(client: Client, recorder: Recorder) -> Self {
+            crate::bridge::notify_sdk_mode(crate::bridge::SDK_MODE_POSTGRES);
             Self {
                 client,
                 recorder,

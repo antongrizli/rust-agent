@@ -8,3 +8,5 @@ pub mod postgres;
 pub mod reqwest;
 pub mod scope;
 pub mod span;
+#[cfg(feature = "tracing")]
+pub mod tracing_bridge;

@@ -15,13 +15,16 @@ use axum::routing::post;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_postgres::NoTls;
+use tracing::Instrument;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use rust_agent::attributes::Policy;
 use rust_agent::axum as agent_axum;
 use rust_agent::postgres::TracedClient as PgClient;
 use rust_agent::reqwest::TracedClient as HttpClient;
-use rust_agent::scope;
 use rust_agent::span::Recorder;
+use rust_agent::tracing_bridge::AgentContextLayer;
 
 async fn serve(router: Router) -> SocketAddr {
     let sock = TcpSocket::new_v4().unwrap();
@@ -64,6 +67,9 @@ async fn main() {
 
     // 2. Connect to real PostgreSQL 16 via tokio-postgres & wrap in TracedClient
     let rec_a = Recorder::hybrid("orders-api");
+    let _ = tracing_subscriber::registry()
+        .with(AgentContextLayer::with_recorder(rec_a.clone()))
+        .try_init();
     let (raw_pg, pg_conn) = tokio_postgres::connect(&db_url, NoTls)
         .await
         .expect("connect to PostgreSQL");
@@ -90,60 +96,70 @@ async fn main() {
                 let pg = pg.clone();
                 let http = http.clone();
                 async move {
-                    let pg2 = pg.clone();
-                    let redis_addr = redis_addr.clone();
-                    let id_for_redis = id.clone();
-                    let order_fut = async {
-                        let row = pg
-                            .query_one("SELECT sku, amount FROM orders WHERE id = $1", &[&id])
-                            .await
-                            .unwrap();
-                        (row.get::<_, String>(0), row.get::<_, i32>(1))
-                    };
-                    let inv_task = scope::spawn(async move {
-                        let row = pg2
-                            .query_one(
-                                "SELECT stock FROM inventory WHERE sku = 'WIDGET-1' -- internal",
-                                &[],
-                            )
-                            .await
-                            .unwrap();
-                        row.get::<_, i32>(0)
-                    });
-                    // Parallel zero-wrapper Redis 7 call (SET + GET over raw TcpStream inside scope::spawn):
-                    // captured & correlated automatically by libtls_preload.so + tls_ctx!
-                    let redis_task = scope::spawn(async move {
-                        let Some(addr) = redis_addr else { return String::from("none"); };
-                        let mut s = TcpStream::connect(addr.as_ref()).await.unwrap();
-                        let key = format!("cache:{id_for_redis}");
-                        let val = "TOP_SECRET_CACHE_VAL";
-                        let set_cmd = format!(
-                            "*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${}\r\n{val}\r\n",
-                            key.len(),
-                            val.len()
+                    let span = tracing::info_span!("process_order");
+                    async move {
+                        let pg2 = pg.clone();
+                        let redis_addr = redis_addr.clone();
+                        let id_for_redis = id.clone();
+                        let order_fut = async {
+                            let row = pg
+                                .query_one("SELECT sku, amount FROM orders WHERE id = $1", &[&id])
+                                .await
+                                .unwrap();
+                            (row.get::<_, String>(0), row.get::<_, i32>(1))
+                        };
+                        let inv_task = tokio::spawn(
+                            async move {
+                                let row = pg2
+                                    .query_one(
+                                        "SELECT stock FROM inventory WHERE sku = 'WIDGET-1' -- internal",
+                                        &[],
+                                    )
+                                    .await
+                                    .unwrap();
+                                row.get::<_, i32>(0)
+                            }
+                            .in_current_span(),
                         );
-                        s.write_all(set_cmd.as_bytes()).await.unwrap();
-                        let mut buf = [0u8; 64];
-                        let _ = s.read(&mut buf).await.unwrap();
-                        let get_cmd = format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len());
-                        s.write_all(get_cmd.as_bytes()).await.unwrap();
-                        let n = s.read(&mut buf).await.unwrap();
-                        if n > 0 { "hit".into() } else { "miss".into() }
-                    });
-                    let ((sku, amount), stock_res, cache_res) =
-                        tokio::join!(order_fut, inv_task, redis_task);
-                    let stock = stock_res.unwrap();
-                    let cache = cache_res.unwrap();
+                        // Parallel zero-wrapper Redis 7 call propagated via tracing::Instrument -> AgentContextLayer -> tls_ctx!
+                        let redis_task = tokio::spawn(
+                            async move {
+                                let Some(addr) = redis_addr else { return String::from("none"); };
+                                let mut s = TcpStream::connect(addr.as_ref()).await.unwrap();
+                                let key = format!("cache:{id_for_redis}");
+                                let val = "TOP_SECRET_CACHE_VAL";
+                                let set_cmd = format!(
+                                    "*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${}\r\n{val}\r\n",
+                                    key.len(),
+                                    val.len()
+                                );
+                                s.write_all(set_cmd.as_bytes()).await.unwrap();
+                                let mut buf = [0u8; 64];
+                                let _ = s.read(&mut buf).await.unwrap();
+                                let get_cmd = format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len());
+                                s.write_all(get_cmd.as_bytes()).await.unwrap();
+                                let n = s.read(&mut buf).await.unwrap();
+                                if n > 0 { "hit".into() } else { "miss".into() }
+                            }
+                            .in_current_span(),
+                        );
+                        let ((sku, amount), stock_res, cache_res) =
+                            tokio::join!(order_fut, inv_task, redis_task);
+                        let stock = stock_res.unwrap();
+                        let cache = cache_res.unwrap();
 
-                    let req = http
-                        .inner()
-                        .post(format!("http://{addr_b}/notify"))
-                        .body(format!("id={id}&sku={sku}&amount={amount}&stock={stock}&cache={cache}"))
-                        .build()
-                        .unwrap();
-                    let resp = http.execute(req).await.unwrap();
-                    assert_eq!(resp.status(), StatusCode::CREATED);
-                    (StatusCode::OK, resp.text().await.unwrap())
+                        let req = http
+                            .inner()
+                            .post(format!("http://{addr_b}/notify"))
+                            .body(format!("id={id}&sku={sku}&amount={amount}&stock={stock}&cache={cache}"))
+                            .build()
+                            .unwrap();
+                        let resp = http.execute(req).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::CREATED);
+                        (StatusCode::OK, resp.text().await.unwrap())
+                    }
+                    .instrument(span)
+                    .await
                 }
             }),
         ),
