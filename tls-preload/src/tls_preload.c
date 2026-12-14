@@ -206,6 +206,28 @@ int SSL_read_ex(void *ssl, void *buf, size_t num, size_t *readbytes)
     return r;
 }
 
+/* ---------- 1b. Active W3C traceparent injection on plaintext HTTP/1.1 send() ---------- */
+typedef ssize_t (*send_fn)(int, const void *, size_t, int);
+static send_fn real_send;
+
+ssize_t send(int fd, const void *buf, size_t len, int flags)
+{
+    if (!real_send)
+        real_send = (send_fn)dlsym(RTLD_NEXT, "send");
+    if (!real_send)
+        return -1;
+    if (inject_w3c && len > 0) {
+        size_t mod_len = 0;
+        uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
+        if (mod) {
+            ssize_t r = real_send(fd, mod, mod_len, flags);
+            free(mod);
+            return (r == (ssize_t)mod_len) ? (ssize_t)len : r;
+        }
+    }
+    return real_send(fd, buf, len, flags);
+}
+
 /* ---------- 2. Unprivileged AArch64 trampolines for static rustls (ring / aws-lc-rs) ---------- */
 #if defined(__aarch64__)
 static const uint8_t SIG_ENC[64] = {

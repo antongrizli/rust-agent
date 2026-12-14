@@ -27,6 +27,7 @@ pub struct LiveDecoder {
     h1_fifo: VecDeque<Pending>,
     h2_conns: HashMap<String, bool>,
     h2_decoders: HashMap<(String, char), http2::Hpack>,
+    h2_continuations: HashMap<(String, char, u32), Vec<u8>>,
     h2_pending: HashMap<u32, Pending>,
     last_ts: u64,
     crash_signal: Option<i32>,
@@ -45,6 +46,7 @@ impl LiveDecoder {
             h1_fifo: VecDeque::new(),
             h2_conns: HashMap::new(),
             h2_decoders: HashMap::new(),
+            h2_continuations: HashMap::new(),
             h2_pending: HashMap::new(),
             last_ts: 0,
             crash_signal: None,
@@ -168,8 +170,8 @@ impl LiveDecoder {
                 return;
             }
         }
-        let frames = http2::extract_headers_frames(&l.payload);
-        if frames.is_empty() {
+        let frags = http2::extract_header_fragments(&l.payload);
+        if frags.is_empty() {
             return;
         }
         let (req_dir, res_dir) = if self.server { ('R', 'W') } else { ('W', 'R') };
@@ -178,8 +180,27 @@ impl LiveDecoder {
             .entry((l.conn.clone(), l.dir))
             .or_insert_with(http2::Hpack::new);
         let mut completed: Vec<(Pending, u16)> = vec![];
-        for (stream_id, block) in frames {
+        for frag in frags {
+            let key = (l.conn.clone(), l.dir, frag.stream);
+            let assembled: Vec<u8>;
+            let block: &[u8] = if frag.kind == 1 && frag.end_headers && !self.h2_continuations.contains_key(&key) {
+                frag.block
+            } else {
+                if self.h2_continuations.len() >= MAX_PENDING {
+                    self.h2_continuations.clear();
+                }
+                let entry = self.h2_continuations.entry(key.clone()).or_default();
+                if entry.len() + frag.block.len() <= 65536 {
+                    entry.extend_from_slice(frag.block);
+                }
+                if !frag.end_headers {
+                    continue;
+                }
+                assembled = self.h2_continuations.remove(&key).unwrap_or_default();
+                &assembled
+            };
             let Some(hdrs) = dec.decode_block(block) else { continue };
+            let stream_id = frag.stream;
             if l.dir == req_dir {
                 let (mut method, mut path, mut ctx) = (None, None, None);
                 for (k, v) in hdrs {
@@ -322,5 +343,41 @@ mod tests {
         assert_eq!(crashed[0].attributes["error.type"], "process_crash");
         assert_eq!(crashed[0].attributes["process.exit.signal"], "SIGABRT");
         assert!(!serde_json::to_string(&crashed).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn reassembles_http2_headers_and_continuation_frames() {
+        let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| -> Vec<u8> {
+            let len = payload.len();
+            let mut f = vec![
+                ((len >> 16) & 0xff) as u8, ((len >> 8) & 0xff) as u8, (len & 0xff) as u8,
+                kind, flags,
+                ((stream >> 24) & 0x7f) as u8, ((stream >> 16) & 0xff) as u8,
+                ((stream >> 8) & 0xff) as u8, (stream & 0xff) as u8,
+            ];
+            f.extend_from_slice(payload);
+            f
+        };
+        let to_esc = |b: &[u8]| -> String {
+            b.iter().map(|c| format!("\\x{c:02x}")).collect()
+        };
+        // Split request headers across HEADERS (flags=0x01 END_STREAM, no END_HEADERS) + CONTINUATION (flags=0x04 END_HEADERS).
+        let part1 = [0x82u8, 0x87]; // :method: GET, :scheme: https
+        let mut part2 = vec![0x04u8, 10];
+        part2.extend_from_slice(b"/cont/path");
+        let mut r1 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        r1.extend(frame(1, 0x01, 1, &part1));
+        let r2 = frame(9, 0x04, 1, &part2);
+        let w1 = frame(1, 0x05, 1, &[0x88]); // :status: 200
+
+        let mut dec = LiveDecoder::new(true, "svc".into(), "preload_rustls_trampoline".into(), true);
+        assert!(dec.push_line(10, &format!("R 10 1 0xdec {} {}", r1.len(), to_esc(&r1))).is_empty());
+        assert!(dec.push_line(20, &format!("R 20 1 0xdec {} {}", r2.len(), to_esc(&r2))).is_empty());
+        let sp = dec.push_line(30, &format!("W 30 1 0xenc {} {}", w1.len(), to_esc(&w1)));
+        assert_eq!(sp.len(), 1);
+        assert_eq!(sp[0].attributes["url.path"], "/cont/path");
+        assert_eq!(sp[0].attributes["http.response.status_code"], 200);
+        assert_eq!(sp[0].attributes["network.protocol.version"], "2");
+        assert_eq!(dec.pending_count(), 0);
     }
 }

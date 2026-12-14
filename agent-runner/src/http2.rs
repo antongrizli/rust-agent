@@ -326,7 +326,14 @@ pub(crate) fn looks_like_h2_record(mut b: &[u8]) -> bool {
     }
 }
 
-pub(crate) fn extract_headers_frames(mut b: &[u8]) -> Vec<(u32, &[u8])> {
+pub(crate) struct RawH2Frame<'a> {
+    pub stream: u32,
+    pub kind: u8,
+    pub end_headers: bool,
+    pub block: &'a [u8],
+}
+
+pub(crate) fn extract_header_fragments(mut b: &[u8]) -> Vec<RawH2Frame<'_>> {
     if b.starts_with(PREFACE) {
         b = &b[PREFACE.len()..];
     }
@@ -340,6 +347,7 @@ pub(crate) fn extract_headers_frames(mut b: &[u8]) -> Vec<(u32, &[u8])> {
             break;
         }
         let payload = &b[9..9 + len];
+        let end_headers = (flags & 0x04) != 0;
         if kind == 1 && stream > 0 {
             let mut block = payload;
             let pad = if (flags & 0x08) != 0 {
@@ -353,12 +361,22 @@ pub(crate) fn extract_headers_frames(mut b: &[u8]) -> Vec<(u32, &[u8])> {
                 block = block.get(5..).unwrap_or(&[]);
             }
             if pad <= block.len() {
-                frames.push((stream, &block[..block.len() - pad]));
+                frames.push(RawH2Frame { stream, kind, end_headers, block: &block[..block.len() - pad] });
             }
+        } else if kind == 9 && stream > 0 {
+            frames.push(RawH2Frame { stream, kind, end_headers, block: payload });
         }
         b = &b[9 + len..];
     }
     frames
+}
+
+pub(crate) fn extract_headers_frames(b: &[u8]) -> Vec<(u32, &[u8])> {
+    extract_header_fragments(b)
+        .into_iter()
+        .filter(|f| f.kind == 1)
+        .map(|f| (f.stream, f.block))
+        .collect()
 }
 
 #[allow(dead_code)]
