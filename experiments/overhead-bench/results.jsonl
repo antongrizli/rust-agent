@@ -1,0 +1,2 @@
+{"agent_rss_kb": 0, "mode": "baseline", "requests": 520, "round_p50_ms": 98.08, "round_p95_ms": 102.32, "round_p99_ms": 102.77, "server_rss_kb": 5272, "throughput_rps": 135.7, "total_wall_ms": 3832.4}
+{"agent_rss_kb": 3988, "export_stats": {"batches": 19, "dropped": 0, "enqueued": 533, "errors": 0, "exported": 533}, "mode": "agent_otlp", "otlp": {"metric_batches": 4, "metrics": 148, "spans": 533, "trace_batches": 19}, "requests": 520, "round_p50_ms": 98.29, "round_p95_ms": 103.3, "round_p99_ms": 103.34, "server_rss_kb": 8836, "throughput_rps": 140.2, "total_wall_ms": 3709.8}

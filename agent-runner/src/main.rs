@@ -5,8 +5,8 @@ mod stream;
 
 use serde_json::{Value, json};
 use span_export::{
-    BatchConfig, BatchProcessor, JsonOneAgentSink, JsonlExporter, OneAgentExporter, OtlpHttpExporter,
-    SpanExporter, SpanRecord,
+    BatchConfig, BatchProcessor, JsonOneAgentSink, JsonlExporter, MetricSnapshot, OneAgentExporter,
+    OtlpHttpExporter, OtlpMetricsExporter, SpanExporter, SpanRecord,
 };
 use std::{
     env, fs,
@@ -36,6 +36,7 @@ struct Opts {
     mode: Mode,
     exporter: ExporterKind,
     otlp_endpoint: String,
+    otlp_metrics_endpoint: Option<String>,
     batch_size: usize,
     flush_ms: u64,
     shutdown_ms: u64,
@@ -61,6 +62,7 @@ fn parse() -> Option<Opts> {
         mode: Mode::Auto,
         exporter: ExporterKind::Jsonl,
         otlp_endpoint: "http://127.0.0.1:4318/v1/traces".into(),
+        otlp_metrics_endpoint: None,
         batch_size: 32,
         flush_ms: 200,
         shutdown_ms: 2000,
@@ -81,6 +83,7 @@ fn parse() -> Option<Opts> {
                 "jsonl" => ExporterKind::Jsonl, "otlp" => ExporterKind::Otlp, "oneagent" => ExporterKind::OneAgent, _ => return None
             },
             "--otlp-endpoint" => o.otlp_endpoint = a.next()?,
+            "--otlp-metrics-endpoint" => o.otlp_metrics_endpoint = Some(a.next()?),
             "--batch-size" => o.batch_size = a.next()?.parse().ok()?,
             "--flush-ms" => o.flush_ms = a.next()?.parse().ok()?,
             "--shutdown-ms" => o.shutdown_ms = a.next()?.parse().ok()?,
@@ -360,9 +363,10 @@ fn main() -> ExitCode {
     }
         if has(Strategy::Preload) {
             let cfg = tmp.join("agent.json");
+            let interval = if o.otlp_metrics_endpoint.is_some() { 1000 } else { 10000 };
             let conf = json!({"enabled": true, "service_name": o.service,
                 "sensors": {"http_server": o.server, "http_client": !o.server, "tls": true},
-                "runtime": {"metrics_interval_ms": 10000, "shutdown_ms": 500}});
+                "runtime": {"metrics_interval_ms": interval, "shutdown_ms": 500}});
             let _ = fs::write(&cfg, conf.to_string());
             let lib = if facts.libssl && openssl_lib.exists() { &openssl_lib } else { &preload_lib };
             preload_libs.push(lib.display().to_string());
@@ -398,6 +402,12 @@ fn main() -> ExitCode {
             }
         }));
         let b_tee = batcher.clone();
+        let metrics_exp = o
+            .otlp_metrics_endpoint
+            .as_deref()
+            .and_then(|u| OtlpMetricsExporter::from_endpoint(u).ok());
+        let tee_svc = o.service.clone();
+        let tee_start = now_ns() as u64;
         let err = child.stderr.take().unwrap();
         let tee = thread::spawn(move || {
             let mut r = BufReader::new(err);
@@ -407,11 +417,17 @@ fn main() -> ExitCode {
                 buf.clear();
                 if !matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) { break; }
                 let _ = stderr.write_all(&buf);
-                if buf.starts_with(b"{") && buf.windows(9).any(|w| w == b"\"span_id\"") {
-                    if let Ok(s) = std::str::from_utf8(&buf)
-                        && let Some(rec) = SpanRecord::from_json_line(s)
+                if buf.starts_with(b"{")
+                    && let Ok(s) = std::str::from_utf8(&buf)
+                {
+                    if buf.windows(9).any(|w| w == b"\"span_id\"") {
+                        if let Some(rec) = SpanRecord::from_json_line(s) {
+                            b_tee.enqueue(rec);
+                        }
+                    } else if let Some(ref mexp) = metrics_exp
+                        && let Some(snap) = MetricSnapshot::from_preload_json(s, &tee_svc, tee_start)
                     {
-                        b_tee.enqueue(rec);
+                        let _ = mexp.export_snapshot(&snap);
                     }
                 }
                 if let Some(t) = tower_in.as_mut() {

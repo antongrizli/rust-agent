@@ -15,7 +15,8 @@
         ▼
   trait SpanExporter
    ├── JsonlExporter          (NDJSON файл / поток)
-   ├── OtlpHttpExporter       (OpenTelemetry OTLP/HTTP JSON /v1/traces)
+   ├── OtlpHttpExporter       (OpenTelemetry OTLP/HTTP JSON /v1/traces + retry/backoff)
+   ├── OtlpMetricsExporter    (OpenTelemetry OTLP/HTTP JSON /v1/metrics для TCP/TLS-метрик)
    ├── OneAgentExporter<S>    (адаптер Dynatrace OneAgent SDK: incoming/outgoing web request)
    ├── MultiExporter          (параллельная отправка сразу в несколько SDK)
    └── <любой новый SDK>      (реализует 1 метод: export_batch(&mut self, &[SpanRecord]))

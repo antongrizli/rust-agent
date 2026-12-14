@@ -2,12 +2,14 @@
 //! (OpenTelemetry OTLP/HTTP JSON, Dynatrace OneAgent SDK, JSONL, MultiExporter).
 pub mod batch;
 pub mod exporter;
+pub mod metrics;
 pub mod model;
 pub mod oneagent;
 pub mod otlp;
 
 pub use batch::{BatchConfig, BatchProcessor, BatchStats};
 pub use exporter::{JsonlExporter, MultiExporter, SpanExporter};
+pub use metrics::{MetricSnapshot, OtlpMetricsExporter, encode_otlp_metrics_json};
 pub use model::SpanRecord;
 pub use oneagent::{JsonOneAgentSink, OneAgentExporter, OneAgentSink, OneAgentWebRequest};
 pub use otlp::{OtlpHttpExporter, encode_otlp_json};
@@ -174,5 +176,33 @@ mod tests {
             .with_retries(2, Duration::from_millis(10));
         exp.export_batch(&[sample_span("SERVER", "/retry", 200)]).unwrap();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn otlp_metrics_parses_preload_snapshot_and_posts_v1_metrics() {
+        let preload_line = r#"{"final":true,"agent":{"created":0,"dropped":0},"tls.server":{"client_hello":3,"tls13":3}}"#;
+        let snap = MetricSnapshot::from_preload_json(preload_line, "orders", 1_000).unwrap();
+        assert_eq!(snap.counters.get("rust_agent.tls.server.client_hello"), Some(&3));
+        assert_eq!(snap.counters.get("rust_agent.tls.server.tls13"), Some(&3));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(String::new()));
+        let rec2 = received.clone();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).unwrap();
+            *rec2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        let exp = OtlpMetricsExporter::from_endpoint(&format!("http://127.0.0.1:{port}/v1/metrics")).unwrap();
+        exp.export_snapshot(&snap).unwrap();
+        srv.join().unwrap();
+        let req = received.lock().unwrap();
+        assert!(req.starts_with("POST /v1/metrics HTTP/1.1"));
+        let body: serde_json::Value = serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let metrics = body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"].as_array().unwrap();
+        assert!(metrics.len() >= 4);
     }
 }
