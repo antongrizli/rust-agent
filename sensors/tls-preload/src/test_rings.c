@@ -14,6 +14,7 @@ static inline ssize_t raw_write(int fd, const void *buf, size_t len)
 
 #include "tls_rings.h"
 #include "peer_cache.h"
+#include "quic_ids.h"
 
 struct worker_arg {
     uint64_t ts1;
@@ -91,8 +92,23 @@ static void test_short_bursts(struct tls_lane *lane)
     atomic_store(&lane->tail, 0);
 }
 
+static void test_quic_ids(void)
+{
+    uint8_t dst[42];
+    const uint8_t handshake[] = {0xe0,0,0,0,1,2,10,11,1,20,0x40,90,1};
+    for (size_t n = 0; n < sizeof(handshake); ++n)
+        assert(!quic_ids(dst, handshake, n));
+    assert(quic_ids(dst, handshake, sizeof(handshake)) == 5);
+    assert(!memcmp(dst, (uint8_t[]){2,1,10,11,20}, 5));
+    assert(quic_ids(dst, (uint8_t[]){0x21,10,11,0,1}, 5) == 4);
+    assert(!memcmp(dst, (uint8_t[]){2,0,10,11}, 4));
+    assert(!quic_ids(dst, (uint8_t[13]){[8]=23, [9]=3, [10]=3}, 13));
+    assert(!quic_ids(dst, (uint8_t[]){0x17,3,3,0,40}, 5));
+}
+
 int main(void)
 {
+    test_quic_ids();
     test_peer_identity();
     int pfd[2];
     assert(pipe(pfd) == 0);

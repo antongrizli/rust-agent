@@ -929,6 +929,15 @@ impl LiveDecoder {
 
     /// Append completed spans to a caller-owned buffer for reuse between events.
     pub fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+        // QUIC packets carry directional CIDs and must be applied in
+        // capture order, before a subsequent packet uses a newly issued ID.
+        if line.conn == "0x7" {
+            if self.http3_enabled {
+                self.last_ts = self.last_ts.max(line.ts);
+                self.h3.process(&line, out, &mut |n| gen_id(&mut self.rnd_seq, n));
+            }
+            return;
+        }
         if matches!(line.dir, 'R' | 'B') {
             let body = line.payload.len().saturating_sub(15);
             if let Some(prev) = self.pending_r.remove(&line.conn) {

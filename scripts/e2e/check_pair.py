@@ -213,10 +213,17 @@ def verify_matrix(spans, origin):
 
 
 def secure(label, sender, receiver, protocol):
-    # Static GET / over HTTPS, authority localhost, literal traceparent.
-    block = (b"\x00\x00\xd1\xd7\xc1\x50\x09localhost\x27\x04traceparent\x37"
-             + f"00-{TRACE}-bbbbbbbbbbbbbbbb-01".encode())
-    Path("request.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
+    expected = {TRACE: ("/secure", 200)}
+    if protocol == "h3":
+        expected = {}
+        for i, status in enumerate((200, 404, 503, 304)):
+            trace = f"{100+i:032x}"
+            url = f"/lane/{i}"
+            expected[trace] = (url, status)
+            block = (b"\x00\x00\xd1\xd7\x51" + bytes([len(url)]) + url.encode()
+                     + b"\x50\x09localhost\x27\x04traceparent\x37"
+                     + f"00-{trace}-{200+i:016x}-01".encode())
+            Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
     jobs = []
     for name, role in [(receiver, "server"), (sender, "client")]:
         base = OUT / (label + name)
@@ -236,20 +243,24 @@ def secure(label, sender, receiver, protocol):
         meta = json.loads(base.with_suffix(".json").read_text())
         assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
         with base.with_suffix(".jsonl").open() as stream:
-            span, = map(json.loads, stream)
-        assert span["service.name"] == name and span["trace_id"] == TRACE
-        if protocol == "h3":
-            assert span["attributes"]["network.protocol.version"] == "3"
-        else:
-            assert path(span) == "/secure"
-        assert span["attributes"]["http.response.status_code"] == 200
-        spans.append(span)
+            records = list(map(json.loads, stream))
+        assert Counter(s["trace_id"] for s in records) == Counter(expected.keys()), (name, records)
+        for span in records:
+            url, status = expected[span["trace_id"]]
+            assert span["service.name"] == name and path(span) == url
+            if protocol == "h3":
+                assert span["attributes"]["network.protocol.version"] == "3"
+            assert span["attributes"]["http.response.status_code"] == status, (url, span)
+            spans.append(span)
     verify_ids(spans)
-    client, server = spans
-    assert client["kind"] == "CLIENT" and not client.get("parent_span_id")
-    assert server["kind"] == "SERVER"
-    link(server, client)
-    print(label, "SECURE_OK", sender, "->", receiver)
+    for i, trace in enumerate(expected):
+        client, server = [s for s in spans if s["trace_id"] == trace]
+        assert client["kind"] == "CLIENT" and not client.get("parent_span_id")
+        assert server["kind"] == "SERVER"
+        if protocol == "h3":
+            assert client["span_id"] == f"{200+i:016x}"
+        link(server, client)
+    print(label, "SECURE_OK", sender, "->", receiver, len(expected), "connections")
 
 
 if __name__ == "__main__":

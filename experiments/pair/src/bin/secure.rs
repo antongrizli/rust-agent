@@ -60,7 +60,12 @@ async fn main() {
     let certificate = CertificateDer::from(fs::read("cert.der").unwrap());
     let addr = "127.0.0.1:21443".parse().unwrap();
 
-    let response = [1, 3, 0, 0, 0xd9]; // HEADERS, static :status 200
+    // Every connection opens stream 0. No response can precede the last request.
+    let statuses = [0xd9, 0xdb, 0xdc, 0xda]; // 200, 404, 503, 304
+    let requests: Vec<_> = (0..if https { 0 } else { statuses.len() })
+        .map(|i| fs::read(format!("request-{i}.h3")).unwrap())
+        .collect();
+    let mut tasks = tokio::task::JoinSet::new();
     if std::env::args().nth(1).unwrap() == "server" {
         let key = PrivatePkcs8KeyDer::from(fs::read("key.der").unwrap());
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -73,21 +78,35 @@ async fn main() {
             tls.alpn_protocols = vec![b"http/1.1".to_vec()];
             return https_server(tls);
         }
-        let request = fs::read("request.h3").unwrap();
+
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let cfg =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
         let endpoint = Endpoint::server(cfg, addr).unwrap();
         println!("ready");
-        let conn = endpoint.accept().await.unwrap().await.unwrap();
-        let _control = settings(&conn).await;
-        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-        let bytes = rx.read_to_end(4096).await.unwrap();
-        assert_eq!(bytes, request);
-
-        tx.write_all(&response).await.unwrap();
-        tx.finish().unwrap();
-        conn.closed().await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(statuses.len()));
+        let requests = Arc::new(requests);
+        for _ in statuses {
+            let incoming = endpoint.accept().await.unwrap();
+            let requests = requests.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                let conn = incoming.await.unwrap();
+                let _control = settings(&conn).await;
+                let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+                assert_eq!(tx.id().index(), 0);
+                let bytes = rx.read_to_end(4096).await.unwrap();
+                let i = requests.iter().position(|v| v == &bytes).unwrap();
+                barrier.wait().await;
+                tokio::time::sleep(std::time::Duration::from_millis((4 - i) as u64 * 5)).await;
+                tx.write_all(&[1, 3, 0, 0, statuses[i]]).await.unwrap();
+                tx.finish().unwrap();
+                conn.closed().await;
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap();
+        }
     } else {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
@@ -100,20 +119,27 @@ async fn main() {
             tls.alpn_protocols = vec![b"http/1.1".to_vec()];
             return https_client(tls);
         }
-        let request = fs::read("request.h3").unwrap();
+
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         endpoint.set_default_client_config(cfg);
-        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
-        let _control = settings(&conn).await;
-        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        tx.write_all(&request).await.unwrap();
-        tx.finish().unwrap();
-        let bytes = rx.read_to_end(4096).await.unwrap();
-        assert_eq!(bytes, response);
-
-        conn.close(0u32.into(), b"done");
+        for (request, status) in requests.into_iter().zip(statuses) {
+            let connecting = endpoint.connect(addr, "localhost").unwrap();
+            tasks.spawn(async move {
+                let conn = connecting.await.unwrap();
+                let _control = settings(&conn).await;
+                let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+                assert_eq!(tx.id().index(), 0);
+                tx.write_all(&request).await.unwrap();
+                tx.finish().unwrap();
+                assert_eq!(rx.read_to_end(4096).await.unwrap(), [1, 3, 0, 0, status]);
+                conn.close(0u32.into(), b"done");
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap();
+        }
         endpoint.wait_idle().await;
     }
 }

@@ -8,7 +8,7 @@ use crate::http2::parse_traceparent;
 use crate::semantic;
 use serde_json::json;
 use span_export::SpanRecord;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const MAX_PENDING: usize = 4096;
 
@@ -148,7 +148,7 @@ pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> 
 
 /// Extracts `(quic_stream_id, h3_headers_block)` from a decrypted QUIC 1-RTT payload
 /// containing one or more QUIC `STREAM` frames (0x08..=0x0f) carrying HTTP/3 `HEADERS` (0x01).
-pub(crate) fn extract_h3_headers_from_quic(b: &[u8]) -> Vec<(u64, &[u8])> {
+fn extract_h3_headers_from_quic<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, &'a [u8])> {
     let mut out = vec![];
     let mut i = 0usize;
     while i < b.len() {
@@ -166,8 +166,10 @@ pub(crate) fn extract_h3_headers_from_quic(b: &[u8]) -> Vec<(u64, &[u8])> {
                 let Some(retire) = read_quic_varint(b, &mut i) else { break };
                 let Some(&size) = b.get(i) else { break };
                 if retire > sequence || !(1..=20).contains(&size) { break; }
-                i += 1 + usize::from(size) + 16; // CID and stateless reset token
-                if i > b.len() { break; }
+                let end = i + 1 + usize::from(size);
+                if end + 16 > b.len() { break; }
+                issued(&b[i + 1..end]);
+                i = end + 16; // stateless reset token
             }
             continue;
         }
@@ -238,7 +240,57 @@ struct PendingH3 {
     meta: HttpMeta,
 }
 
+// IDs are scoped by direction: a CID issued by this peer appears as
+// the destination of incoming packets, and vice versa.
+type Cid = (char, [u8; 21]);
+
+fn cid(dir: char, bytes: &[u8]) -> Cid {
+    let mut id = [0; 21];
+    id[0] = bytes.len() as u8;
+    id[1..=bytes.len()].copy_from_slice(bytes);
+    (dir, id)
+}
+
+#[derive(Default)]
+struct Connections {
+    ids: HashMap<Cid, u64>,
+    order: VecDeque<Cid>,
+    sequence: u64,
+}
+
+impl Connections {
+    fn remember(&mut self, key: Cid, connection: u64) {
+        if let Some(old) = self.ids.get_mut(&key) {
+            if *old != connection {
+                *old = 0; // Ambiguous. Never bind a response to the wrong connection.
+            }
+            return;
+        }
+        if self.order.len() >= MAX_PENDING * 4 {
+            if let Some(expired) = self.order.pop_front() {
+                self.ids.remove(&expired);
+            }
+        }
+        self.order.push_back(key);
+        self.ids.insert(key, connection);
+    }
+
+    fn handshake(&mut self, dst: Cid, src: Cid) {
+        let connection = match (self.ids.get(&dst), self.ids.get(&src)) {
+            (Some(a), Some(b)) if a != b => return,
+            (Some(id), _) | (_, Some(id)) => *id,
+            _ => {
+                self.sequence += 1;
+                self.sequence
+            }
+        };
+        self.remember(dst, connection);
+        self.remember(src, connection);
+    }
+}
+
 pub struct Http3Decoder {
+    connections: Connections,
     service: String,
     source: String,
     pending: HashMap<(String, bool, u64), PendingH3>,
@@ -250,6 +302,7 @@ impl Http3Decoder {
             service,
             source,
             pending: HashMap::new(),
+            connections: Connections::default(),
         }
     }
 
@@ -259,10 +312,33 @@ impl Http3Decoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
-        let blocks = extract_h3_headers_from_quic(&l.payload);
+        let reverse = if l.dir == 'R' { 'W' } else { 'R' };
+        let mut connection = None;
+        let mut payload = l.payload.as_slice();
+        if l.conn == "0x7" {
+            let [d, s, rest @ ..] = payload else { return };
+            let (d, s) = (usize::from(*d), usize::from(*s));
+            if !(1..=20).contains(&d) || s > 20 || rest.len() < d + s { return; }
+            let dst = cid(l.dir, &rest[..d]);
+            if s != 0 {
+                self.connections.handshake(dst, cid(reverse, &rest[d..d+s]));
+                return;
+            }
+            let Some(&id) = self.connections.ids.get(&dst) else { return };
+            if id == 0 { return; }
+            connection = Some(id);
+            payload = &rest[d..];
+        }
+        let blocks = extract_h3_headers_from_quic(payload, |issued| {
+            if let Some(id) = connection {
+                self.connections.remember(cid(reverse, issued), id);
+            }
+        });
         if blocks.is_empty() {
             return;
         }
+        let routed = connection.map(|id| format!("cid:{id}"));
+        let conn = routed.as_deref().unwrap_or(&l.conn);
         for (stream_id, block) in blocks {
             let Some(hdrs) = decode_qpack_block(block) else { continue };
             let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
@@ -306,7 +382,7 @@ impl Http3Decoder {
                     self.pending.clear();
                 }
                 self.pending.insert(
-                    (l.conn.clone(), is_server, stream_id),
+                    (conn.to_owned(), is_server, stream_id),
                     PendingH3 {
                         is_server,
                         wall_ns: l.wall_ns,
@@ -320,10 +396,10 @@ impl Http3Decoder {
                 );
             } else if let Some(code) = status_code {
                 let is_server = l.dir == 'W';
-                let mut key = (l.conn.clone(), is_server, stream_id);
+                let mut key = (conn.to_owned(), is_server, stream_id);
                 // Ring's encrypt/decrypt hooks report different scratch addresses.
                 // Match only a unique outstanding stream for this direction.
-                if self.source.ends_with("rustls_trampoline") && l.conn.starts_with("0x") {
+                if self.source.ends_with("rustls_trampoline") && conn.starts_with("0x") {
                     let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
                         conn.starts_with("0x") && *server == is_server && *stream == stream_id
                     });
@@ -432,17 +508,47 @@ mod tests {
     }
 
     #[test]
+    fn routing_is_bounded_and_rejects_conflicting_cids() {
+        let mut routes = Connections::default();
+        let dst = cid('W', &[1]);
+        let src = cid('R', &[1]);
+        routes.handshake(dst, src);
+        routes.handshake(src, dst);
+        assert_eq!(routes.ids[&dst], routes.ids[&src]);
+        routes.remember(src, 2);
+        assert_eq!(routes.ids[&src], 0);
+        assert_eq!(routes.ids[&dst], 1);
+        for id in 0..=MAX_PENDING * 4 {
+            routes.remember(cid('R', &id.to_be_bytes()), 3);
+        }
+        assert_eq!(routes.ids.len(), MAX_PENDING * 4);
+        assert!(!routes.ids.contains_key(&src));
+        assert!(!routes.ids.contains_key(&dst));
+    }
+
+    #[test]
+    fn malformed_or_unknown_routing_envelopes_do_not_consume_requests() {
+        let mut dec = Http3Decoder::new("pair".into(), "preload_rustls_trampoline".into());
+        let mut spans = Vec::new();
+        for payload in [vec![], vec![1], vec![21, 0], vec![1, 21], vec![1, 1, 9], vec![1, 0, 9]] {
+            let line = Line { dir: 'R', conn: "0x7".into(), payload, wall_ns: 1, ts: 1, parent_ctx: None };
+            dec.process(&line, &mut spans, &mut |_| unreachable!());
+        }
+        assert!(spans.is_empty() && dec.pending.is_empty() && dec.connections.ids.is_empty());
+    }
+
+    #[test]
     fn quinn_ack_ecn_before_headers_and_split_direction_keys() {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         let ack = [3, 9, 10, 0, 3, 10, 0, 0];
         for n in 0..ack.len() {
-            assert!(extract_h3_headers_from_quic(&ack[..n]).is_empty());
+            assert!(extract_h3_headers_from_quic(&ack[..n], |_| {}).is_empty());
         }
         let mut bytes = vec![0x18, 1, 0, 8];
         bytes.extend([0; 24]);
         bytes.extend([0x19, 0]);
         for n in 0..bytes.len() {
-            assert!(extract_h3_headers_from_quic(&bytes[..n]).is_empty());
+            assert!(extract_h3_headers_from_quic(&bytes[..n], |_| {}).is_empty());
         }
         bytes.extend(ack);
         bytes.extend(reply);

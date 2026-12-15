@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "peer_cache.h"
+#include "quic_ids.h"
 
 #define CAP 4096
 
@@ -318,7 +319,7 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     int use_one = 0;
     int parent = dir == 'W' && http1_parent && is_http1_request(buf, len)
         ? http1_parent(one_tid, one_sid, &one_flags, 1) : -1;
-    if (dir == 'R' && tokio_active && tokio_bind && tokio_active() != 0) {
+    if (dir == 'R' && key != (const void *)0x7 && tokio_active && tokio_bind && tokio_active() != 0) {
         if (is_http1_request(buf, len)) {
             char tid[33], sid[17];
             uint8_t fl = 1;
@@ -415,6 +416,25 @@ void rust_agent_emit_runtime_event(const char *buf, size_t len)
     if (out_fd < 0 || !buf || len == 0 || len > 512)
         return;
     emit_event('W', (const uint8_t *)buf, len, (const void *)0x2);
+}
+
+/* Key 0x7 is reserved for QUIC routing metadata and 1-RTT frames. */
+static void emit_chacha(char dir, const uint8_t *buf, size_t len,
+                        const uint8_t *ad, size_t ad_len, const void *fallback)
+{
+    uint8_t event[CAP];
+    size_t header = enable_quic ? quic_ids(event, ad, ad_len) : 0;
+    if (!header) {
+        emit_event(dir, buf, len, fallback);
+        return;
+    }
+    if (event[1] == 0) {
+        if (len > CAP - header)
+            len = CAP - header;
+        memcpy(event + header, buf, len);
+        header += len;
+    }
+    emit_event(dir, event, header, (const void *)0x7);
 }
 
 /* ---------- Active W3C traceparent injection for outgoing HTTP/1.1 ---------- */
@@ -1836,7 +1856,7 @@ static void hook_chacha_seal(uint8_t *out, const uint8_t *in, size_t len,
     if (len > 0) {
         if (inject_w3c && in == out)
             maybe_patch_rustls_traceparent((uint8_t *)in, len);
-        emit_event('W', in, len, data);
+        emit_chacha('W', in, len, ad, ad_len, data);
     }
     orig_chacha_seal(out, in, len, ad, ad_len, data);
 }
@@ -1846,7 +1866,7 @@ static void hook_chacha_open(uint8_t *out, const uint8_t *in, size_t len,
 {
     orig_chacha_open(out, in, len, ad, ad_len, data);
     if (len > 0)
-        emit_event('R', out, len, data);
+        emit_chacha('R', out, len, ad, ad_len, data);
 }
 
 static uint8_t *find_unique_masked(uint8_t *base, size_t size, const uint8_t *sig, size_t sig_len,
@@ -2017,26 +2037,26 @@ static size_t hook_x86_dec(const uint8_t *in, uint8_t *out, size_t len,
 static void hook_x86_cc_seal_sse(uint8_t *out, const uint8_t *in, size_t len,
                                  const uint8_t *ad, size_t ad_len, void *data)
 {
-    if (len > 0) emit_event('W', in, len, data);
+    if (len > 0) emit_chacha('W', in, len, ad, ad_len, data);
     orig_x86_cc_seal_sse(out, in, len, ad, ad_len, data);
 }
 static void hook_x86_cc_seal_avx2(uint8_t *out, const uint8_t *in, size_t len,
                                   const uint8_t *ad, size_t ad_len, void *data)
 {
-    if (len > 0) emit_event('W', in, len, data);
+    if (len > 0) emit_chacha('W', in, len, ad, ad_len, data);
     orig_x86_cc_seal_avx2(out, in, len, ad, ad_len, data);
 }
 static void hook_x86_cc_open_sse(uint8_t *out, const uint8_t *in, size_t len,
                                  const uint8_t *ad, size_t ad_len, void *data)
 {
     orig_x86_cc_open_sse(out, in, len, ad, ad_len, data);
-    if (len > 0) emit_event('R', out, len, data);
+    if (len > 0) emit_chacha('R', out, len, ad, ad_len, data);
 }
 static void hook_x86_cc_open_avx2(uint8_t *out, const uint8_t *in, size_t len,
                                   const uint8_t *ad, size_t ad_len, void *data)
 {
     orig_x86_cc_open_avx2(out, in, len, ad, ad_len, data);
-    if (len > 0) emit_event('R', out, len, data);
+    if (len > 0) emit_chacha('R', out, len, ad, ad_len, data);
 }
 
 static uint8_t *find_unique_x86(uint8_t *base, size_t size, const uint8_t *sig, size_t sig_len)
