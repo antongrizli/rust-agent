@@ -156,12 +156,15 @@ typedef int (*tokio_resolve_fn)(char *, char *, uint8_t *);
 static tokio_active_fn tokio_active;
 static tokio_bind_fn tokio_bind;
 static tokio_resolve_fn tokio_resolve;
+typedef int (*http1_parent_fn)(char *, char *, uint8_t *, int);
+static http1_parent_fn http1_parent;
 static pthread_once_t tokio_bridge_once = PTHREAD_ONCE_INIT;
 
 static void resolve_tokio_bridge(void)
 {
     tokio_active = (tokio_active_fn)dlsym(RTLD_DEFAULT, "rust_agent_tokio_corr_active");
     tokio_bind = (tokio_bind_fn)dlsym(RTLD_DEFAULT, "rust_agent_bind_task_context");
+    http1_parent = (http1_parent_fn)dlsym(RTLD_DEFAULT, "rust_agent_http1_parent");
     tokio_resolve = (tokio_resolve_fn)dlsym(RTLD_DEFAULT, "rust_agent_resolve_outgoing_context");
 }
 
@@ -313,6 +316,8 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     char one_tid[33], one_sid[17];
     uint8_t one_flags = 1;
     int use_one = 0;
+    int parent = dir == 'W' && http1_parent && is_http1_request(buf, len)
+        ? http1_parent(one_tid, one_sid, &one_flags, 1) : -1;
     if (dir == 'R' && tokio_active && tokio_bind && tokio_active() != 0) {
         if (is_http1_request(buf, len)) {
             char tid[33], sid[17];
@@ -345,22 +350,25 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
                 }
             }
         }
+    } else if (parent >= 0) {
+        use_one = parent;
     } else if (dir == 'W' && !tls_ctx.active && tokio_resolve &&
                tokio_resolve(one_tid, one_sid, &one_flags)) {
         use_one = 1;
     }
+    int use_tls = tls_ctx.active && parent < 0;
     if (enable_binary_events) {
-        int has_ctx = tls_ctx.active ? 1 : (use_one ? 1 : 0);
-        const char *ctid = tls_ctx.active ? tls_ctx.trace_id : one_tid;
-        const char *csid = tls_ctx.active ? tls_ctx.span_id : one_sid;
-        uint8_t cfl = tls_ctx.active ? tls_ctx.flags : one_flags;
+        int has_ctx = use_tls ? 1 : (use_one ? 1 : 0);
+        const char *ctid = use_tls ? tls_ctx.trace_id : one_tid;
+        const char *csid = use_tls ? tls_ctx.span_id : one_sid;
+        uint8_t cfl = use_tls ? tls_ctx.flags : one_flags;
         if (tls_enqueue_binary(dir, now_mono_ns(), key, buf, len, has_ctx, ctid, csid, cfl))
             return;
     }
     size_t cap = len > CAP ? CAP : len;
     char line[CAP * 4 + 192];
     int pos;
-    if (tls_ctx.active) {
+    if (use_tls) {
         pos = snprintf(line, sizeof(line), "%c %llu %ld@%s-%s-%02x %p %zu ",
                        dir, (unsigned long long)now_mono_ns(),
                        get_cached_tid(),
@@ -532,7 +540,13 @@ static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t 
     }
     char tid[33], sid[17], hdr[96];
     uint8_t fl = 1;
-    if (tls_ctx.active) {
+    pthread_once(&tokio_bridge_once, resolve_tokio_bridge);
+    int parent = http1_parent ? http1_parent(tid, sid, &fl, 0) : -1;
+    if (parent == 0)
+        return NULL;
+    if (parent == 1) {
+        /* Use the same trace as the subsequent HTTP event. */
+    } else if (tls_ctx.active) {
         memcpy(tid, tls_ctx.trace_id, 33);
         fl = tls_ctx.flags;
     } else {
@@ -1682,7 +1696,12 @@ static void maybe_patch_rustls_traceparent(uint8_t *buf, size_t len)
     pthread_once(&tokio_bridge_once, resolve_tokio_bridge);
     char tid[33], psid[17];
     uint8_t fl = 1;
-    if (tls_ctx.active) {
+    int parent = http1_parent ? http1_parent(tid, psid, &fl, 0) : -1;
+    if (parent == 0)
+        return;
+    if (parent == 1) {
+        /* Per-request parent of a pooled HTTP/1 connection. */
+    } else if (tls_ctx.active) {
         memcpy(tid, tls_ctx.trace_id, 33);
         fl = tls_ctx.flags;
     } else if (tokio_resolve && tokio_resolve(tid, psid, &fl)) {

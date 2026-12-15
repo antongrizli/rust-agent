@@ -160,7 +160,79 @@ static void test_hint_collision(void) {
   assert(pthread_barrier_destroy(&hint_barrier) == 0);
 }
 
+static void test_task_bucket_hole(void) {
+  word a = 128, b = 256;
+  while (slot(a) != slot(b))
+    b += 128;
+  struct task_ctx ctx = {.valid = 1};
+  put_task(a, &ctx);
+  put_task(b, &ctx);
+  drop_task(a);
+  assert(slot(b)->key == b);
+  drop_task(b);
+}
+
+static void test_pool_parent(void) {
+  word table[10] = {[7] = 80, [8] = 32, [9] = 40};
+  word meta[3] = {0, 2 * sizeof(word), sizeof(word)};
+  word fields[2] = {0};
+  word driver[10] = {[2] = (word)table, [7] = (word)fields, [8] = (word)meta};
+  _Alignas(128) word receiver[4] = {0};
+  struct task_ctx creator = {.valid = 1, .flags = 1};
+  struct task_ctx request = {.valid = 1, .flags = 0};
+  memset(creator.trace_id, 'a', 32);
+  memset(request.trace_id, 'b', 32);
+  char tid[33], sid[17];
+  uint8_t flags;
+  hooks[0].table = table;
+  hooks[0].dealloc_idx = 2;
+  hook_count = 1;
+  put_task((word)driver, &creator);
+  put_task((word)receiver, &request);
+  current = poll_frame((word)driver, driver);
+  assert(rust_agent_http1_parent(tid, sid, &flags, 1) == -1);
+  relro_start = (word)meta;
+  relro_end = (word)(meta + 3);
+  pool_profile = 1;
+  /* A missing waiter must never fall back to the creator of the pool. */
+  assert(rust_agent_http1_parent(tid, sid, &flags, 1) == 0);
+  assert(!current.ctx.valid && !slot((word)driver)->ctx.valid);
+  finish_poll((word)driver, driver);
+  current = (struct frame){.task = (word)receiver, .ctx = request};
+  record_wake((word)driver, 0);
+  assert(!slot((word)driver)->source.valid);
+  record_wake((word)driver, 1);
+  current = poll_frame((word)driver, driver);
+  assert(!rust_agent_resolve_outgoing_context(tid, sid, &flags));
+  assert(rust_agent_http1_parent(tid, sid, &flags, 0) == 1);
+  assert(rust_agent_http1_parent(tid, sid, &flags, 1) == 1);
+  assert(!strcmp(tid, request.trace_id) && flags == 0);
+  assert(rust_agent_http1_parent(tid, sid, &flags, 1) == 0);
+
+  struct pool_oneshot channel = {2, 1, (word)meta, (word)driver, (word)meta, (word)receiver, 9};
+  struct pool_oneshot other = channel;
+  fields[0] = fields[1] = (word)&channel;
+  errno = EAGAIN;
+  assert(rust_agent_http1_parent(tid, sid, &flags, 1) == 1);
+  assert(errno == EAGAIN && !strcmp(tid, request.trace_id));
+  fields[1] = (word)&other;
+  assert(!response_waiter(&request));
+  fields[1] = 0;
+  channel.state = 8;
+  assert(!response_waiter(&request));
+  channel.state = 9;
+  drop_task((word)receiver);
+  assert(!response_waiter(&request));
+  drop_task((word)driver);
+  current = (struct frame){0};
+  layout.vtable = layout.size = 0;
+  relro_start = relro_end = pool_profile = hook_count = 0;
+  hooks[0] = (typeof(*hooks)){0};
+}
+
 int main(void) {
+  test_task_bucket_hole();
+  test_pool_parent();
   test_hint_collision();
   active_mask = 3;
   fake_task_a[2] = (word)fake_vtable;
@@ -195,7 +267,7 @@ int main(void) {
   current.ctx.flags = 1;
   memcpy(current.ctx.trace_id, "11111111111111111111111111111111", 33);
   memcpy(current.ctx.span_id, "aaaaaaaaaaaaaaaa", 17);
-  record_wake((word)driver_task);
+  record_wake((word)driver_task, 0);
   current.task = 0;
   current.ctx.valid = 0;
 
@@ -205,8 +277,8 @@ int main(void) {
   /* 4. Conflicting double wake before poll must resolve to 0 (no false links) */
   current.task = (word)fake_task_a;
   current.ctx.valid = 1;
-  record_wake((word)driver_task);
-  record_wake((word)driver_task);
+  record_wake((word)driver_task, 0);
+  record_wake((word)driver_task, 0);
   current.task = 0;
   current.ctx.valid = 0;
   struct frame f = poll_frame((word)driver_task, &f);
@@ -294,7 +366,7 @@ int main(void) {
     current.task = 0;
     current.ctx.valid = 0;
     thread_ctx = parent;
-    record_wake((word)rx_task);
+    record_wake((word)rx_task, 0);
     thread_ctx.valid = 0;
     struct frame rf = poll_frame((word)rx_task, &rf);
     assert(rf.dispatched.valid == 1);

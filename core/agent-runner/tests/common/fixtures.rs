@@ -452,6 +452,55 @@ pub fn scenario_http1(base_wall_ns: u128, service: &str) -> SensorScenario {
     }
 }
 
+pub fn scenario_http1_pool(base_wall_ns: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    for i in 1..=2 {
+        let ctx = Some((format!("{:032x}", 800 + i), format!("{:016x}", 900 + i), 1));
+        let base = i * 100_000;
+        for (dir, ts, fd, data) in [
+            (
+                'R',
+                base,
+                "fd:70",
+                format!("GET /a/{i} HTTP/1.1\r\nHost: api\r\n\r\n"),
+            ),
+            (
+                'W',
+                base + 10000,
+                "fd:71",
+                format!("GET /b/{i} HTTP/1.1\r\nHost: backend\r\n\r\n"),
+            ),
+            (
+                'R',
+                base + 20000,
+                "fd:71",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+            ),
+            (
+                'W',
+                base + 30000,
+                "fd:70",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+            ),
+        ] {
+            dec.push_parsed_into(
+                line(dir, ts, base_wall_ns, fd, data.into_bytes(), ctx.clone()),
+                &mut spans,
+            );
+        }
+    }
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "http1_pool",
+        allowed_roots: vec!["SERVER"],
+        expected_trees: (0..2)
+            .map(|_| node("SERVER", "GET", vec![node("CLIENT", "GET", vec![])]))
+            .collect(),
+        spans,
+    }
+}
+
 pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario {
     let corr = Arc::new(Mutex::new(TokioCorrelator::default()));
     {
@@ -1276,6 +1325,7 @@ pub fn scenario_crash_draining(base_wall_ns: u128, service: &str) -> SensorScena
 pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<SensorScenario> {
     vec![
         scenario_http1(base_wall_ns, service),
+        scenario_http1_pool(base_wall_ns, service),
         scenario_http2_grpc(base_wall_ns, service),
         scenario_http3(base_wall_ns, service),
         scenario_kafka(base_wall_ns, service),

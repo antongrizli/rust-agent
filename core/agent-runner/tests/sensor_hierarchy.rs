@@ -70,6 +70,24 @@ fn http1_server_and_client_w3c_hierarchy() {
 }
 
 #[test]
+fn http1_keep_alive_switches_parent_on_the_same_fd() {
+    let sc = fixtures::scenario_http1_pool(BASE_WALL_NS, "http1-pool");
+    for i in 1..=2 {
+        let span = |path: String| {
+            sc.spans
+                .iter()
+                .find(|s| s.attributes["url.path"] == path)
+                .unwrap()
+        };
+        let server = span(format!("/a/{i}"));
+        let client = span(format!("/b/{i}"));
+        assert_eq!(client.trace_id, server.trace_id);
+        assert_eq!(client.parent_span_id.as_ref(), Some(&server.span_id));
+    }
+    assert_scenario(sc);
+}
+
+#[test]
 fn http2_and_grpc_tonic_hierarchy() {
     let sc = fixtures::scenario_http2_grpc(BASE_WALL_NS, "grpc-svc");
     assert!(

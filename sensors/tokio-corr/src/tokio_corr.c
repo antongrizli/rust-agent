@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,7 +45,10 @@ static struct {
 static unsigned hook_count;
 static int active_mask; /* 0 = off, 1 = Vtable, 3 = Vtable + Hyper Waker */
 
+static word relro_start, relro_end;
+static int pool_profile;
 static __thread struct frame {
+  int driver;
   word task;
   struct task_ctx ctx;
   struct task_ctx dispatched;
@@ -60,6 +64,7 @@ static struct entry {
   struct task_ctx ctx;
   struct task_ctx source;
   int notified;
+  int driver;
   const void *poll_owner;
 } tasks[16384][4];
 
@@ -137,10 +142,15 @@ __attribute__((unused)) static void clear_spawn_hint(word p) {
 
 static struct entry *slot(word p) {
   struct entry *bucket = tasks[((p >> 7) * 11400714819323198485ull) >> 50];
-  for (int i = 0; i < 4; i++)
-    if (bucket[i].key == p || !bucket[i].key)
+  /* A deletion can leave a hole before a live task in the same bucket. */
+  struct entry *empty = NULL;
+  for (int i = 0; i < 4; i++) {
+    if (bucket[i].key == p)
       return &bucket[i];
-  return bucket;
+    if (!empty && !bucket[i].key)
+      empty = &bucket[i];
+  }
+  return empty ? empty : bucket;
 }
 
 __attribute__((unused)) static void put_task(word p, const struct task_ctx *ctx) {
@@ -275,6 +285,7 @@ static struct frame poll_frame(word p, const void *owner_token) {
   struct frame result = {.task = p};
   if (e->key == p) {
     e->poll_owner = owner_token;
+    result.driver = e->driver;
     result.ctx = e->ctx;
     result.dispatched = e->source;
     e->source.valid = 0;
@@ -310,6 +321,55 @@ static void drop_task(word p) {
     __atomic_fetch_add(&metric_tokio_tasks_dropped, 1, __ATOMIC_RELAXED);
   }
   pthread_mutex_unlock(stripe(p));
+}
+
+#include "http1_pool.h"
+
+/* -1: conventional TLS, 0: unresolved driver, 1: per-request context. */
+__attribute__((visibility("default"))) int
+rust_agent_http1_parent(char *tid, char *sid, uint8_t *flags, int consume) {
+  if (!pool_profile || !current.task || !tid || !sid || !flags)
+    return -1;
+  struct task_ctx picked = current.dispatched;
+  if (!current.driver) {
+    const word *task = (const word *)current.task;
+    unsigned i = 0;
+    while (i < hook_count && (word)hooks[i].table != task[2])
+      ++i;
+    /* Only the supported boxed future layout has a data/vtable pair at
+     * words 7 and 8. Never inspect those words on a legacy task. */
+    if (i == hook_count || hooks[i].dealloc_idx != 2 || hooks[i].table[7] != 80 ||
+        hooks[i].table[8] != 32 || hooks[i].table[9] != 40 ||
+        task[8] < relro_start || task[8] >= relro_end)
+      return -1;
+    /* The driver outlives its creator. Do not retain the spawn context
+     * across requests or treat the first sender as the pool owner. */
+    pthread_mutex_lock(stripe(current.task));
+    struct entry *e = slot(current.task);
+    if (e->key == current.task) {
+      e->driver = 1;
+      e->ctx.valid = 0;
+    }
+    pthread_mutex_unlock(stripe(current.task));
+    current.driver = 1;
+    current.ctx.valid = 0;
+    apply_tls_ctx(NULL);
+  }
+  current.dispatched.valid = 0;
+  if (picked.valid != 1) {
+    int saved = errno;
+    int found = response_waiter(&picked);
+    errno = saved;
+    if (!found)
+      return 0;
+  }
+  /* Header injection peeks. Only emission consumes the parent. */
+  if (!consume)
+    current.dispatched = picked;
+  memcpy(tid, picked.trace_id, 33);
+  memcpy(sid, picked.span_id, 17);
+  *flags = picked.flags;
+  return 1;
 }
 
 static poll_fn find_hook(word *task, int is_dealloc) {
@@ -659,7 +719,8 @@ rust_agent_rayon_exit_job(void) {
 __attribute__((visibility("default"))) int
 rust_agent_resolve_outgoing_context(char *trace_id_out, char *span_id_out,
                                     uint8_t *flags_out) {
-  if (!active_mask)
+  /* Metadata writes (e.g. PEER) must not consume a pool dispatch. */
+  if (!active_mask || current.driver)
     return 0;
   struct task_ctx picked = {.valid = 0};
   if (current.task && current.ctx.valid == 1) {
@@ -717,6 +778,23 @@ static int format_runtime_metrics_json(char *buf, size_t cap) {
 #ifndef TOKIO_CORR_UNIT_TEST
 /* ---------- ELF PT_GNU_RELRO 2-stage validator & patcher ---------- */
 
+static unsigned pool_markers(const void *p, size_t n) {
+  static const char *const paths[] = {
+      "tokio-1.54.2/src/runtime/task/harness.rs",
+      "tokio-1.54.2/src/sync/oneshot.rs",
+      "hyper-1.13.1/src/client/dispatch.rs",
+      "hyper-1.13.1/src/proto/h1/dispatch.rs",
+      "tokio-1.54.1/src/runtime/task/harness.rs",
+      "tokio-1.54.1/src/sync/oneshot.rs",
+      "hyper-1.12.0/src/client/dispatch.rs",
+      "hyper-1.12.0/src/proto/h1/conn.rs"};
+  unsigned found = 0;
+  for (unsigned i = 0; i < 8; ++i)
+    if (memmem(p, n, paths[i], strlen(paths[i])))
+      found |= 1u << i;
+  return found;
+}
+
 static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   (void)size;
   (void)arg;
@@ -725,11 +803,13 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   return 1;
 #endif
   int has_tokio = 0;
+  unsigned profile_bits = 0;
   word start = 0, end = 0, lo = 0, hi = 0;
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr) *ph = info->dlpi_phdr + i;
     word base = info->dlpi_addr + ph->p_vaddr;
     if (ph->p_type == PT_LOAD && (ph->p_flags & (PF_R | PF_W)) == PF_R) {
+      profile_bits |= pool_markers((const void *)base, ph->p_filesz);
       if (has_tokio_markers((const void *)base, ph->p_filesz))
         has_tokio = 1;
     }
@@ -807,6 +887,11 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     hooks[i].table[0] = (word)observed_poll;
     hooks[i].table[hooks[i].dealloc_idx] = (word)observed_dealloc;
   }
+  relro_start = relro_lo;
+  relro_end = relro_hi;
+  pool_profile = profile_bits == 15 || profile_bits == 240;
+  text_lo = lo;
+  text_hi = hi;
   active_mask = 1;
   if (waker) {
     wake_val = (void (*)(word *))waker[1];
