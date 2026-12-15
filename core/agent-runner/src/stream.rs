@@ -27,6 +27,7 @@ struct Pending {
     grpc_req_frames: u32,
     grpc_res_frames: u32,
     grpc_message: Option<String>,
+    is_plain: bool,
 }
 
 fn gen_id(rnd_seq: &mut u64, bytes: usize) -> String {
@@ -106,6 +107,7 @@ pub struct LiveDecoder {
     runtime: runtime::RuntimeDecoder,
     dns: dns::DnsDecoder,
     memcached: memcached::MemcachedDecoder,
+    peers: HashMap<String, (String, u16)>,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_partial_req: HashMap<String, http1::Line>,
@@ -171,6 +173,7 @@ impl LiveDecoder {
             runtime,
             dns,
             memcached,
+            peers: HashMap::new(),
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_partial_req: HashMap::new(),
@@ -349,7 +352,7 @@ impl LiveDecoder {
             );
             attributes.insert("http.request.method".into(), json!(p.method));
             attributes.insert("url.path".into(), json!(p.path));
-            attributes.insert("url.scheme".into(), json!("https"));
+            attributes.insert("url.scheme".into(), json!(if p.is_plain { "http" } else { "https" }));
             if !p.is_server
                 && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
             {
@@ -500,6 +503,7 @@ impl LiveDecoder {
                 grpc_req_frames: 0,
                 grpc_res_frames: 0,
                 grpc_message: None,
+                is_plain: l.conn.starts_with("0x10000") || l.conn.starts_with("fd:"),
             };
             if self.fifo_h1 {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
@@ -745,6 +749,7 @@ impl LiveDecoder {
                             grpc_req_frames: 0,
                             grpc_res_frames: 0,
                             grpc_message: None,
+                            is_plain: l.conn.starts_with("0x10000") || l.conn.starts_with("fd:"),
                         },
                     );
                 }
@@ -794,6 +799,20 @@ impl LiveDecoder {
 
     fn dispatch(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         self.last_ts = self.last_ts.max(line.ts);
+        if line.dir == 'W'
+            && let Some(rest) = line.payload.strip_prefix(b"PEER ")
+        {
+            let text = String::from_utf8_lossy(rest);
+            let mut parts = text.split_whitespace();
+            if let (Some(addr), Some(port)) = (parts.next(), parts.next().and_then(|p| p.parse::<u16>().ok())) {
+                if self.peers.len() >= MAX_CONNS && !self.peers.contains_key(&line.conn) {
+                    self.peers.clear();
+                }
+                self.peers.insert(line.conn, (addr.to_owned(), port));
+            }
+            return;
+        }
+        let start_out = out.len();
         if self.http_server || self.http_client {
             self.process_h1(&line, out);
             self.process_h2(&line, out);
@@ -860,6 +879,14 @@ impl LiveDecoder {
             self.dns.process(&line, out, &mut next_id);
             self.memcached.process(&line, out, &mut next_id);
             self.rnd_seq = rnd_seq;
+        }
+        if let Some((addr, port)) = self.peers.get(&line.conn) {
+            for sp in &mut out[start_out..] {
+                if sp.kind == "CLIENT" || sp.kind == "PRODUCER" {
+                    sp.attributes.entry("server.address".into()).or_insert_with(|| json!(addr));
+                    sp.attributes.entry("server.port".into()).or_insert_with(|| json!(*port));
+                }
+            }
         }
     }
 
@@ -1671,5 +1698,18 @@ mod tests {
             let child = spans.iter().find(|s| s.name == child_name).expect(child_name);
             assert_eq!(child.parent_span_id.as_deref(), Some(sid), "{child_name} must link to SERVER");
         }
+    }
+
+    #[test]
+    fn attaches_peer_server_address_and_port_to_client_spans() {
+        let mut dec = LiveDecoder::new_auto("orders-svc".into(), "preload_plain".into(), false);
+        let mut spans = vec![];
+        spans.extend(dec.push_line(90, "W 90 1 0x100000009 20 PEER 10.0.1.5 6379"));
+        spans.extend(dec.push_line(100, "W 100 1 0x100000009 18 *2\\r\\n$3\\r\\nGET\\r\\n$1\\r\\nk\\r\\n"));
+        spans.extend(dec.push_line(140, "R 140 1 0x100000009 8 $2\\r\\nok\\r\\n"));
+        spans.extend(dec.finish());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].attributes["server.address"], "10.0.1.5");
+        assert_eq!(spans[0].attributes["server.port"], 6379);
     }
 }
