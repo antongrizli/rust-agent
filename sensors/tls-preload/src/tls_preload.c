@@ -1959,6 +1959,33 @@ static uint8_t *resolve_exec_vaddr(struct dl_phdr_info *info, uint64_t vaddr)
     return NULL;
 }
 
+#if defined(__aarch64__)
+struct sqlite_phdr_ctx {
+    uint8_t *prep2;
+    uint8_t *step;
+    uint8_t *reset;
+    uint8_t *fin;
+    uint8_t *exec;
+};
+
+static int resolve_sqlite_env_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    if (info->dlpi_name && info->dlpi_name[0] != '\0')
+        return 0;
+    const char *env = getenv("RUST_AGENT_HOOK_OFFSETS");
+    if (!env || !env[0])
+        return 1;
+    struct sqlite_phdr_ctx *ctx = (struct sqlite_phdr_ctx *)data;
+    ctx->prep2 = resolve_exec_vaddr(info, parse_hook_vaddr(env, "sqlite3_prepare_v2"));
+    ctx->step  = resolve_exec_vaddr(info, parse_hook_vaddr(env, "sqlite3_step"));
+    ctx->reset = resolve_exec_vaddr(info, parse_hook_vaddr(env, "sqlite3_reset"));
+    ctx->fin   = resolve_exec_vaddr(info, parse_hook_vaddr(env, "sqlite3_finalize"));
+    ctx->exec  = resolve_exec_vaddr(info, parse_hook_vaddr(env, "sqlite3_exec"));
+    return 1;
+}
+#endif
+
 static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
@@ -2082,6 +2109,26 @@ static void agent_tls_preload_init(void)
             if (ctx.cc_seal && ctx.cc_open) {
                 orig_chacha_seal = (chacha_fn)install_trampoline(ctx.cc_seal, (void *)hook_chacha_seal, tramp + 192);
                 orig_chacha_open = (chacha_fn)install_trampoline(ctx.cc_open, (void *)hook_chacha_open, tramp + 256);
+            }
+        }
+    }
+    if (enable_sqlite && hook_env && hook_env[0]) {
+        struct sqlite_phdr_ctx sctx = { 0, 0, 0, 0, 0 };
+        dl_iterate_phdr(resolve_sqlite_env_cb, &sctx);
+        if (sctx.prep2 || sctx.step || sctx.exec) {
+            uint8_t *stramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (stramp != MAP_FAILED) {
+                if (sctx.prep2)
+                    real_sqlite3_prepare_v2 = (sqlite3_prepare_v2_fn)install_trampoline(sctx.prep2, (void *)sqlite3_prepare_v2, stramp);
+                if (sctx.step)
+                    real_sqlite3_step = (sqlite3_step_fn)install_trampoline(sctx.step, (void *)sqlite3_step, stramp + 64);
+                if (sctx.reset)
+                    real_sqlite3_reset = (sqlite3_reset_fn)install_trampoline(sctx.reset, (void *)sqlite3_reset, stramp + 128);
+                if (sctx.fin)
+                    real_sqlite3_finalize = (sqlite3_finalize_fn)install_trampoline(sctx.fin, (void *)sqlite3_finalize, stramp + 192);
+                if (sctx.exec)
+                    real_sqlite3_exec = (sqlite3_exec_fn)install_trampoline(sctx.exec, (void *)sqlite3_exec, stramp + 256);
             }
         }
     }

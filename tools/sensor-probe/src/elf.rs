@@ -201,7 +201,7 @@ pub struct ExternalSig {
     pub mask: Vec<u8>,
 }
 
-const CANONICAL_SUFFIXES: [(&str, &str); 13] = [
+const CANONICAL_SUFFIXES: [(&str, &str); 19] = [
     ("_aes_gcm_enc_kernel", "aes_gcm_enc_kernel"),
     ("_aes_gcm_dec_kernel", "aes_gcm_dec_kernel"),
     ("_gcm_gmult_clmul", "gcm_gmult_clmul"),
@@ -215,6 +215,12 @@ const CANONICAL_SUFFIXES: [(&str, &str); 13] = [
     ("_chacha20_poly1305_seal_avx2", "chacha20_poly1305_seal_avx2"),
     ("_chacha20_poly1305_open_sse41", "chacha20_poly1305_open_sse41"),
     ("_chacha20_poly1305_open_avx2", "chacha20_poly1305_open_avx2"),
+    ("sqlite3_prepare_v2", "sqlite3_prepare_v2"),
+    ("sqlite3_prepare_v3", "sqlite3_prepare_v3"),
+    ("sqlite3_step", "sqlite3_step"),
+    ("sqlite3_reset", "sqlite3_reset"),
+    ("sqlite3_finalize", "sqlite3_finalize"),
+    ("sqlite3_exec", "sqlite3_exec"),
 ];
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
