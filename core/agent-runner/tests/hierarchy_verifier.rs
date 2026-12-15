@@ -117,7 +117,8 @@ fn tree_mismatch_reports_expected_vs_actual_json() {
     )];
     let errs = verify_hierarchy(&spans, &expected, &["SERVER"]).unwrap_err();
     assert!(
-        errs.iter().any(|e| matches!(e, HierarchyError::TreeMismatch { .. })),
+        errs.iter()
+            .any(|e| matches!(e, HierarchyError::TreeMismatch { .. })),
         "expected TreeMismatch, got: {errs:?}"
     );
 }
@@ -138,4 +139,39 @@ fn sibling_order_is_normalized_deterministically() {
         ],
     )];
     assert!(verify_hierarchy(&spans, &expected, &["SERVER"]).is_ok());
+}
+
+#[test]
+fn client_entrypoint_permission_excludes_database_and_dns() {
+    for key in ["db.system", "dns.question.name"] {
+        let mut sp = mk_span("t", "s", None, "CLIENT", "GET");
+        sp.attributes.insert(key.into(), serde_json::json!("value"));
+        let errors = verify_hierarchy(
+            &[sp],
+            &[node("CLIENT", "GET", vec![])],
+            &["SERVER", "CLIENT"],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            errors.as_slice(),
+            [HierarchyError::OrphanRoot { .. }]
+        ));
+    }
+}
+
+#[test]
+fn rejects_duplicate_ids_multiple_roots_and_disconnected_cycles() {
+    let root = mk_span("t", "s", None, "SERVER", "GET");
+    for extra in [
+        vec![root.clone()],
+        vec![mk_span("t", "other", None, "SERVER", "GET")],
+        vec![
+            mk_span("t", "a", Some("b"), "CLIENT", "GET"),
+            mk_span("t", "b", Some("a"), "CLIENT", "GET"),
+        ],
+    ] {
+        let mut spans = vec![root.clone()];
+        spans.extend(extra);
+        assert!(common::hierarchy::build_trees(&spans, &["SERVER", "CLIENT"]).is_err());
+    }
 }

@@ -434,11 +434,7 @@ pub fn scenario_http1(base_wall_ns: u128, service: &str) -> SensorScenario {
             node(
                 "SERVER",
                 "POST",
-                vec![node(
-                    "CLIENT",
-                    "GET",
-                    vec![node("SERVER", "GET", vec![])],
-                )],
+                vec![node("CLIENT", "GET", vec![node("SERVER", "GET", vec![])])],
             ),
             node("CLIENT", "GET", vec![]),
         ],
@@ -484,32 +480,19 @@ pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario 
     srv_in.extend_from_slice(&h2_frame(1, 0x04, 1, &srv_req_h));
     srv_in.extend_from_slice(&h2_frame(0, 0x00, 1, &[0, 0, 0, 0, 2, b'a', b'b']));
     srv_in.extend_from_slice(&h2_frame(0, 0x01, 1, &[0, 0, 0, 0, 2, b'c', b'd']));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        10_000,
-        base_wall_ns,
-        "fd:20",
-        srv_in,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('R', 10_000, base_wall_ns, "fd:20", srv_in, None)));
 
     // Downstream gRPC CLIENT on fd:21 (semantic Qdrant gRPC, correlated via TokioCorrelator)
     let mut cli_req_h = vec![0x83]; // :method POST
     hpack_lit(&mut cli_req_h, ":path", "/qdrant.Points/Search");
     hpack_lit(&mut cli_req_h, "content-type", "application/grpc");
     let mut cli_out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    cli_out.extend_from_slice(&h2_frame(1, 0x05, 1, &cli_req_h));
-    spans.extend(dec.push_parsed_line(line(
-        'W',
-        20_000,
-        base_wall_ns,
-        "fd:21",
-        cli_out,
-        None,
-    )));
+    cli_out.extend_from_slice(&h2_frame(1, 0x04, 1, &cli_req_h));
+    cli_out.extend_from_slice(&h2_frame(0, 0x01, 1, &[0, 0, 0, 0, 1, 42]));
+    spans.extend(dec.push_parsed_line(line('W', 20_000, base_wall_ns, "fd:21", cli_out, None)));
 
     let mut cli_res_h = vec![0x88]; // :status 200
-    hpack_lit(&mut cli_res_h, "grpc-status", "0");
+    hpack_lit(&mut cli_res_h, "grpc-status", "14");
     spans.extend(dec.push_parsed_line(line(
         'R',
         30_000,
@@ -526,14 +509,7 @@ pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario 
     hpack_lit(&mut srv_trailers, "grpc-status", "0");
     let mut srv_out = h2_frame(1, 0x04, 1, &srv_res_h);
     srv_out.extend_from_slice(&h2_frame(1, 0x05, 1, &srv_trailers));
-    spans.extend(dec.push_parsed_line(line(
-        'W',
-        40_000,
-        base_wall_ns,
-        "fd:20",
-        srv_out,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('W', 40_000, base_wall_ns, "fd:20", srv_out, None)));
     spans.extend(dec.finish());
 
     SensorScenario {
@@ -570,6 +546,11 @@ pub fn scenario_http3(base_wall_ns: u128, service: &str) -> SensorScenario {
     q4.push(0xc0 | 1); // :path /
     qpack_lit_name_ref(&mut q4, 0, "dynamodb.us-east-1.amazonaws.com");
     qpack_lit(&mut q4, "x-amz-target", "DynamoDB_20120810.GetItem");
+    qpack_lit(
+        &mut q4,
+        "traceparent",
+        &format!("00-{tid}-2222222222220002-01"),
+    );
     let w4 = quic_stream_h3_headers(4, &q4);
     let r4 = quic_stream_h3_headers(4, &[0x00, 0x00, 0xc0 | 25]); // :status 200
 
@@ -578,17 +559,12 @@ pub fn scenario_http3(base_wall_ns: u128, service: &str) -> SensorScenario {
         20_000,
         base_wall_ns,
         "quic:1",
-        w4,
+        w4.clone(),
         srv_ctx,
     )));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        30_000,
-        base_wall_ns,
-        "quic:1",
-        r4,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('R', 21000, base_wall_ns, "quic:2", w4, None)));
+    spans.extend(dec.push_parsed_line(line('W', 29000, base_wall_ns, "quic:2", r4.clone(), None)));
+    spans.extend(dec.push_parsed_line(line('R', 30_000, base_wall_ns, "quic:1", r4, None)));
     spans.extend(dec.push_parsed_line(line(
         'W',
         40_000,
@@ -605,7 +581,11 @@ pub fn scenario_http3(base_wall_ns: u128, service: &str) -> SensorScenario {
         expected_trees: vec![node(
             "SERVER",
             "GET",
-            vec![node("CLIENT", "DynamoDB.GetItem", vec![])],
+            vec![node(
+                "CLIENT",
+                "DynamoDB.GetItem",
+                vec![node("SERVER", "POST", vec![])],
+            )],
         )],
         spans,
     }
@@ -665,6 +645,45 @@ pub fn scenario_kafka(base_wall_ns: u128, service: &str) -> SensorScenario {
         None,
     )));
 
+    // Each fetch must recover the producer context from the encoded record alone.
+    let records = &batch[61..];
+    let len = records.len() as u16;
+    assert!((61..128).contains(&len));
+    let mut gzip = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+    gzip.extend(len.to_le_bytes());
+    gzip.extend((!len).to_le_bytes());
+    gzip.extend(records);
+    gzip.extend([0; 8]); // decoder ignores trailer
+    let mut snappy = vec![len as u8, 60 << 2, len as u8 - 1];
+    snappy.extend(records);
+    let mut lz4 = vec![4, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82];
+    lz4.extend((u32::from(len) | 0x80000000).to_le_bytes());
+    lz4.extend(records);
+    lz4.extend([0; 4]);
+    for (codec, payload) in [(1u8, gzip), (2, snappy), (3, lz4)] {
+        let mut encoded = batch[..61].to_vec();
+        encoded[22] = codec;
+        encoded.extend(payload);
+        let id = 8 + i32::from(codec);
+        let ts = 35000 + u64::from(codec) * 500;
+        spans.extend(dec.push_parsed_line(line(
+            'W',
+            ts,
+            base_wall_ns,
+            "fd:42",
+            kafka_fetch_req_v4(id, "orders-cons"),
+            None,
+        )));
+        spans.extend(dec.push_parsed_line(line(
+            'R',
+            ts + 250,
+            base_wall_ns,
+            "fd:42",
+            kafka_fetch_res_v4(id, "orders.events", &encoded),
+            None,
+        )));
+    }
+
     // Also librdkafka FFI publish attached to same SERVER
     spans.extend(dec.push_parsed_line(line(
         'W',
@@ -695,7 +714,7 @@ pub fn scenario_kafka(base_wall_ns: u128, service: &str) -> SensorScenario {
                 node(
                     "PRODUCER",
                     "orders.events publish",
-                    vec![node("CONSUMER", "orders.events receive", vec![])],
+                    vec![node("CONSUMER", "orders.events receive", vec![]); 4],
                 ),
                 node("PRODUCER", "orders.audit publish", vec![]),
             ],
@@ -777,22 +796,8 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
     del_wire.extend(amqp_header_frame(1, 4, &amqp_tp));
     del_wire.extend(amqp_frame(3, 1, b"data"));
 
-    spans.extend(dec.push_parsed_line(line(
-        'W',
-        30_000,
-        base_wall_ns,
-        "fd:53",
-        pub_wire,
-        srv_ctx,
-    )));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        35_000,
-        base_wall_ns,
-        "fd:54",
-        del_wire,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('W', 30_000, base_wall_ns, "fd:53", pub_wire, srv_ctx)));
+    spans.extend(dec.push_parsed_line(line('R', 35_000, base_wall_ns, "fd:54", del_wire, None)));
 
     spans.extend(dec.push_parsed_line(line(
         'W',
@@ -854,30 +859,47 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
     )));
     let mut pg_res = pg_msg(b'C', b"SELECT 1\0");
     pg_res.extend(pg_msg(b'Z', b"I"));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        18_000,
-        base_wall_ns,
-        "fd:61",
-        pg_res,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('R', 18_000, base_wall_ns, "fd:61", pg_res, None)));
 
-    // 2. Redis GET
+    let mut extended = pg_msg(
+        b'P',
+        b"s0\0SELECT id FROM orders WHERE token = 'TEST_SECRET'\0\0\0",
+    );
+    extended.extend(pg_msg(b'B', b"\0s0\0\0\0\0\0\0\0"));
+    extended.extend(pg_msg(b'E', &[0; 5]));
+    extended.extend(pg_msg(b'S', &[]));
+    let mut response = pg_msg(b'1', &[]);
+    response.extend(pg_msg(b'2', &[]));
+    response.extend(pg_msg(b'C', b"SELECT 1\0"));
+    response.extend(pg_msg(b'Z', b"I"));
     spans.extend(dec.push_parsed_line(line(
         'W',
-        20_000,
+        18500,
         base_wall_ns,
-        "fd:62",
-        b"*2\r\n$3\r\nGET\r\n$7\r\ncatalog\r\n".to_vec(),
+        "fd:61",
+        extended,
         srv_ctx.clone(),
     )));
+    spans.extend(dec.push_parsed_line(line('R', 19000, base_wall_ns, "fd:61", response, None)));
+
+    // 2. Redis GET + SET pipeline
+    spans.extend(
+        dec.push_parsed_line(line(
+            'W',
+            20_000,
+            base_wall_ns,
+            "fd:62",
+            b"*2\r\n$3\r\nGET\r\n$7\r\ncatalog\r\n*3\r\n$3\r\nSET\r\n$7\r\ncatalog\r\n$2\r\nok\r\n"
+                .to_vec(),
+            srv_ctx.clone(),
+        )),
+    );
     spans.extend(dec.push_parsed_line(line(
         'R',
         22_000,
         base_wall_ns,
         "fd:62",
-        b"$2\r\nok\r\n".to_vec(),
+        b"$2\r\nok\r\n+OK\r\n".to_vec(),
         None,
     )));
 
@@ -916,14 +938,7 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
         mg_req,
         srv_ctx.clone(),
     )));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        30_000,
-        base_wall_ns,
-        "fd:64",
-        mg_rep,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('R', 30_000, base_wall_ns, "fd:64", mg_rep, None)));
 
     // 5. CQL/Scylla QUERY
     let cql_req = cql_frame(0x04, 1, 0x07, &cql_long_str("SELECT * FROM metrics"));
@@ -936,14 +951,7 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
         cql_req,
         srv_ctx.clone(),
     )));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        34_000,
-        base_wall_ns,
-        "fd:65",
-        cql_res,
-        None,
-    )));
+    spans.extend(dec.push_parsed_line(line('R', 34_000, base_wall_ns, "fd:65", cql_res, None)));
 
     // 6. Memcached GET
     spans.extend(dec.push_parsed_line(line(
@@ -991,6 +999,8 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
             "GET",
             vec![
                 node("CLIENT", "SELECT products", vec![]),
+                node("CLIENT", "SELECT orders", vec![]),
+                node("CLIENT", "SET", vec![]),
                 node("CLIENT", "GET", vec![]),
                 node("CLIENT", "SELECT accounts", vec![]),
                 node("CLIENT", "find reviews", vec![]),
@@ -1070,9 +1080,36 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
         base_wall_ns,
         "fd:72",
         ws_frame(0x1, Some([1, 2, 3, 4]), b"hi"),
-        srv_ctx,
+        srv_ctx.clone(),
     )));
-
+    spans.extend(dec.push_parsed_line(line(
+        'R',
+        36000,
+        base_wall_ns,
+        "fd:72",
+        ws_frame(1, None, b"reply"),
+        srv_ctx.clone(),
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'W',
+        36500,
+        base_wall_ns,
+        "0x3",
+        b"DNSR 1000 -2 missing.invalid".to_vec(),
+        srv_ctx.clone(),
+    )));
+    for (index,(method,host,path,body)) in [
+        ("PUT","my-bucket.s3.eu-west-1.amazonaws.com","/file",""),
+        ("POST","pubsub.googleapis.com","/v1/projects/p/topics/t:publish",""),
+        ("PUT","acct.blob.core.windows.net","/container/file.bin",""),
+        ("POST","api.local","/graphql",r#"{"operationName":"CreateOrder","query":"mutation CreateOrder { id }","variables":{"card":"TEST_SECRET"}}"#),
+    ].into_iter().enumerate(){
+        let ts=37000+index as u64*1500;
+        let conn=format!("fd:{}",73+index);
+        let req=format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        spans.extend(dec.push_parsed_line(line('W',ts,base_wall_ns,&conn,req.into_bytes(),srv_ctx.clone())));
+        spans.extend(dec.push_parsed_line(line('R',ts+500,base_wall_ns,&conn,b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),None)));
+    }
     spans.extend(dec.push_parsed_line(line(
         'W',
         45_000,
@@ -1094,6 +1131,12 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
                 node("CLIENT", "chat gpt-4o", vec![]),
                 node("CLIENT", "GET", vec![]),
                 node("PRODUCER", "ws send /ws/stream", vec![]),
+                node("CONSUMER", "ws receive /ws/stream", vec![]),
+                node("CLIENT", "DNS missing.invalid", vec![]),
+                node("CLIENT", "S3.PutObject", vec![]),
+                node("PRODUCER", "PubSub.publish", vec![]),
+                node("CLIENT", "AzureBlob.PUT", vec![]),
+                node("CLIENT", "graphql mutation CreateOrder", vec![]),
             ],
         )],
         spans,

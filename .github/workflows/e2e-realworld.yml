@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify sensor hierarchy through Jaeger v2
+        run: sh scripts/test-jaeger-hierarchy.sh
+
       - name: Build rust-agent release bundle (amd64)
         run: |
           RUST_AGENT_ARCH=amd64 sh build-release.sh

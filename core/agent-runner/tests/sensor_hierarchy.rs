@@ -33,6 +33,11 @@ const COVERED_DECODERS: &[&str] = &[
 ];
 
 fn assert_scenario(sc: fixtures::SensorScenario) {
+    assert!(
+        !format!("{:?}", sc.spans).contains("TEST_SECRET"),
+        "secret leaked in {}",
+        sc.name
+    );
     if let Err(errs) = verify_hierarchy(&sc.spans, &sc.expected_trees, &sc.allowed_roots) {
         panic!(
             "scenario `{}` failed hierarchy verification:\n{errs:#?}\nemitted spans: {:#?}",
@@ -49,22 +54,43 @@ fn http1_server_and_client_w3c_hierarchy() {
 #[test]
 fn http2_and_grpc_tonic_hierarchy() {
     let sc = fixtures::scenario_http2_grpc(BASE_WALL_NS, "grpc-svc");
-    assert!(sc.spans.iter().any(|s| s.attributes.get("rpc.system") == Some(&serde_json::json!("grpc"))));
+    assert!(
+        sc.spans
+            .iter()
+            .any(|s| s.attributes.get("rpc.system") == Some(&serde_json::json!("grpc")))
+    );
+    assert!(
+        sc.spans
+            .iter()
+            .any(|sp| sp.kind == "CLIENT" && sp.status == "ERROR")
+    );
     assert_scenario(sc);
 }
 
 #[test]
 fn http3_quic_hierarchy() {
     let sc = fixtures::scenario_http3(BASE_WALL_NS, "http3-svc");
-    assert!(sc.spans.iter().any(|s| s.attributes.get("network.protocol.version") == Some(&serde_json::json!("3"))));
+    assert!(
+        sc.spans
+            .iter()
+            .any(|s| s.attributes.get("network.protocol.version") == Some(&serde_json::json!("3")))
+    );
     assert_scenario(sc);
 }
 
 #[test]
 fn kafka_producer_consumer_and_codecs_hierarchy() {
     let sc = fixtures::scenario_kafka(BASE_WALL_NS, "kafka-svc");
-    assert!(sc.spans.iter().any(|s| s.kind == "PRODUCER" && s.name == "orders.events publish"));
-    assert!(sc.spans.iter().any(|s| s.kind == "CONSUMER" && s.name == "orders.events receive"));
+    assert!(
+        sc.spans
+            .iter()
+            .any(|s| s.kind == "PRODUCER" && s.name == "orders.events publish")
+    );
+    assert!(
+        sc.spans
+            .iter()
+            .any(|s| s.kind == "CONSUMER" && s.name == "orders.events receive")
+    );
     assert_scenario(sc);
 }
 
@@ -75,13 +101,25 @@ fn nats_and_amqp_messaging_hierarchy() {
 
 #[test]
 fn databases_and_caches_hierarchy() {
-    assert_scenario(fixtures::scenario_databases_and_caches(BASE_WALL_NS, "db-svc"));
+    assert_scenario(fixtures::scenario_databases_and_caches(
+        BASE_WALL_NS,
+        "db-svc",
+    ));
 }
 
 #[test]
 fn dns_websocket_and_semantic_enrichment_hierarchy() {
     let sc = fixtures::scenario_dns_ws_semantic(BASE_WALL_NS, "ai-svc");
-    assert!(sc.spans.iter().any(|s| s.attributes.get("gen_ai.system") == Some(&serde_json::json!("openai"))));
+    assert!(
+        sc.spans
+            .iter()
+            .any(|sp| sp.name == "DNS missing.invalid" && sp.status == "ERROR")
+    );
+    assert!(
+        sc.spans
+            .iter()
+            .any(|s| s.attributes.get("gen_ai.system") == Some(&serde_json::json!("openai")))
+    );
     assert_scenario(sc);
 }
 
@@ -95,7 +133,10 @@ fn runtime_anomalies_hierarchy() {
         "memory.large_alloc",
         "rust.panic",
     ] {
-        assert!(sc.spans.iter().any(|s| s.name == name), "missing runtime anomaly span {name}");
+        assert!(
+            sc.spans.iter().any(|s| s.name == name),
+            "missing runtime anomaly span {name}"
+        );
     }
     assert_scenario(sc);
 }
@@ -115,7 +156,7 @@ fn all_decoder_modules_are_covered_in_sensor_matrix() {
 
     let mut actual_mods = BTreeSet::new();
     for line in content.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.split("//").next().unwrap().trim();
         if let Some(rest) = trimmed.strip_prefix("pub mod ") {
             if let Some(name) = rest.strip_suffix(';') {
                 actual_mods.insert(name.trim().to_owned());

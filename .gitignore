@@ -1,3 +1,5 @@
 docs/*
 /target
 **/target/
+
+__pycache__/

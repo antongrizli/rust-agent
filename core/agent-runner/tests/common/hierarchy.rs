@@ -13,7 +13,11 @@ pub struct TreeNode {
 
 impl TreeNode {
     pub fn normalized(mut self) -> Self {
-        self.children = self.children.into_iter().map(TreeNode::normalized).collect();
+        self.children = self
+            .children
+            .into_iter()
+            .map(TreeNode::normalized)
+            .collect();
         self.children.sort();
         self
     }
@@ -44,6 +48,13 @@ pub fn tree_to_json(trees: &[TreeNode]) -> Value {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HierarchyError {
+    DuplicateSpanId {
+        trace_id: String,
+        span_id: String,
+    },
+    MultipleRoots {
+        trace_id: String,
+    },
     OrphanRoot {
         trace_id: String,
         span_id: String,
@@ -86,9 +97,15 @@ fn build_subtree(
     let mut children = Vec::new();
     if let Some(child_ids) = children_map.get(span_id) {
         for &cid in child_ids {
-            if let Some(child_node) =
-                build_subtree(trace_id, cid, by_id, children_map, visiting, visited, errors)
-            {
+            if let Some(child_node) = build_subtree(
+                trace_id,
+                cid,
+                by_id,
+                children_map,
+                visiting,
+                visited,
+                errors,
+            ) {
                 children.push(child_node);
             }
         }
@@ -118,9 +135,17 @@ pub fn build_trees(
     for (trace_id, trace_spans) in by_trace {
         let mut by_id: HashMap<&str, &SpanRecord> = HashMap::new();
         for sp in &trace_spans {
-            by_id.insert(sp.span_id.as_str(), sp);
+            if by_id.insert(sp.span_id.as_str(), sp).is_some() {
+                errors.push(HierarchyError::DuplicateSpanId {
+                    trace_id: trace_id.to_owned(),
+                    span_id: sp.span_id.clone(),
+                });
+            }
         }
 
+        if by_id.len() != trace_spans.len() {
+            continue;
+        }
         let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut roots: Vec<&SpanRecord> = Vec::new();
 
@@ -136,15 +161,32 @@ pub fn build_trees(
                             name: sp.name.clone(),
                         });
                     } else {
-                        children_map.entry(pid).or_default().push(sp.span_id.as_str());
+                        children_map
+                            .entry(pid)
+                            .or_default()
+                            .push(sp.span_id.as_str());
                     }
                 }
             }
         }
 
+        if roots.len() > 1 {
+            errors.push(HierarchyError::MultipleRoots {
+                trace_id: trace_id.to_owned(),
+            });
+        }
         let mut visited = HashSet::new();
         for root in roots {
-            if !allowed_root_kinds.iter().any(|&k| k == root.kind) {
+            let child_only = root.kind == "CLIENT"
+                && [
+                    "db.system",
+                    "db.system.name",
+                    "dns.question.name",
+                    "messaging.system",
+                ]
+                .iter()
+                .any(|key| root.attributes.contains_key(*key));
+            if child_only || !allowed_root_kinds.iter().any(|&k| k == root.kind) {
                 errors.push(HierarchyError::OrphanRoot {
                     trace_id: trace_id.to_owned(),
                     span_id: root.span_id.clone(),

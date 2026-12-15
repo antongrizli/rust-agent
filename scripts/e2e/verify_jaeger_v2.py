@@ -66,7 +66,14 @@ def build_and_validate_trees(
 
     for tid in sorted(by_tid.keys()):
         spans = by_tid[tid]
-        by_id: dict[str, dict] = {sp["spanId"]: sp for sp in spans}
+        by_id: dict[str, dict] = {}
+        for sp in spans:
+            sid = sp["spanId"]
+            if sid in by_id:
+                errors.append(f"DUPLICATE_SPAN_ID trace={tid} span={sid}")
+            by_id[sid] = sp
+        if len(by_id) != len(spans):
+            continue
         children_map: dict[str, list[str]] = {}
         roots: list[dict] = []
 
@@ -103,9 +110,15 @@ def build_and_validate_trees(
                 "children": kids,
             }
 
+        if len(roots) > 1:
+            errors.append(f"MULTIPLE_ROOTS trace={tid} count={len(roots)}")
         for r in roots:
             r_kind = normalize_kind(r.get("kind"))
-            if forbid_orphans and r_kind not in allowed_root_kinds:
+            keys = {attr["key"] for attr in r.get("attributes", [])}
+            child_only = r_kind == "CLIENT" and keys.intersection(
+                {"db.system", "db.system.name", "dns.question.name", "messaging.system"}
+            )
+            if forbid_orphans and (child_only or r_kind not in allowed_root_kinds):
                 errors.append(
                     f"ORPHAN_ROOT trace={tid} span={r['spanId']} kind={r_kind} name={r.get('name')!r} "
                     f"(allowed_root_kinds={sorted(allowed_root_kinds)})"
@@ -215,6 +228,8 @@ def main() -> None:
             assert sec not in raw_all, f"SECRET LEAKED ({sec}) in service traces!"
 
         by_tid_all = parse_jaeger_v3_ndjson(raw_all)
+        if args.forbid_orphans and not by_tid_all:
+            raise AssertionError(f"No traces found for {args.service}")
         allowed_roots = {k.strip().upper() for k in args.allow_root_kind.split(",") if k.strip()}
         actual_trees, errs = build_and_validate_trees(
             by_tid_all,
@@ -236,13 +251,15 @@ def main() -> None:
                     sort_keys=True,
                 )
 
-        assert not errs, "Trace hierarchy/orphan violations:\n  " + "\n  ".join(errs)
+        if errs:
+            raise AssertionError("Trace hierarchy/orphan violations:\n  " + "\n  ".join(errs))
 
         if args.expect_tree:
             with open(args.expect_tree, "r", encoding="utf-8") as fh:
                 expected_trees = json.load(fh)
             diffs = diff_trees(expected_trees, actual_trees)
-            assert not diffs, "\n".join(diffs)
+            if diffs:
+                raise AssertionError("\n".join(diffs))
 
         print(
             f"OK {args.service} | hierarchy verified ({len(by_tid_all)} traces, "

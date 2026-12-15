@@ -78,6 +78,23 @@ class TestVerifyJaegerV2(unittest.TestCase):
         _, errs = vj.build_and_validate_trees(by_tid, {"SERVER", "CLIENT"}, forbid_orphans=True)
         self.assertTrue(any("ORPHAN_ROOT" in e and "tokio.blocking_fsync" in e for e in errs), errs)
 
+    def test_client_entrypoints_exclude_databases_and_dns(self):
+        client = mk_span("t", "s", None, 3, "GET")
+        for key in ("db.system", "dns.question.name", "http.request.method"):
+            client["attributes"] = [{"key": key, "value": {"stringValue": "value"}}]
+            _, errors = vj.build_and_validate_trees({"t": [client]}, {"SERVER", "CLIENT"})
+            self.assertEqual(bool(errors), key != "http.request.method", key)
+
+    def test_invalid_trace_structure(self):
+        root = mk_span("t", "s", None, 2, "GET")
+        for extra, code in [
+            ([root], "DUPLICATE_SPAN_ID"),
+            ([mk_span("t", "other", None, 2, "GET")], "MULTIPLE_ROOTS"),
+            ([mk_span("t", "a", "b", 3, "GET"), mk_span("t", "b", "a", 3, "GET")], "CYCLE_DETECTED"),
+        ]:
+            _, errors = vj.build_and_validate_trees({"t": [root, *extra]}, {"SERVER"})
+            self.assertTrue(any(code in error for error in errors), code)
+
     def test_dangling_parent_span_id_fails(self) -> None:
         raw = mk_otlp_ndjson([
             mk_span("t1", "s1", None, 2, "GET"),
