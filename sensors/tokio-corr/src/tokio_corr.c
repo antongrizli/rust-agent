@@ -86,6 +86,8 @@ __attribute__((unused)) static _Atomic uint64_t metric_mutex_contentions_total;
 
 /* Default 50ms threshold for blocking-on-async detection (RUST_AGENT_LONG_POLL_MS=0 disables). */
 static uint64_t long_poll_threshold_ns = 50ULL * 1000ULL * 1000ULL;
+/* Default 10ms threshold for OS mutex contention detection (RUST_AGENT_LOCK_WAIT_MS=0 disables). */
+static uint64_t lock_wait_threshold_ns = 10ULL * 1000ULL * 1000ULL;
 
 static inline uint64_t tc_now_mono_ns(void) {
   struct timespec ts;
@@ -164,6 +166,17 @@ static inline void emit_runtime_event(const char *buf, size_t len) {
   pthread_once(&bridge_once, resolve_bridge);
   if (tls_emit_rt)
     tls_emit_rt(buf, len);
+}
+
+static void record_lock_contention(void *mutex, uint64_t dur_ns) {
+  __atomic_fetch_add(&metric_mutex_contentions_total, 1, __ATOMIC_RELAXED);
+  if (lock_wait_threshold_ns && dur_ns >= lock_wait_threshold_ns) {
+    char rec[96];
+    int n = snprintf(rec, sizeof(rec), "LOCK %llu %p",
+                     (unsigned long long)dur_ns, mutex);
+    if (n > 0)
+      emit_runtime_event(rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1);
+  }
 }
 
 static inline void apply_tls_ctx(const struct task_ctx *c) {
@@ -388,11 +401,49 @@ void free(void *p) {
 }
 
 typedef int (*pthread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+typedef int (*pthread_mutex_lock_fn)(pthread_mutex_t *);
 static pthread_create_fn real_pthread_create;
+static pthread_mutex_lock_fn real_pthread_mutex_lock;
+static pthread_mutex_lock_fn real_pthread_mutex_trylock;
 static pthread_once_t pthread_once_resolve = PTHREAD_ONCE_INIT;
+static __thread int in_lock_hook;
 
 static void resolve_pthread(void) {
   real_pthread_create = (pthread_create_fn)dlsym(RTLD_NEXT, "pthread_create");
+  real_pthread_mutex_lock = (pthread_mutex_lock_fn)dlsym(RTLD_NEXT, "pthread_mutex_lock");
+  real_pthread_mutex_trylock = (pthread_mutex_lock_fn)dlsym(RTLD_NEXT, "pthread_mutex_trylock");
+}
+
+int pthread_mutex_lock(pthread_mutex_t *mutex) {
+  if (__builtin_expect(in_lock_hook, 0)) {
+    if (!real_pthread_mutex_lock)
+      real_pthread_mutex_lock = (pthread_mutex_lock_fn)dlsym(RTLD_NEXT, "pthread_mutex_lock");
+    return real_pthread_mutex_lock ? real_pthread_mutex_lock(mutex) : 0;
+  }
+  in_lock_hook = 1;
+  pthread_once(&pthread_once_resolve, resolve_pthread);
+  if (!real_pthread_mutex_lock) {
+    in_lock_hook = 0;
+    return EINVAL;
+  }
+  if (!active_mask || !lock_wait_threshold_ns || !real_pthread_mutex_trylock) {
+    int rc = real_pthread_mutex_lock(mutex);
+    in_lock_hook = 0;
+    return rc;
+  }
+  /* Fast path: uncontended mutex acquires immediately with zero clock syscalls. */
+  if (__builtin_expect(real_pthread_mutex_trylock(mutex) == 0, 1)) {
+    in_lock_hook = 0;
+    return 0;
+  }
+  /* Slow path: contended mutex — measure wait time and emit LOCK anomaly if above threshold. */
+  uint64_t t0 = tc_now_mono_ns();
+  int rc = real_pthread_mutex_lock(mutex);
+  uint64_t dur = tc_now_mono_ns() - t0;
+  if (rc == 0)
+    record_lock_contention((void *)mutex, dur);
+  in_lock_hook = 0;
+  return rc;
 }
 
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
@@ -624,6 +675,11 @@ __attribute__((constructor)) static void tokio_corr_init(void) {
   if (lp && lp[0]) {
     unsigned long long ms = strtoull(lp, NULL, 10);
     long_poll_threshold_ns = ms * 1000000ULL;
+  }
+  const char *lw = getenv("RUST_AGENT_LOCK_WAIT_MS");
+  if (lw && lw[0]) {
+    unsigned long long ms = strtoull(lw, NULL, 10);
+    lock_wait_threshold_ns = ms * 1000000ULL;
   }
   const char *disable = getenv("RUST_AGENT_DISABLE_TOKIO_CORR");
   if (disable && disable[0] == '1')

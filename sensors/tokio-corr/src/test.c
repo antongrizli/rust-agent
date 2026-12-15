@@ -275,6 +275,18 @@ int main(void) {
     long_poll_threshold_ns = 50ULL * 1000ULL * 1000ULL;
   }
 
+  /* 12. Lock contention detector (slow-path mutex wait >= threshold) */
+  {
+    int before_ev = stub_rt_events;
+    int dummy_mutex = 0;
+    record_lock_contention(&dummy_mutex, 15ULL * 1000ULL * 1000ULL);
+    assert(stub_rt_events == before_ev + 1);
+    assert(strncmp(stub_last_rt, "LOCK 15000000 ", 14) == 0);
+    uint64_t m[7] = {0};
+    rust_agent_get_runtime_metrics(m);
+    assert(m[6] >= 1); /* mutex_contentions_total */
+  }
+
   printf("tokio_corr unit tests: ok\n");
   return 0;
 }
