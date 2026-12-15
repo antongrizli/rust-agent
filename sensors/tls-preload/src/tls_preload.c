@@ -419,15 +419,12 @@ void rust_agent_emit_runtime_event(const char *buf, size_t len)
 }
 
 /* Key 0x7 is reserved for QUIC routing metadata and 1-RTT frames. */
-static void emit_chacha(char dir, const uint8_t *buf, size_t len,
-                        const uint8_t *ad, size_t ad_len, const void *fallback)
+static int emit_quic(char dir, const uint8_t *buf, size_t len,
+                        const uint8_t *ad, size_t ad_len)
 {
     uint8_t event[CAP];
     size_t header = enable_quic ? quic_ids(event, ad, ad_len) : 0;
-    if (!header) {
-        emit_event(dir, buf, len, fallback);
-        return;
-    }
+    if (!header) return 0;
     if (event[1] == 0) {
         if (len > CAP - header)
             len = CAP - header;
@@ -435,6 +432,22 @@ static void emit_chacha(char dir, const uint8_t *buf, size_t len,
         header += len;
     }
     emit_event(dir, event, header, (const void *)0x7);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+void rust_agent_quic_v1(char dir, const uint8_t *ad, size_t ad_len,
+                        const uint8_t *buf, size_t len)
+{
+    if (out_fd >= 0 && (dir == 'W' || dir == 'R') && buf && len)
+        emit_quic(dir, buf, len, ad, ad_len);
+}
+
+static void emit_chacha(char dir, const uint8_t *buf, size_t len,
+                        const uint8_t *ad, size_t ad_len, const void *fallback)
+{
+    if (!emit_quic(dir, buf, len, ad, ad_len))
+        emit_event(dir, buf, len, fallback);
 }
 
 /* ---------- Active W3C traceparent injection for outgoing HTTP/1.1 ---------- */

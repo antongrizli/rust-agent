@@ -12,6 +12,7 @@ docker run --rm -e PAIR_AES_GCM --platform "$platform" --network none --dns 127.
   CARGO_TARGET_DIR=/target/http-events cargo build --manifest-path /src/core/agent-runner/Cargo.toml --locked --offline --release --example sensor_cost
   /target/http-events/release/examples/sensor_cost --packets > /tmp/packets
   CARGO_TARGET_DIR=/target/async-corr cargo build --manifest-path /src/experiments/pair/Cargo.toml --locked --offline --release
+  CARGO_TARGET_DIR=/target/async-corr cargo test --manifest-path /src/experiments/pair/Cargo.toml --locked --offline --release --bin secure
   cp /target/async-corr/release/pair /target/async-corr/release/secure /tmp/
   strip /tmp/pair /tmp/secure
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE -keyout key.pem -outform DER -out cert.der

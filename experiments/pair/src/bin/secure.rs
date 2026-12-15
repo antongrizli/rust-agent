@@ -1,4 +1,7 @@
 //! TLS 1.3 over TCP and QUIC. The HTTP/3 fixture uses static QPACK.
+#[cfg(target_os = "linux")]
+#[path = "../../../../sensors/rustls-quic/observer.rs"]
+mod observer;
 use quinn::{
     Endpoint,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -59,6 +62,10 @@ async fn main() {
     ];
     if std::env::var("PAIR_AES_GCM").as_deref() == Ok("1") {
         provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
+    }
+    #[cfg(target_os = "linux")]
+    if !https {
+        observer::observe_aes128(&mut provider);
     }
     let certificate = CertificateDer::from(fs::read("cert.der").unwrap());
     let addr = "127.0.0.1:21443".parse().unwrap();

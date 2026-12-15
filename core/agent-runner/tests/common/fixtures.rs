@@ -1414,7 +1414,7 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
         dec.push_parsed_into(line(dir, ts, base, key, data, ctx), &mut spans);
     };
     push('R', 1, "fd:55", b"GET /parallel HTTP/1.1\r\n\r\n".to_vec(), root.clone());
-    for id in [1u8, 2] {
+    for id in 1u8..=4 {
         push('W', 10, "0x7", vec![1, 1, id, id + 10], None);
         push('R', 11, "0x7", vec![1, 1, id + 10, id], None);
         let mut headers = vec![0, 0, 0xd1, 0xd7];
@@ -1425,7 +1425,7 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
         request.extend(quic_stream_h3_headers(0, &headers));
         push('W', 12, "0x7", request, root.clone());
     }
-    for (id, status) in [(2, 0xdb), (1, 0xd9)] {
+    for (id, status) in [(4, 0xda), (3, 0xdc), (2, 0xdb), (1, 0xd9)] {
         let mut reply = vec![1, 0, id + 20];
         reply.extend(quic_stream_h3_headers(0, &[0, 0, status]));
         push('R', 20, "0x7", reply, None);
@@ -1436,6 +1436,6 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
         name: "parallel_quic",
         spans,
         allowed_roots: vec!["SERVER"],
-        expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 2])],
+        expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 4])],
     }
 }

@@ -299,13 +299,16 @@ if __name__ == "__main__":
     verify_matrix(run("forward", 0), 0)
     verify_matrix(run("reverse", 1), 1)
     failures = []
-    for protocol in ("https", "h3"):
-        for direction, sender, receiver in [("forward", "A", "B"), ("reverse", "B", "A")]:
-            label = protocol + "-" + direction
-            try:
-                secure(label, sender, receiver, protocol)
-            except AssertionError as error:
-                print("SECURE_FAILED", label, error)
-                failures.append(label)
+    modes = ["1"] if os.environ.get("PAIR_AES_GCM") == "1" else ["0", "1"]
+    for mode in modes:
+        os.environ["PAIR_AES_GCM"] = mode
+        for protocol in ("https", "h3"):
+            for direction, sender, receiver in [("forward", "A", "B"), ("reverse", "B", "A")]:
+                label = ("aes-" if mode == "1" else "") + protocol + "-" + direction
+                try:
+                    secure(label, sender, receiver, protocol)
+                except AssertionError as error:
+                    print("SECURE_FAILED", label, error)
+                    failures.append(label)
     if failures:
         raise SystemExit("Failed trace checks: " + ", ".join(failures))
