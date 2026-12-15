@@ -47,6 +47,7 @@ static int enable_websocket = 1;
 static int enable_sqlite = 1;
 static int enable_quic = 1;
 static int enable_dns = 1;
+static int enable_panic = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -1424,6 +1425,28 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
     return rc;
 }
 
+/* ---------- 1g. Rust caught & uncaught panic capture (_Unwind_RaiseException) ---------- */
+typedef int (*unwind_raise_fn)(void *);
+static unwind_raise_fn real_unwind_raise;
+static __thread int in_unwind_hook;
+
+int _Unwind_RaiseException(void *exc)
+{
+    if (!real_unwind_raise)
+        real_unwind_raise = (unwind_raise_fn)dlsym(RTLD_NEXT, "_Unwind_RaiseException");
+    if (enable_panic && out_fd >= 0 && !in_unwind_hook) {
+        in_unwind_hook = 1;
+        char rec[64];
+        int n = snprintf(rec, sizeof(rec), "PANC %p", exc);
+        if (n > 0) {
+            size_t len = (size_t)n >= sizeof(rec) ? sizeof(rec) - 1 : (size_t)n;
+            emit_event('W', (const uint8_t *)rec, len, (const void *)0x4);
+        }
+        in_unwind_hook = 0;
+    }
+    return real_unwind_raise ? real_unwind_raise(exc) : 5;
+}
+
 typedef int (*close_fn)(int);
 static close_fn real_close;
 
@@ -2146,6 +2169,9 @@ static void agent_tls_preload_init(void)
     const char *d_dns = getenv("RUST_AGENT_DISABLE_DNS");
     if (d_dns && d_dns[0] == '1')
         enable_dns = 0;
+    const char *d_panic = getenv("RUST_AGENT_DISABLE_PANIC");
+    if (d_panic && d_panic[0] == '1')
+        enable_panic = 0;
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;

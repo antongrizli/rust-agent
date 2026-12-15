@@ -27,6 +27,35 @@ impl RuntimeDecoder {
         if l.dir != 'W' {
             return;
         }
+        if let Some(r) = l.payload.strip_prefix(b"PANC ") {
+            let addr = String::from_utf8_lossy(r).trim().to_owned();
+            let (trace_id, span_id, parent_span_id, trace_flags) = match &l.parent_ctx {
+                Some((t, parent, f)) => (t.clone(), next_id(8), Some(parent.clone()), *f),
+                None => (next_id(16), next_id(8), None, 1),
+            };
+            let mut attributes = BTreeMap::new();
+            attributes.insert("agent.runtime.source".into(), json!(self.source));
+            attributes.insert("error.type".into(), json!("rust_panic"));
+            attributes.insert("exception.type".into(), json!("panic"));
+            if !addr.is_empty() {
+                attributes.insert("rust.panic.exception_address".into(), json!(addr));
+            }
+            out.push(SpanRecord {
+                service_name: self.service.clone(),
+                trace_id,
+                span_id,
+                parent_span_id,
+                trace_flags,
+                kind: "INTERNAL".into(),
+                name: "rust.panic".into(),
+                start_unix_ns: l.wall_ns as u64,
+                duration_ns: 0,
+                status: "ERROR".into(),
+                outcome: Some("rust_panic".into()),
+                attributes,
+            });
+            return;
+        }
         let (is_tpol, rest) = if let Some(r) = l.payload.strip_prefix(b"TPOL ") {
             (true, r)
         } else if let Some(r) = l.payload.strip_prefix(b"LOCK ") {
@@ -131,5 +160,27 @@ mod tests {
         assert_eq!(out[1].duration_ns, 18_500_000);
         assert_eq!(out[1].attributes["os.mutex.wait_ms"], 18.5);
         assert_eq!(out[1].attributes["os.mutex.address"], "0x7f005678");
+
+        // Caught Rust panic (_Unwind_RaiseException -> PANC)
+        let mut p_out = vec![];
+        dec.process(
+            &Line {
+                dir: 'W',
+                ts: 300_000_000,
+                conn: "0x4".into(),
+                payload: b"PANC 0x7f009999".to_vec(),
+                wall_ns: 300_000_000,
+                parent_ctx: Some(("1234567890abcdef1234567890abcdef".into(), "abcdef1234567890".into(), 1)),
+            },
+            &mut p_out,
+            &mut next_id,
+        );
+        assert_eq!(p_out.len(), 1);
+        assert_eq!(p_out[0].kind, "INTERNAL");
+        assert_eq!(p_out[0].name, "rust.panic");
+        assert_eq!(p_out[0].status, "ERROR");
+        assert_eq!(p_out[0].parent_span_id.as_deref(), Some("abcdef1234567890"));
+        assert_eq!(p_out[0].attributes["exception.type"], "panic");
+        assert_eq!(p_out[0].attributes["rust.panic.exception_address"], "0x7f009999");
     }
 }
