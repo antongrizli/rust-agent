@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/e2e/verify_jaeger_v2.py hierarchy & orphan invariants."""
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import verify_jaeger_v2 as vj
+
+
+def mk_otlp_ndjson(spans: list[dict]) -> str:
+    payload = {
+        "result": {
+            "resourceSpans": [
+                {
+                    "scopeSpans": [
+                        {
+                            "spans": spans,
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    return json.dumps(payload) + "\n"
+
+
+def mk_span(trace_id: str, span_id: str, parent_id: str | None, kind: int, name: str) -> dict:
+    sp = {
+        "traceId": trace_id,
+        "spanId": span_id,
+        "kind": kind,
+        "name": name,
+        "startTimeUnixNano": "1000",
+        "endTimeUnixNano": "2000",
+    }
+    if parent_id:
+        sp["parentSpanId"] = parent_id
+    return sp
+
+
+class TestVerifyJaegerV2(unittest.TestCase):
+    def test_valid_multi_span_trace_builds_expected_tree(self) -> None:
+        raw = mk_otlp_ndjson([
+            mk_span("t1", "s1", None, 2, "POST"),
+            mk_span("t1", "s2", "s1", 3, "SELECT orders"),
+            mk_span("t1", "s3", "s1", 4, "orders.events publish"),
+            mk_span("t1", "s4", "s3", 5, "orders.events receive"),
+        ])
+        by_tid = vj.parse_jaeger_v3_ndjson(raw)
+        trees, errs = vj.build_and_validate_trees(by_tid, {"SERVER", "CLIENT"}, forbid_orphans=True)
+        self.assertEqual(errs, [])
+        expected = [
+            {
+                "kind": "SERVER",
+                "name": "POST",
+                "children": [
+                    {"kind": "CLIENT", "name": "SELECT orders", "children": []},
+                    {
+                        "kind": "PRODUCER",
+                        "name": "orders.events publish",
+                        "children": [
+                            {"kind": "CONSUMER", "name": "orders.events receive", "children": []}
+                        ],
+                    },
+                ],
+            }
+        ]
+        self.assertEqual(vj.diff_trees(expected, trees), [])
+
+    def test_orphan_internal_singleton_fails_when_forbid_orphans(self) -> None:
+        raw = mk_otlp_ndjson([
+            mk_span("t1", "s1", None, 2, "GET"),
+            mk_span("t2", "s2", None, 1, "tokio.blocking_fsync"),
+        ])
+        by_tid = vj.parse_jaeger_v3_ndjson(raw)
+        _, errs = vj.build_and_validate_trees(by_tid, {"SERVER", "CLIENT"}, forbid_orphans=True)
+        self.assertTrue(any("ORPHAN_ROOT" in e and "tokio.blocking_fsync" in e for e in errs), errs)
+
+    def test_dangling_parent_span_id_fails(self) -> None:
+        raw = mk_otlp_ndjson([
+            mk_span("t1", "s1", None, 2, "GET"),
+            mk_span("t1", "s2", "missing_parent", 3, "SELECT users"),
+        ])
+        by_tid = vj.parse_jaeger_v3_ndjson(raw)
+        _, errs = vj.build_and_validate_trees(by_tid, {"SERVER", "CLIENT"}, forbid_orphans=True)
+        self.assertTrue(any("DANGLING_PARENT" in e and "missing_parent" in e for e in errs), errs)
+
+    def test_tree_mismatch_reports_expected_and_actual(self) -> None:
+        expected = [{"kind": "SERVER", "name": "POST", "children": [{"kind": "CLIENT", "name": "SELECT orders", "children": []}]}]
+        actual = [{"kind": "SERVER", "name": "POST", "children": [{"kind": "CLIENT", "name": "SELECT wrong", "children": []}]}]
+        diffs = vj.diff_trees(expected, actual)
+        self.assertTrue(len(diffs) > 0)
+        joined = "\n".join(diffs)
+        self.assertIn("SELECT orders", joined)
+        self.assertIn("SELECT wrong", joined)
+
+    def test_sibling_order_is_normalized(self) -> None:
+        raw = mk_otlp_ndjson([
+            mk_span("t1", "s1", None, 2, "GET"),
+            mk_span("t1", "s3", "s1", 3, "SELECT users"),
+            mk_span("t1", "s2", "s1", 3, "GET"),
+        ])
+        by_tid = vj.parse_jaeger_v3_ndjson(raw)
+        trees, errs = vj.build_and_validate_trees(by_tid, {"SERVER"}, forbid_orphans=True)
+        self.assertEqual(errs, [])
+        expected = [
+            {
+                "kind": "SERVER",
+                "name": "GET",
+                "children": [
+                    {"kind": "CLIENT", "name": "GET", "children": []},
+                    {"kind": "CLIENT", "name": "SELECT users", "children": []},
+                ],
+            }
+        ]
+        self.assertEqual(vj.diff_trees(expected, trees), [])
+
+    def test_span_kind_string_and_int_both_supported(self) -> None:
+        # Jaeger v2 / OTLP JSON may encode kind as int (2) or string ("SPAN_KIND_SERVER")
+        raw = mk_otlp_ndjson([
+            mk_span("t1", "s1", None, "SPAN_KIND_SERVER", "GET"),  # type: ignore[arg-type]
+            mk_span("t1", "s2", "s1", "SPAN_KIND_CLIENT", "DNS api.example.com"),  # type: ignore[arg-type]
+        ])
+        by_tid = vj.parse_jaeger_v3_ndjson(raw)
+        trees, errs = vj.build_and_validate_trees(by_tid, {"SERVER"}, forbid_orphans=True)
+        self.assertEqual(errs, [])
+        expected = [
+            {
+                "kind": "SERVER",
+                "name": "GET",
+                "children": [{"kind": "CLIENT", "name": "DNS api.example.com", "children": []}],
+            }
+        ]
+        self.assertEqual(vj.diff_trees(expected, trees), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
