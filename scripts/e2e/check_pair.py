@@ -238,24 +238,26 @@ def verify_matrix(spans, origin):
     print("MATRIX_OK", "AB"[origin], "->", "BA"[origin], len(spans), "spans")
 
 
-def secure(label, sender, receiver, protocol):
+def secure(label, sender, receiver, protocol, jaeger=False):
     expected = {TRACE: ("/secure", 200)}
     if protocol == "h3":
         expected = {}
         for i, status in enumerate((200, 404, 503, 304)):
-            trace = f"{100+i:032x}"
+            group = (2 * int(os.environ["PAIR_AES_GCM"]) + int(sender == "B")) if jaeger else 0
+            trace = f"{100+i+group*10:032x}"
             url = f"/lane/{i}"
             expected[trace] = (url, status)
             block = (b"\x00\x00\xd1\xd7\x51" + bytes([len(url)]) + url.encode()
                      + b"\x50\x09localhost\x27\x04traceparent\x37"
                      + f"00-{trace}-{200+i:016x}-01".encode())
             Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
+    exporter = ["--exporter", "otlp", "--otlp-endpoint", "http://127.0.0.1:4318/v1/traces"] if jaeger else ["--exporter", "jsonl"]
     jobs = []
     for name, role in [(receiver, "server"), (sender, "client")]:
         base = OUT / (label + name)
         with base.with_suffix(".log").open("w") as log:
             proc = subprocess.Popen([
-                "/agent/rust-agent-run", "--service", name, "--exporter", "jsonl",
+                "/agent/rust-agent-run", "--service", name, *exporter,
                 "--spans-out", str(base.with_suffix(".jsonl")), "--meta-out", str(base.with_suffix(".json")),
                 "--", "/tmp/secure", role, protocol,
             ], stdout=subprocess.PIPE, stderr=log)
@@ -265,6 +267,8 @@ def secure(label, sender, receiver, protocol):
     assert [job.wait(timeout=10) for job in reversed(jobs)] == [0, 0]
     cipher = "AES-128-GCM" if os.environ.get("PAIR_AES_GCM") == "1" else "ChaCha20-Poly1305"
     print(label, "TRANSPORT_OK", cipher, len(expected), "connections")
+    if jaeger:
+        return expected
     spans = []
     for name in (sender, receiver):
         base = OUT / (label + name)
@@ -292,6 +296,55 @@ def secure(label, sender, receiver, protocol):
     print(label, "SECURE_OK", sender, "->", receiver, len(expected), "connections")
 
 
+def verify_jaeger(expected):
+    import datetime
+    import time
+    import urllib.parse
+    import urllib.request
+    from verify_jaeger_v2 import normalize_kind
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for service in ("A", "B"):
+        query = urllib.parse.urlencode({
+            "query.service_name": service,
+            "query.start_time_min": (now - datetime.timedelta(minutes=5)).isoformat(),
+            "query.start_time_max": (now + datetime.timedelta(minutes=1)).isoformat(),
+            "query.search_depth": 100,
+        })
+        deadline = time.monotonic() + 8
+        while True:
+            with urllib.request.urlopen("http://127.0.0.1:16686/api/v3/traces?" + query, timeout=3) as response:
+                raw = response.read().decode()
+            spans = {}
+            for line in raw.splitlines():
+                for rs in json.loads(line)["result"]["resourceSpans"]:
+                    name = next(a["value"]["stringValue"] for a in rs["resource"]["attributes"]
+                                if a["key"] == "service.name")
+                    for scope in rs["scopeSpans"]:
+                        for span in scope["spans"]:
+                            spans.setdefault(span["traceId"], []).append((name, span))
+            if sum(map(len, spans.values())) >= 2 * len(expected) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        (OUT / f"jaeger-{service}.ndjson").write_text(raw)
+        assert "is not in the trace" not in raw and "TEST_SECRET" not in raw
+        assert spans.keys() == expected.keys(), (service, spans.keys(), expected.keys())
+        for tid, (sender, receiver, path, status, client_id) in expected.items():
+            pair = spans[tid]
+            assert len(pair) == 2, (tid, pair)
+            by_kind = {normalize_kind(s["kind"]): (name, s) for name, s in pair}
+            source, client = by_kind["CLIENT"]
+            dest, server = by_kind["SERVER"]
+            assert (source, dest) == (sender, receiver)
+            assert not client.get("parentSpanId") and client["spanId"] == client_id
+            assert server["parentSpanId"] == client_id and server["spanId"] != client_id
+            for _, span in pair:
+                attrs = {a["key"]: next(iter(a["value"].values())) for a in span["attributes"]}
+                assert attrs["url.path"] == path and int(attrs["http.response.status_code"]) == status
+                assert str(attrs["network.protocol.version"]) == "3"
+        print("JAEGER_H3_OK", service, len(spans), "traces")
+
+
 if __name__ == "__main__":
     packets()
     verify_async(run("async"))
@@ -312,3 +365,14 @@ if __name__ == "__main__":
                     failures.append(label)
     if failures:
         raise SystemExit("Failed trace checks: " + ", ".join(failures))
+
+    if os.environ.get("PAIR_JAEGER") == "1":
+        expected = {}
+        for mode in modes:
+            os.environ["PAIR_AES_GCM"] = mode
+            for sender, receiver in [("A", "B"), ("B", "A")]:
+                batch = secure(f"otlp-{mode}-{sender}", sender, receiver, "h3", jaeger=True)
+                for i, (tid, (url, status)) in enumerate(batch.items()):
+                    assert tid not in expected
+                    expected[tid] = (sender, receiver, url, status, f"{200+i:016x}")
+        verify_jaeger(expected)
