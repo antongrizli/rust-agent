@@ -4,7 +4,7 @@ use config::{AgentConfig, ExporterKind};
 use serde_json::{Value, json};
 use span_export::{
     BatchConfig, BatchProcessor, JsonOneAgentSink, JsonlExporter, MetricSnapshot, OneAgentExporter,
-    OtlpHttpExporter, OtlpMetricsExporter, SpanExporter, SpanRecord,
+    OtlpHttpExporter, OtlpMetricsExporter, SpanRecord,
 };
 use std::{
     env, fs,
@@ -166,10 +166,15 @@ fn now_ns() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
 }
 
-fn build_exporter(cfg: &AgentConfig) -> Result<Box<dyn SpanExporter>, String> {
+fn build_batcher(cfg: &AgentConfig) -> Result<BatchProcessor, String> {
+    let batch = BatchConfig {
+        max_batch_size: cfg.resolved_batch_size(),
+        flush_interval: Duration::from_millis(cfg.flush_ms),
+        max_queue_size: cfg.max_queue_size,
+    };
     match cfg.exporter {
         ExporterKind::Jsonl => JsonlExporter::open(&cfg.jsonl_path)
-            .map(|e| Box::new(e) as Box<dyn SpanExporter>)
+            .map(|e| BatchProcessor::start(Box::new(e), batch))
             .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
         ExporterKind::Otlp => {
             let mut exp = OtlpHttpExporter::from_endpoint(&cfg.otlp.traces_endpoint, cfg.otlp.traces_headers.clone())?
@@ -178,10 +183,10 @@ fn build_exporter(cfg: &AgentConfig) -> Result<Box<dyn SpanExporter>, String> {
             if let Some(ca) = &cfg.otlp.traces_certificate {
                 exp = exp.with_ca_file(ca)?;
             }
-            Ok(Box::new(exp) as Box<dyn SpanExporter>)
+            Ok(BatchProcessor::start_otlp(exp, batch, cfg.otlp_buffer_bytes))
         }
         ExporterKind::OneAgent => JsonOneAgentSink::open(&cfg.jsonl_path)
-            .map(|s| Box::new(OneAgentExporter::new(s)) as Box<dyn SpanExporter>)
+            .map(|s| BatchProcessor::start(Box::new(OneAgentExporter::new(s)), batch))
             .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
     }
 }
@@ -311,18 +316,11 @@ fn main() -> ExitCode {
         tower_bin: tool("tower-events").exists(),
     };
     let strategies = select(&facts, sensors.mode);
-    let exporter = match build_exporter(&o.cfg) {
+    let batcher = match build_batcher(&o.cfg) {
         Ok(e) => e,
         Err(e) => { eprintln!("rust-agent-run: exporter: {e}"); return ExitCode::from(1); }
     };
-    let batcher = Arc::new(BatchProcessor::start(
-        exporter,
-        BatchConfig {
-            max_batch_size: o.cfg.resolved_batch_size(),
-            flush_interval: Duration::from_millis(o.cfg.flush_ms),
-            max_queue_size: o.cfg.max_queue_size,
-        },
-    ));
+    let batcher = Arc::new(batcher);
 
     let sampler = o.cfg.sampler;
     let sampled_out = Arc::new(AtomicU64::new(0));

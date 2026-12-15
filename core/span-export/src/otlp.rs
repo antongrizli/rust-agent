@@ -345,23 +345,43 @@ impl OtlpHttpExporter {
     }
 }
 
+impl OtlpHttpExporter {
+    pub(crate) fn take_resource_attrs(&mut self) -> BTreeMap<String, String> {
+        std::mem::take(&mut self.resource_attrs)
+    }
+
+    pub(crate) fn encode_batch(
+        body: &mut Vec<u8>,
+        batch: &[SpanRecord],
+        attrs: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        body.clear();
+        serde_json::to_writer(body, &traces::request(batch, attrs)).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn send_encoded(&mut self, body: &[u8]) -> Result<(), String> {
+        self.transport.build_post_into(body, &self.headers, &mut self.wire);
+        let result = self.send_with_retries();
+        self.wire.clear();
+        if self.wire.capacity() > 1024 * 1024 {
+            self.wire = Vec::new();
+        }
+        result
+    }
+}
+
 impl SpanExporter for OtlpHttpExporter {
     fn name(&self) -> &'static str {
         "otlp_http_json"
     }
 
     fn export_batch(&mut self, batch: &[SpanRecord]) -> Result<(), String> {
-        self.body.clear();
-        serde_json::to_writer(&mut self.body, &traces::request(batch, &self.resource_attrs))
-            .map_err(|e| e.to_string())?;
-        self.transport.build_post_into(&self.body, &self.headers, &mut self.wire);
-        let result = self.send_with_retries();
-        // A single oversized batch should not set the steady-state memory footprint.
-        for buf in [&mut self.body, &mut self.wire] {
-            buf.clear();
-            if buf.capacity() > 1024 * 1024 {
-                *buf = Vec::new();
-            }
+        Self::encode_batch(&mut self.body, batch, &self.resource_attrs)?;
+        let body = std::mem::take(&mut self.body);
+        let result = self.send_encoded(&body);
+        if body.capacity() <= 1024 * 1024 {
+            self.body = body;
+            self.body.clear();
         }
         result
     }

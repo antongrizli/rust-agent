@@ -3,7 +3,7 @@ mod common;
 
 use common::fixtures::run_all_sensor_scenarios;
 use common::hierarchy::{TreeNode, build_trees, tree_to_json, verify_hierarchy};
-use span_export::{OtlpHttpExporter, SpanExporter, SpanRecord};
+use span_export::{BatchConfig, BatchProcessor, OtlpHttpExporter, SpanRecord};
 use std::env;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -78,15 +78,26 @@ fn main() {
     )
     .unwrap_or_else(|e| panic!("failed to write {expected_out}: {e}"));
 
-    let mut exporter = OtlpHttpExporter::from_endpoint(&otlp_endpoint, vec![])
+    let exporter = OtlpHttpExporter::from_endpoint(&otlp_endpoint, vec![])
         .unwrap_or_else(|e| panic!("invalid otlp endpoint {otlp_endpoint}: {e}"));
-    exporter
-        .export_batch(&all_spans)
-        .unwrap_or_else(|e| panic!("OTLP export to {otlp_endpoint} failed: {e}"));
+    // Split parent/child pairs across requests and drain a partial final batch.
+    let count = all_spans.len();
+    let processor = BatchProcessor::start_otlp(
+        exporter,
+        BatchConfig { max_batch_size: 7, ..BatchConfig::default() },
+        agent_runner::config::AgentConfig::default().otlp_buffer_bytes,
+    );
+    for span in all_spans {
+        assert!(processor.enqueue(span), "matrix input queue overflow");
+    }
+    let stats = processor.shutdown();
+    assert_eq!(stats.errors, 0, "OTLP export to {otlp_endpoint} failed");
+    assert_eq!(stats.exported, count as u64);
+    assert!(stats.batches > 1);
 
     println!(
         "EXPORTED {} spans ({} expected root trees) to {} for service={}",
-        all_spans.len(),
+        count,
         all_expected.len(),
         otlp_endpoint,
         service

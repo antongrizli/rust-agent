@@ -114,6 +114,7 @@ pub struct AgentConfig {
     pub batch_size: Option<usize>,
     pub flush_ms: u64,
     pub max_queue_size: usize,
+    pub otlp_buffer_bytes: usize,
     pub shutdown_ms: u64,
     pub sampler: Sampler,
     pub sensors: SensorsConfig,
@@ -131,6 +132,7 @@ impl Default for AgentConfig {
             batch_size: None,
             flush_ms: 200,
             max_queue_size: 2048,
+            otlp_buffer_bytes: 10 * 1024 * 1024,
             shutdown_ms: 2000,
             sampler: Sampler::default(),
             sensors: SensorsConfig::default(),
@@ -253,6 +255,7 @@ impl AgentConfig {
             if let Some(b) = exp.get("batch").and_then(Value::as_object) {
                 if let Some(v) = b.get("max_batch_size").and_then(Value::as_u64) { self.batch_size = Some(v as usize); }
                 if let Some(v) = b.get("flush_interval_ms").and_then(Value::as_u64) { self.flush_ms = v; }
+                if let Some(v) = b.get("otlp_buffer_bytes").and_then(Value::as_u64) { self.otlp_buffer_bytes = v as usize; }
                 if let Some(v) = b.get("max_queue_size").and_then(Value::as_u64) { self.max_queue_size = v as usize; }
                 if let Some(v) = b.get("shutdown_timeout_ms").and_then(Value::as_u64) { self.shutdown_ms = v; }
             }
@@ -379,6 +382,9 @@ impl AgentConfig {
         if let Some(ms) = get("OTEL_BSP_SCHEDULE_DELAY").and_then(|s| s.parse::<u64>().ok()) {
             self.flush_ms = ms;
         }
+        if let Some(n) = get("RUST_AGENT_OTLP_BUFFER_BYTES").and_then(|s| s.parse::<usize>().ok()) {
+            self.otlp_buffer_bytes = n;
+        }
         if let Some(n) = get("OTEL_BSP_MAX_QUEUE_SIZE").and_then(|s| s.parse::<usize>().ok()) {
             self.max_queue_size = n;
         }
@@ -453,6 +459,17 @@ impl AgentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn otlp_buffer_budget_accepts_byte_limits_and_explicit_disable() {
+        let mut cfg = AgentConfig::default();
+        assert_eq!(cfg.otlp_buffer_bytes, 10 * 1024 * 1024);
+        cfg.apply_json_str(r#"{"exporter":{"kind":"otlp","batch":{"otlp_buffer_bytes":4096}}}"#, "test").unwrap();
+        assert_eq!(cfg.otlp_buffer_bytes, 4096);
+        cfg.apply_env(|key| (key == "RUST_AGENT_OTLP_BUFFER_BYTES").then(|| "0".into()));
+        assert_eq!(cfg.otlp_buffer_bytes, 0);
+        assert_eq!(cfg.max_queue_size, 2048);
+    }
 
     #[test]
     fn otlp_batch_default_respects_explicit_limits_and_exporter_changes() {

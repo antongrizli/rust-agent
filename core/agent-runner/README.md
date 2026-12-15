@@ -23,6 +23,14 @@ rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
 `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` и `exporter.batch.max_batch_size` в JSON.
 Если коллектор ограничивает размер запроса, задайте меньший пакет.
 
+Для трейсов OTLP runner буферизует до 10 МиБ сериализованных пакетов
+в памяти. Значение задаётся в байтах через `exporter.batch.otlp_buffer_bytes`
+в JSON или `RUST_AGENT_OTLP_BUFFER_BYTES` в окружении. Переменная окружения
+имеет приоритет. Значение `0` отключает дополнительный буфер.
+Входная очередь по-прежнему вмещает до 2 048 спанов по умолчанию.
+При длительной перегрузке коллектора она может переполниться.
+Следите за `export_stats.dropped` и `export_stats.errors` в `--meta-out`.
+
 Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
 `libagent_openssl.so`, а для `rustls` — `ring-uprobe` и `ring_uprobe.bpf.o`
 (каталог из `RUST_AGENT_BIN_DIR`; библиотеки можно задать

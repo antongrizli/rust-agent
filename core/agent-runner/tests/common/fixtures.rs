@@ -452,10 +452,13 @@ pub fn scenario_http1(base_wall_ns: u128, service: &str) -> SensorScenario {
     }
 }
 
+// Four parent/child pairs span multiple 7-span OTLP batches in the live matrix.
+pub const POOL_REQUESTS: u64 = 4;
+
 pub fn scenario_http1_pool(base_wall_ns: u128, service: &str) -> SensorScenario {
     let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
     let mut spans = Vec::new();
-    for i in 1..=2 {
+    for i in 1..=POOL_REQUESTS {
         let ctx = Some((format!("{:032x}", 800 + i), format!("{:016x}", 900 + i), 1));
         let base = i * 100_000;
         for (dir, ts, fd, data) in [
@@ -494,7 +497,7 @@ pub fn scenario_http1_pool(base_wall_ns: u128, service: &str) -> SensorScenario 
     SensorScenario {
         name: "http1_pool",
         allowed_roots: vec!["SERVER"],
-        expected_trees: (0..2)
+        expected_trees: (0..POOL_REQUESTS)
             .map(|_| node("SERVER", "GET", vec![node("CLIENT", "GET", vec![])]))
             .collect(),
         spans,

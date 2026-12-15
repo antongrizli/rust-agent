@@ -72,7 +72,8 @@ fn http1_server_and_client_w3c_hierarchy() {
 #[test]
 fn http1_keep_alive_switches_parent_on_the_same_fd() {
     let sc = fixtures::scenario_http1_pool(BASE_WALL_NS, "http1-pool");
-    for i in 1..=2 {
+    assert_eq!(sc.spans.len(), 2 * fixtures::POOL_REQUESTS as usize);
+    for i in 1..=fixtures::POOL_REQUESTS {
         let span = |path: String| {
             sc.spans
                 .iter()

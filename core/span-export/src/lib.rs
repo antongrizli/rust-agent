@@ -30,7 +30,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    fn sample_span(kind: &str, path: &str, code: u16) -> SpanRecord {
+    pub(crate) fn sample_span(kind: &str, path: &str, code: u16) -> SpanRecord {
         let mut attributes = BTreeMap::new();
         attributes.insert("http.request.method".into(), json!("GET"));
         attributes.insert("url.path".into(), json!(path));
@@ -152,6 +152,80 @@ mod tests {
         assert_eq!(spans[0]["kind"], 2);
         assert_eq!(spans[1]["kind"], 3);
         assert_eq!(spans[1]["status"]["code"], 2);
+    }
+
+    #[test]
+    fn otlp_byte_buffer_preserves_order_resources_and_delivery_stats() {
+        use std::io::{BufRead, BufReader};
+        for limit in [0, 1, 10 * 1024 * 1024] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                for (i, status) in [200, 503, 200].into_iter().enumerate() {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" { break; }
+                        if let Some(value) = line.strip_prefix("Content-Length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let resource = &json["resourceSpans"][0];
+                    assert!(resource["resource"]["attributes"].as_array().unwrap().iter()
+                        .any(|a| a["key"] == "region" && a["value"]["stringValue"] == "test"));
+                    assert_eq!(resource["scopeSpans"][0]["spans"][0]["spanId"], format!("{:016x}", i + 1));
+                    write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+            });
+            let exp = OtlpHttpExporter::from_endpoint(&endpoint, vec![]).unwrap()
+                .with_retries(0, Duration::ZERO)
+                .with_resource_attributes(BTreeMap::from([("region".into(), "test".into())]));
+            let processor = BatchProcessor::start_otlp(
+                exp, BatchConfig { max_batch_size: 1, ..BatchConfig::default() }, limit,
+            );
+            for i in 1..=3 {
+                let mut span = sample_span("SERVER", "/buffer", 200);
+                span.span_id = format!("{i:016x}");
+                assert!(processor.enqueue(span));
+            }
+            let stats = processor.shutdown();
+            assert_eq!((stats.enqueued, stats.exported, stats.batches, stats.errors, stats.dropped),
+                       (3, 2, 2, 1, 0));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn buffered_shutdown_deadline_includes_the_http_sender() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            ready.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let exp = OtlpHttpExporter::from_endpoint(&endpoint, vec![]).unwrap()
+            .with_retries(0, Duration::ZERO);
+        let processor = BatchProcessor::start_otlp(
+            exp, BatchConfig { max_batch_size: 1, ..BatchConfig::default() }, 4096,
+        );
+        assert!(processor.enqueue(sample_span("SERVER", "/slow", 200)));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = std::time::Instant::now();
+        let stats = processor.shutdown_with_timeout(Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!((stats.enqueued, stats.exported), (1, 0));
+        release.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

@@ -16,6 +16,7 @@
       "max_batch_size": 256,
       "flush_interval_ms": 200,
       "max_queue_size": 2048,
+      "otlp_buffer_bytes": 10485760,
       "shutdown_timeout_ms": 2000
     }
   },

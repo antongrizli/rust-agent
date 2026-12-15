@@ -1,5 +1,6 @@
 //! Continuous non-blocking batched span processor.
-use crate::{exporter::SpanExporter, model::SpanRecord};
+mod buffer;
+use crate::{OtlpHttpExporter, exporter::SpanExporter, model::SpanRecord};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -44,6 +45,15 @@ struct Counters {
 }
 
 impl Counters {
+    fn record(&self, n: u64, result: Result<(), String>) {
+        if result.is_ok() {
+            self.exported.fetch_add(n, Ordering::Relaxed);
+            self.batches.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn snapshot(&self) -> BatchStats {
         BatchStats {
             enqueued: self.enqueued.load(Ordering::Relaxed),
@@ -66,29 +76,47 @@ pub struct BatchProcessor {
     worker: Option<JoinHandle<()>>,
 }
 
+enum Output {
+    Direct(Box<dyn SpanExporter>),
+    Buffered(buffer::Buffer),
+}
+
 impl BatchProcessor {
-    pub fn start(mut exporter: Box<dyn SpanExporter>, cfg: BatchConfig) -> Self {
+    pub fn start(exporter: Box<dyn SpanExporter>, cfg: BatchConfig) -> Self {
+        Self::start_inner(cfg, Arc::default(), Output::Direct(exporter))
+    }
+
+    /// Bound serialized OTLP JSON separately from the input span count.
+    /// A zero byte budget selects the original synchronous export worker.
+    pub fn start_otlp(exporter: OtlpHttpExporter, cfg: BatchConfig, bytes: usize) -> Self {
+        if bytes == 0 {
+            return Self::start(Box::new(exporter), cfg);
+        }
+        let counters = Arc::new(Counters::default());
+        let buffer = buffer::Buffer::start(exporter, bytes, counters.clone());
+        Self::start_inner(cfg, counters, Output::Buffered(buffer))
+    }
+
+    fn start_inner(cfg: BatchConfig, counters: Arc<Counters>, mut exporter: Output) -> Self {
         let max_batch = cfg.max_batch_size.max(1);
         let max_queue = cfg.max_queue_size.max(1);
         let flush_every = cfg.flush_interval.max(Duration::from_millis(10));
         let (tx, rx) = mpsc::sync_channel::<Msg>(max_queue);
-        let counters = Arc::new(Counters::default());
         let c = counters.clone();
         let worker = thread::spawn(move || {
             let mut buf: Vec<SpanRecord> = Vec::with_capacity(max_batch);
             let mut last_flush = Instant::now();
-            let flush = |buf: &mut Vec<SpanRecord>, exp: &mut Box<dyn SpanExporter>, c: &Counters| {
+            let flush = |buf: &mut Vec<SpanRecord>, exp: &mut Output, c: &Counters| {
                 if buf.is_empty() {
                     return;
                 }
                 let n = buf.len() as u64;
-                match exp.export_batch(buf) {
-                    Ok(()) => {
-                        c.exported.fetch_add(n, Ordering::Relaxed);
-                        c.batches.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        c.errors.fetch_add(1, Ordering::Relaxed);
+                match exp {
+                    Output::Direct(exp) => c.record(n, exp.export_batch(buf)),
+                    Output::Buffered(queue) => {
+                        if queue.submit(buf).is_err() {
+                            c.errors.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 buf.clear();
@@ -111,7 +139,10 @@ impl BatchProcessor {
                             }
                         }
                         flush(&mut buf, &mut exporter, &c);
-                        exporter.shutdown();
+                        match exporter {
+                            Output::Direct(mut exp) => exp.shutdown(),
+                            Output::Buffered(queue) => queue.finish(),
+                        }
                         break;
                     }
                     Err(RecvTimeoutError::Timeout) => {
