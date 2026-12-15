@@ -9,7 +9,7 @@ Zero-code агент для сбора трассировок Rust-прилож�
 |---|---|
 | [src/core](src/core/) | Базовые примитивы трассировки — спаны, атрибуты, W3C-контекст (используются внутренними сенсорами, например `tower-events`) |
 | [core/agent-runner](core/agent-runner/) | Запуск процесса, выбор сенсоров, сэмплирование и [скрипты BPF](core/agent-runner/bpf/) |
-| [core/agent-runner/src/decoders](core/agent-runner/src/decoders/) | Разбор HTTP/1, HTTP/2, PostgreSQL, Redis, MySQL, NATS, Kafka, RabbitMQ/AMQP и `TKE1` |
+| [core/agent-runner/src/decoders](core/agent-runner/src/decoders/) | Разбор HTTP/1, HTTP/2, HTTP/3 (QPACK/QUIC), gRPC (`tonic`), AWS SDK, ClickHouse, ES/OpenSearch, Qdrant, PostgreSQL (`sqlx`/`diesel`), Redis, MySQL, MongoDB, Scylla/CQL, WebSockets, SQLite, NATS, Kafka (`rdkafka`), RabbitMQ/AMQP, `TKE1` и аномалий рантайма (`tokio.long_poll`, `lock.contention`) |
 | [core/span-export](core/span-export/README.md) | Очередь и пакетная отправка спанов в OTLP, OneAgent и JSONL |
 | [sensors/preload](sensors/preload/README.md) | Rust-сенсор сокетов, HTTP и метаданных TLS |
 | [sensors/tls-preload](sensors/tls-preload/README.md) | C-сенсор TLS и передачи контекста |
