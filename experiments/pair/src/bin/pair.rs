@@ -14,6 +14,7 @@ use tokio::{
 #[derive(Clone)]
 struct App {
     peer: u16,
+    gates: Arc<Mutex<BTreeMap<u32, Arc<tokio::sync::Notify>>>>,
     pool: Arc<Mutex<Vec<TcpStream>>>,
 }
 
@@ -41,13 +42,29 @@ async fn read(s: &TcpStream, buf: &mut [u8]) -> usize {
     }
 }
 
-async fn hop(Path((id, leg)): Path<(u32, u32)>) -> (axum::http::StatusCode, String) {
+async fn hop(
+    State(app): State<App>,
+    Path((id, leg)): Path<(u32, u32)>,
+) -> (axum::http::StatusCode, String) {
     // Complete the second branch first, independently of connection order.
     tokio::time::sleep(Duration::from_millis(if leg == 0 { 12 } else { 1 })).await;
-    let status = if leg == 1 && id % 7 == 0 {
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        axum::http::StatusCode::OK
+    use axum::http::StatusCode;
+    if matches!(leg, 2 | 4) {
+        let gate = app.gates.lock().await.entry(id).or_default().clone();
+        if leg == 2 {
+            tokio::time::timeout(Duration::from_secs(3), gate.notified())
+                .await
+                .unwrap();
+            app.gates.lock().await.remove(&id);
+        } else {
+            gate.notify_one();
+        }
+    }
+    let status = match leg {
+        1 if id % 7 == 0 => StatusCode::SERVICE_UNAVAILABLE,
+        2 => StatusCode::GATEWAY_TIMEOUT,
+        3 => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::OK,
     };
     (status, format!("{id}/{leg}"))
 }
@@ -61,24 +78,55 @@ async fn call(app: App, id: u32, leg: u32) {
     let key = format!("{id}/{leg}");
     let request = format!("GET /hop/{key} HTTP/1.1\r\nHost: peer\r\n\r\n");
     send(&socket, request.as_bytes()).await;
+    let status = match leg {
+        1 if id % 7 == 0 => 503,
+        3 => 503,
+        _ => 200,
+    };
+    receive(&socket, &key, status).await;
+    app.pool.lock().await.push(socket);
+}
+
+async fn receive(socket: &TcpStream, key: &str, status: u16) {
     let mut buf = [0; 1024];
     let mut n = 0;
     loop {
-        n += read(&socket, &mut buf[n..]).await;
+        n += read(socket, &mut buf[n..]).await;
         if let Some(pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
             if n >= pos + 4 + key.len() {
-                let expected = if leg == 1 && id % 7 == 0 {
-                    b"HTTP/1.1 503 "
-                } else {
-                    b"HTTP/1.1 200 "
-                };
-                assert!(buf.starts_with(expected));
+                assert!(buf.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
                 assert_eq!(&buf[pos + 4..n], key.as_bytes());
                 break;
             }
         }
     }
-    app.pool.lock().await.push(socket);
+}
+
+// Cancel the waiting task while keeping the transport alive. A different
+// socket carries the retries, so the late reply can be drained and verified.
+async fn retry(State(app): State<App>, Path(id): Path<u32>) -> String {
+    let delayed = Arc::new(TcpStream::connect(("127.0.0.1", app.peer)).await.unwrap());
+    let key = format!("{id}/2");
+    send(
+        &delayed,
+        format!("GET /hop/{key} HTTP/1.1\r\nHost: peer\r\n\r\n").as_bytes(),
+    )
+    .await;
+    let reader = delayed.clone();
+    let pending_key = key.clone();
+    let mut waiter = tokio::spawn(async move { receive(&reader, &pending_key, 504).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), &mut waiter)
+            .await
+            .is_err()
+    );
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    for leg in [3, 4] {
+        tokio::spawn(call(app.clone(), id, leg)).await.unwrap();
+    }
+    receive(&delayed, &key, 504).await;
+    id.to_string()
 }
 
 async fn start(State(app): State<App>, Path(id): Path<u32>) -> String {
@@ -202,6 +250,7 @@ async fn main() {
     }
     let app = App {
         peer: 38001 - port,
+        gates: Default::default(),
         pool: Default::default(),
     };
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
@@ -210,6 +259,7 @@ async fn main() {
         listener,
         Router::new()
             .route("/start/{id}", get(start))
+            .route("/retry/{id}", get(retry))
             .route("/hop/{id}/{leg}", get(hop))
             .route("/matrix", get(matrix))
             .with_state(app),

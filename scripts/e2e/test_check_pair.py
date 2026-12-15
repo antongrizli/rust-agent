@@ -49,3 +49,28 @@ class PairChecks(unittest.TestCase):
         spans[2]["trace_id"] = spans[7]["trace_id"]
         with self.assertRaises(AssertionError):
             check_pair.verify_async(spans)
+
+    @patch.object(check_pair, "WORKERS", 1)
+    def test_retry_rejects_late_reply_attached_to_successful_attempt(self):
+        spans = []
+        for key in range(2):
+            local, remote = ("A", "B") if key == 0 else ("B", "A")
+
+            def add(service, kind, path, number, parent, status, duration):
+                spans.append({
+                    "service.name": service, "kind": kind, "name": "GET",
+                    "trace_id": f"{key + 1:032x}", "span_id": f"{number:016x}",
+                    "parent_span_id": f"{parent:016x}" if parent else None,
+                    "start_unix_ns": 10, "duration_ns": duration,
+                    "attributes": {"url.path": path, "http.response.status_code": status},
+                })
+
+            add(local, "SERVER", f"/retry/{key}", 1, None, 200, 4)
+            for leg, status, duration in [(2, 504, 3), (3, 503, 1), (4, 200, 2)]:
+                path = f"/hop/{key}/{leg}"
+                add(local, "CLIENT", path, leg, 1, status, duration)
+                add(remote, "SERVER", path, leg + 3, leg, status, duration)
+        check_pair.verify_retry(spans[::-1])
+        spans[2]["parent_span_id"] = spans[5]["span_id"]
+        with self.assertRaises(AssertionError):
+            check_pair.verify_retry(spans)

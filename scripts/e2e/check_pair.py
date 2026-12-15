@@ -53,13 +53,13 @@ def packets():
             target.write(struct.pack("!BcH", fd, direction.encode(), len(data)) + data)
 
 
-def traffic(worker):
+def traffic(worker, route="start"):
     side = worker % 2
     conn = http.client.HTTPConnection("127.0.0.1", 19000 + side, timeout=5)
     try:
-        for i in range(ROUNDS):
+        for i in range(ROUNDS if route == "start" else 2):
             key = i * WORKERS + worker
-            conn.request("GET", f"/start/{key}")
+            conn.request("GET", f"/{route}/{key}")
             response = conn.getresponse()
             assert response.status == 200 and response.read() == str(key).encode()
     finally:
@@ -88,7 +88,7 @@ def run(label, origin=None):
             assert proc.stdout.readline().strip() == b"ready"
         if origin is None:
             with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-                list(pool.map(traffic, range(WORKERS)))
+                list(pool.map(lambda i: traffic(i, "retry" if label == "retry" else "start"), range(WORKERS)))
         else:
             conn = http.client.HTTPConnection("127.0.0.1", 19000 + origin, timeout=5)
             conn.request("GET", "/matrix", headers={"traceparent": f"00-{TRACE}-aaaaaaaaaaaaaaaa-01"})
@@ -154,6 +154,32 @@ def verify_async(spans):
         reversed_pairs += ends[1] < ends[0]
     assert reversed_pairs > 0
     print("ASYNC_OK", count, "traces,", reversed_pairs, "second branches finished first")
+
+
+def verify_retry(spans):
+    verify_ids(spans)
+    index = {(s["service.name"], s["kind"], path(s)): s for s in spans}
+    count = WORKERS * 2
+    assert len(index) == len(spans) == count * 7
+    assert len({s["trace_id"] for s in spans}) == count
+    for key in range(count):
+        local = "AB"[key % 2]
+        remote = "BA"[key % 2]
+        root = index[local, "SERVER", f"/retry/{key}"]
+        assert not root.get("parent_span_id")
+        assert root["attributes"]["http.response.status_code"] == 200
+        ends = []
+        for leg, status in [(3, 503), (4, 200), (2, 504)]:
+            url = f"/hop/{key}/{leg}"
+            client = index[local, "CLIENT", url]
+            server = index[remote, "SERVER", url]
+            link(client, root)
+            link(server, client)
+            for span in (client, server):
+                assert span["attributes"]["http.response.status_code"] == status
+            ends.append(client["start_unix_ns"] + client["duration_ns"])
+        assert ends[0] < ends[1] < ends[2], (key, ends)
+    print("RETRY_OK", count, "timeouts, cancelled waiters and late responses")
 
 
 def verify_matrix(spans, origin):
@@ -237,6 +263,8 @@ def secure(label, sender, receiver, protocol):
         if role == "server":
             assert proc.stdout.readline().strip() == b"ready"
     assert [job.wait(timeout=10) for job in reversed(jobs)] == [0, 0]
+    cipher = "AES-128-GCM" if os.environ.get("PAIR_AES_GCM") == "1" else "ChaCha20-Poly1305"
+    print(label, "TRANSPORT_OK", cipher, len(expected), "connections")
     spans = []
     for name in (sender, receiver):
         base = OUT / (label + name)
@@ -244,7 +272,8 @@ def secure(label, sender, receiver, protocol):
         assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
         with base.with_suffix(".jsonl").open() as stream:
             records = list(map(json.loads, stream))
-        assert Counter(s["trace_id"] for s in records) == Counter(expected.keys()), (name, records)
+        actual = Counter(s["trace_id"] for s in records)
+        assert actual == Counter(expected.keys()), (name, "expected", len(expected), "received", len(records))
         for span in records:
             url, status = expected[span["trace_id"]]
             assert span["service.name"] == name and path(span) == url
@@ -266,8 +295,17 @@ def secure(label, sender, receiver, protocol):
 if __name__ == "__main__":
     packets()
     verify_async(run("async"))
+    verify_retry(run("retry"))
     verify_matrix(run("forward", 0), 0)
     verify_matrix(run("reverse", 1), 1)
-    for protocol in ("h3", "https"):
-        secure(protocol + "-forward", "A", "B", protocol)
-        secure(protocol + "-reverse", "B", "A", protocol)
+    failures = []
+    for protocol in ("https", "h3"):
+        for direction, sender, receiver in [("forward", "A", "B"), ("reverse", "B", "A")]:
+            label = protocol + "-" + direction
+            try:
+                secure(label, sender, receiver, protocol)
+            except AssertionError as error:
+                print("SECURE_FAILED", label, error)
+                failures.append(label)
+    if failures:
+        raise SystemExit("Failed trace checks: " + ", ".join(failures))
