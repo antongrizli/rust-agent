@@ -39,6 +39,7 @@ pub struct SensorsConfig {
     pub quic: bool,
     pub grpc: bool,
     pub tokio_corr: String,
+    pub static_memfd: bool,
     pub tower_events: bool,
     pub metrics: bool,
     pub crash_flush: bool,
@@ -52,7 +53,7 @@ impl Default for SensorsConfig {
             http_server: true,
             http_client: true,
             traceparent_extract: true,
-            traceparent_inject: false,
+            traceparent_inject: true,
             tls_rustls: true,
             tls_openssl: true,
             http_plain: true,
@@ -69,6 +70,7 @@ impl Default for SensorsConfig {
             quic: true,
             grpc: true,
             tokio_corr: "auto".into(),
+            static_memfd: true,
             tower_events: true,
             metrics: true,
             crash_flush: true,
@@ -160,7 +162,6 @@ fn parse_mode(s: &str) -> Option<Mode> {
         "auto" => Some(Mode::Auto),
         "preload" => Some(Mode::Preload),
         "tower" => Some(Mode::Tower),
-        "ebpf" => Some(Mode::Ebpf),
         _ => None,
     }
 }
@@ -275,6 +276,7 @@ impl AgentConfig {
             {
                 self.sensors.tokio_corr = v.to_owned();
             }
+            if let Some(v) = s.get("static_memfd").and_then(Value::as_bool) { self.sensors.static_memfd = v; }
             if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
             if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
             if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }
@@ -376,6 +378,23 @@ impl AgentConfig {
         }
         if let Some(r) = get("OTEL_TRACES_SAMPLER_ARG").and_then(|s| s.parse::<f64>().ok()) {
             self.sampler.ratio = r.clamp(0.0, 1.0);
+        }
+        if let Some(m) = get("RUST_AGENT_MODE").and_then(|s| parse_mode(&s)) {
+            self.sensors.mode = m;
+        }
+        if let Some(tc) = get("RUST_AGENT_TOKIO_CORR")
+            && matches!(tc.as_str(), "auto" | "on" | "off")
+        {
+            self.sensors.tokio_corr = tc;
+        }
+        if let Some(v) = get("RUST_AGENT_INJECT_W3C") {
+            self.sensors.traceparent_inject = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        }
+        if let Some(v) = get("RUST_AGENT_STATIC_MEMFD") {
+            self.sensors.static_memfd = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        }
+        if get("RUST_AGENT_NO_STATIC_MEMFD").as_deref() == Some("1") {
+            self.sensors.static_memfd = false;
         }
     }
 

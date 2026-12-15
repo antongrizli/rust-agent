@@ -45,13 +45,26 @@ jobs:
             apk add --no-cache rust cargo gcc musl-dev linux-headers openssl openssl-dev python3 >/dev/null
             mkdir -p /tmp/agent/musl /tmp/work
 
-            # 1. C unit tests & musl sensors
+            # 1. C unit tests, musl sensors & freestanding static-sensor.bin
             gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /tmp/work/test_rings
             /tmp/work/test_rings
             gcc -O2 -Wall -shared -fPIC sensors/tls-preload/src/tls_preload.c -ldl -o /tmp/agent/musl/libtls_preload.so
             gcc -O2 -Wall -Wextra -Werror -shared -fPIC sensors/tokio-corr/src/tokio_corr.c -ldl -lpthread -o /tmp/agent/musl/libtokio_corr.so
             gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -lpthread -o /tmp/work/test_tokio_corr
             /tmp/work/test_tokio_corr
+            EXTRA=""
+            case "$(uname -m)" in aarch64) EXTRA="-mno-outline-atomics" ;; esac
+            gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib \
+              -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden $EXTRA \
+              -c sensors/static-sensor/src/entry.S -o /tmp/work/entry.o
+            gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib \
+              -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden $EXTRA \
+              -c sensors/static-sensor/src/static_sensor.c -o /tmp/work/static_sensor.o
+            ld -T sensors/static-sensor/sensor.ld --no-dynamic-linker -static -Bsymbolic \
+              /tmp/work/entry.o /tmp/work/static_sensor.o -o /tmp/work/static-sensor.elf
+            ! readelf -r /tmp/work/static-sensor.elf | grep -q "R_"
+            ! readelf -S /tmp/work/static-sensor.elf | grep -q " \.got"
+            objcopy -O binary /tmp/work/static-sensor.elf /tmp/agent/static-sensor.bin
 
             # 2. Static-musl CLI binaries (run on both glibc Linux and bare Alpine)
             TRIPLE=$(rustc -vV | sed -n "s/^host: //p")
@@ -114,19 +127,56 @@ jobs:
           }
           EOF
             gcc -O2 ssl_app.c -lssl -lcrypto -pthread -o ssl_app
-            /tmp/agent/rust-agent-run --mode auto --inject-w3c --tokio-corr on \
+            /tmp/agent/rust-agent-run --mode auto --tokio-corr on \
               --exporter jsonl --spans-out spans.jsonl --meta-out meta.json -- /tmp/work/ssl_app
             python3 - << "PY"
           import json
           meta = json.load(open("/tmp/work/meta.json"))
           assert meta["exit_code"] == 0 and meta["crash_spans"] == 0, meta
           assert meta["facts"]["libc"] == "musl", meta["facts"]
+          assert meta["sensors"]["traceparent_inject"] is True, meta["sensors"]
           assert "ld_preload_tls" in meta["strategies"], meta["strategies"]
           spans = [json.loads(l) for l in open("/tmp/work/spans.jsonl") if l.strip()]
           cli = [s for s in spans if s["kind"] == "CLIENT" and s["attributes"].get("url.path") == "/ci-musl"]
           srv = [s for s in spans if s["kind"] == "SERVER" and s["attributes"].get("url.path") == "/ci-musl"]
           assert len(cli) == 1 and len(srv) == 1, spans
           assert srv[0]["trace_id"] == cli[0]["trace_id"] and srv[0]["parent_span_id"] == cli[0]["span_id"]
-          print("Alpine musl CI verification passed:", meta["facts"]["libc"], meta["strategies"])
+          print("Alpine dynamic musl CI verification passed:", meta["facts"]["libc"], meta["strategies"])
+          PY
+
+            # 4. E2E test on static-PIE (+crt-static, no PT_INTERP) binary via static_memfd + negative opt-out test
+            cat > static_app.rs << "EOF"
+          use std::io::{Read, Write};
+          use std::net::{TcpListener, TcpStream};
+          use std::thread;
+          fn main() {
+              let l = TcpListener::bind("127.0.0.1:0").unwrap();
+              let addr = l.local_addr().unwrap();
+              let t = thread::spawn(move || {
+                  let (mut s, _) = l.accept().unwrap();
+                  let mut b = [0u8; 512]; let _ = s.read(&mut b);
+                  s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+              });
+              let mut c = TcpStream::connect(addr).unwrap();
+              c.write_all(b"GET /ci-static-memfd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+              let mut out = String::new(); c.read_to_string(&mut out).unwrap();
+              t.join().unwrap();
+          }
+          EOF
+            rustc -O -C target-feature=+crt-static static_app.rs -o static_app
+            /tmp/agent/rust-agent-run --mode auto --exporter jsonl --spans-out static.jsonl --meta-out static.meta -- /tmp/work/static_app
+            RUST_AGENT_NO_STATIC_MEMFD=1 /tmp/agent/rust-agent-run --mode auto --exporter jsonl --spans-out optout.jsonl --meta-out optout.meta -- /tmp/work/static_app
+            python3 - << "PY"
+          import json
+          m = json.load(open("/tmp/work/static.meta"))
+          assert m["exit_code"] == 0 and m["facts"]["libc"] == "static" and m["strategies"] == ["static_memfd"], m
+          spans = [json.loads(l) for l in open("/tmp/work/static.jsonl") if l.strip()]
+          cli = [s for s in spans if s["kind"] == "CLIENT" and s["attributes"].get("url.path") == "/ci-static-memfd"]
+          srv = [s for s in spans if s["kind"] == "SERVER" and s["attributes"].get("url.path") == "/ci-static-memfd"]
+          assert len(cli) == 1 and len(srv) == 1, spans
+          assert cli[0]["attributes"].get("server.address") == "127.0.0.1", cli[0]
+          opt = json.load(open("/tmp/work/optout.meta"))
+          assert opt["exit_code"] == 0 and opt["strategies"] == [], opt
+          print("Alpine static_memfd + opt-out CI verification passed!")
           PY
           '

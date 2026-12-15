@@ -20,8 +20,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    process::{Command, ExitCode, Stdio},
+    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -57,7 +57,7 @@ struct Opts {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
-         \x20      [--mode auto|preload|tower|ebpf] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
+         \x20      [--mode auto|preload|tower] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
          \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS]\n\
          \x20      [--sampler KIND] [--sampler-arg RATIO] [--inject-w3c] [--tokio-corr auto|on|off] -- <binary> [args...]"
     );
@@ -95,7 +95,7 @@ fn parse() -> Result<Opts, String> {
             "--spans-out" => cli_spans_out = Some(a.next().ok_or("missing --spans-out value")?),
             "--meta-out" => meta_out = Some(a.next().ok_or("missing --meta-out value")?),
             "--mode" => cli_mode = Some(match a.next().ok_or("missing --mode value")?.as_str() {
-                "auto" => Mode::Auto, "preload" => Mode::Preload, "tower" => Mode::Tower, "ebpf" => Mode::Ebpf,
+                "auto" => Mode::Auto, "preload" => Mode::Preload, "tower" => Mode::Tower,
                 v => return Err(format!("invalid --mode: {v}")),
             }),
             "--exporter" => cli_exporter = Some(match a.next().ok_or("missing --exporter value")?.as_str() {
@@ -174,36 +174,6 @@ fn now_ns() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
 }
 
-fn find_lib(name: &str) -> Option<PathBuf> {
-    for d in ["/usr/lib/aarch64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu",
-        "/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib"] {
-        let p = Path::new(d).join(name);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn in_path(tool: &str) -> bool {
-    env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d.join(tool).is_file()))
-}
-
-fn signal(sig: &str, pid: u32) {
-    let _ = Command::new("kill").arg(format!("-{sig}")).arg(pid.to_string()).status();
-}
-
-fn wait_stopped(pid: u32) -> bool {
-    for _ in 0..200 {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        if stat.rsplit_once(") ").is_some_and(|(_, s)| s.starts_with('T')) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    false
-}
-
 fn build_exporter(cfg: &AgentConfig) -> Result<Box<dyn SpanExporter>, String> {
     match cfg.exporter {
         ExporterKind::Jsonl => JsonlExporter::open(&cfg.jsonl_path)
@@ -238,84 +208,6 @@ fn build_metrics_exporter(cfg: &AgentConfig) -> Option<OtlpMetricsExporter> {
         exp = exp.with_ca_file(ca).ok()?;
     }
     Some(exp)
-}
-
-struct LiveProbe {
-    child: Child,
-    reader: thread::JoinHandle<(usize, Vec<String>)>,
-    native: bool,
-}
-
-fn spawn_live_probe(
-    mut child: Child,
-    ready_prefix: &'static str,
-    attach_delay_ms: u64,
-    native: bool,
-    decoder: Option<LiveDecoder>,
-    batcher: Arc<BatchProcessor>,
-) -> Option<LiveProbe> {
-    let out = child.stdout.take()?;
-    let ready = Arc::new(AtomicBool::new(false));
-    let r2 = ready.clone();
-    let reader = thread::spawn(move || {
-        let mut dec = decoder;
-        let mut raw_events = 0usize;
-        let mut tcp_lines = vec![];
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if line.starts_with(ready_prefix) {
-                r2.store(true, Ordering::SeqCst);
-            } else if !line.is_empty() {
-                raw_events += 1;
-                if let Some(d) = dec.as_mut() {
-                    for span in d.push_line(now_ns(), &line) {
-                        batcher.enqueue(span);
-                    }
-                } else {
-                    tcp_lines.push(line);
-                }
-            }
-        }
-        if let Some(mut d) = dec {
-            for span in d.finish() {
-                batcher.enqueue(span);
-            }
-        }
-        (raw_events, tcp_lines)
-    });
-    for _ in 0..600 {
-        if ready.load(Ordering::SeqCst) {
-            if attach_delay_ms > 0 {
-                thread::sleep(Duration::from_millis(attach_delay_ms));
-            }
-            return Some(LiveProbe { child, reader, native });
-        }
-        if child.try_wait().ok().flatten().is_some() {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    let _ = child.kill();
-    None
-}
-
-fn stop_live_probe(mut p: LiveProbe) -> (usize, Vec<String>) {
-    if p.native {
-        thread::sleep(Duration::from_millis(150));
-        signal("TERM", p.child.id());
-        let _ = p.child.wait();
-    } else {
-        thread::sleep(Duration::from_millis(400));
-        for sig in ["INT", "INT", "INT", "KILL"] {
-            signal(sig, p.child.id());
-            for _ in 0..120 {
-                if p.child.try_wait().ok().flatten().is_some() { break; }
-                thread::sleep(Duration::from_millis(25));
-            }
-            if p.child.try_wait().ok().flatten().is_some() { break; }
-        }
-        let _ = p.child.wait();
-    }
-    p.reader.join().unwrap_or((0, vec![]))
 }
 
 fn is_musl_interp(interp: Option<&str>) -> bool {
@@ -364,7 +256,7 @@ fn main() -> ExitCode {
         eprintln!("rust-agent-run: sensor-probe failed on {target}");
         return ExitCode::from(1);
     };
-    let (elf, host) = (&report["elf"], &report["host"]);
+    let elf = &report["elf"];
     let is_musl = is_musl_interp(elf["interp"].as_str());
     let preload_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_PRELOAD_LIB", "librust_agent_preload.so", is_musl);
     let openssl_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_OPENSSL_LIB", "libagent_openssl.so", is_musl);
@@ -374,23 +266,18 @@ fn main() -> ExitCode {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| tool("static-sensor.bin"));
-    let allow_static_memfd = env::var("RUST_AGENT_NO_STATIC_MEMFD").ok().as_deref() != Some("1");
     let needed = elf["dt_needed"].as_array().cloned().unwrap_or_default();
     let libssl_name = needed.iter().filter_map(Value::as_str).find(|n| n.starts_with("libssl")).map(str::to_owned);
     let marker = |m: &str| elf["markers"][m].as_bool().unwrap_or(false);
     let ring_offs = &elf["rustls_ring_offsets"];
-    let enc_off = ring_offs["aes_gcm_enc_kernel"].as_u64();
-    let dec_off = ring_offs["aes_gcm_dec_kernel"].as_u64();
-    let gmult_off = ring_offs["gcm_gmult_clmul"].as_u64();
-    let has_any_ring_sig = (enc_off.is_some() && dec_off.is_some())
+    let has_any_ring_sig = (ring_offs["aes_gcm_enc_kernel"].as_u64().is_some()
+            && ring_offs["aes_gcm_dec_kernel"].as_u64().is_some())
         || (ring_offs["chacha20_poly1305_seal"].as_u64().is_some()
             && ring_offs["chacha20_poly1305_open"].as_u64().is_some())
         || (ring_offs["aesni_gcm_encrypt"].as_u64().is_some()
             && ring_offs["aesni_gcm_decrypt"].as_u64().is_some())
         || (ring_offs["chacha20_poly1305_seal_sse41"].as_u64().is_some()
             && ring_offs["chacha20_poly1305_open_sse41"].as_u64().is_some());
-    let ring_bin = tool("ring-uprobe");
-    let ring_obj = tool("ring_uprobe.bpf.o");
     let facts = Facts {
         pt_interp: elf["has_pt_interp"].as_bool().unwrap_or(false),
         libc_io: (sensors.http_plain || sensors.metrics)
@@ -409,13 +296,10 @@ fn main() -> ExitCode {
         websocket: sensors.websocket && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         grpc: sensors.grpc && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
-        bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
         tls_preload_lib: tls_preload_lib.exists(),
-        static_sensor_blob: allow_static_memfd && static_sensor_bin.exists(),
+        static_sensor_blob: sensors.static_memfd && static_sensor_bin.exists(),
         tower_bin: tool("tower-events").exists(),
-        bpftrace: in_path("bpftrace"),
-        ring_uprobe: ring_bin.exists() && ring_obj.exists(),
     };
     let strategies = select(&facts, sensors.mode);
     let exporter = match build_exporter(&o.cfg) {
@@ -436,21 +320,13 @@ fn main() -> ExitCode {
     let tmp = env::temp_dir().join(format!("rust-agent-run-{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let has = |s: Strategy| strategies.contains(&s);
-    let ebpf = has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) || has(Strategy::EbpfTcp);
     let mut notes: Vec<String> = vec![];
 
     let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(usize, LiveDecoder)>)> = None;
     let mut memfd_parent_fds: Vec<i32> = vec![];
 
-    let mut cmd = if ebpf {
-        let mut c = Command::new("sh");
-        c.args(["-c", "kill -STOP $$; exec \"$@\"", "sh"]).args(&o.cmd);
-        c
-    } else {
-        let mut c = Command::new(&target);
-        c.args(&o.cmd[1..]);
-        c
-    };
+    let mut cmd = Command::new(&target);
+    cmd.args(&o.cmd[1..]);
     let mut preload_libs: Vec<String> = vec![];
     if has(Strategy::PreloadTls) {
         let fifo_path = tmp.join("tls.fifo");
@@ -780,7 +656,6 @@ fn main() -> ExitCode {
                 return ExitCode::from(127);
             }
         };
-        let pid = child.id();
 
         let mut tower = None;
         if has(Strategy::Tower) {
@@ -830,75 +705,6 @@ fn main() -> ExitCode {
             }
         });
 
-    // Attach eBPF probe (fallback for static-crt binaries without PT_INTERP).
-    let mut probe = None;
-    if ebpf {
-        if !wait_stopped(pid) {
-            notes.push("child_not_stopped_before_attach".into());
-        } else if has(Strategy::EbpfOpenssl) {
-            let lib = libssl_name.as_deref().and_then(find_lib);
-            let dec = LiveDecoder::new_auto(svc_name.clone(), "ebpf_ssl_uprobe".into(), false)
-                .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract);
-            match lib {
-                Some(l) if facts.ring_uprobe => {
-                    if let Ok(c) = Command::new(&ring_bin)
-                        .args(["--openssl"])
-                        .arg(&ring_obj)
-                        .arg(pid.to_string())
-                        .arg(l.display().to_string())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::inherit())
-                        .spawn()
-                    {
-                        probe = spawn_live_probe(c, "READY", 0, true, Some(dec), batcher.clone());
-                    }
-                }
-                Some(l) => {
-                    let text = include_str!("../bpf/ssl_http.bt")
-                        .replace("__PID__", &pid.to_string())
-                        .replace("__LIB__", &l.display().to_string());
-                    let path = tmp.join("probe.bt");
-                    let _ = fs::write(&path, text);
-                    if let Ok(c) = Command::new("bpftrace").args(["-B", "line"]).arg(&path)
-                        .env("BPFTRACE_STRLEN", "200").stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
-                    {
-                        probe = spawn_live_probe(c, "Attaching", 1000, false, Some(dec), batcher.clone());
-                    }
-                }
-                None => notes.push("libssl_not_found".into()),
-            }
-        } else if has(Strategy::EbpfRustls) {
-            if let (Some(e), Some(d), Some(g)) = (enc_off, dec_off, gmult_off) {
-                let dec = LiveDecoder::new_auto(svc_name.clone(), "ebpf_rustls_ring_uprobe".into(), true)
-                    .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract);
-                if let Ok(c) = Command::new(&ring_bin)
-                    .arg(&ring_obj)
-                    .arg(pid.to_string())
-                    .arg(&target)
-                    .arg(format!("{e:x}"))
-                    .arg(format!("{d:x}"))
-                    .arg(format!("{g:x}"))
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                {
-                    probe = spawn_live_probe(c, "READY", 0, true, Some(dec), batcher.clone());
-                }
-            }
-        } else {
-            let text = include_str!("../bpf/tcp_kprobe.bt").replace("__PID__", &pid.to_string());
-            let path = tmp.join("probe.bt");
-            let _ = fs::write(&path, text);
-            if let Ok(c) = Command::new("bpftrace").args(["-B", "line"]).arg(&path)
-                .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
-            {
-                probe = spawn_live_probe(c, "Attaching", 1000, false, None, batcher.clone());
-            }
-        }
-        if probe.is_none() { notes.push("ebpf_attach_failed".into()); }
-        signal("CONT", pid);
-    }
-
     let status = child.wait().ok();
     let exit_sig = status.and_then(|s| s.signal());
     let code = match (status.and_then(|s| s.code()), exit_sig) {
@@ -933,17 +739,6 @@ fn main() -> ExitCode {
             notes.push(format!("preload_tls_events={n}"));
         }
     }
-    let mut tcp = Value::Null;
-    if let Some(p) = probe {
-        let (raw_events, tcp_lines) = stop_live_probe(p);
-        if has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) {
-            let tag = if has(Strategy::EbpfRustls) { "rustls" } else { "ssl" };
-            notes.push(format!("{tag}_events={raw_events}"));
-        } else {
-            let n = |c: char| tcp_lines.iter().filter(|l| l.starts_with(c)).count();
-            tcp = json!({"connect": n('C'), "accept": n('A'), "close": n('X')});
-        }
-    }
     if let Some(mut t) = tower { let _ = t.wait(); }
     if let Some(r) = tower_reader { let _ = r.join(); }
 
@@ -968,7 +763,8 @@ fn main() -> ExitCode {
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
             "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "cql": sensors.cql, "websocket": sensors.websocket, "sqlite": sensors.sqlite, "quic": sensors.quic, "grpc": sensors.grpc,
-            "tokio_corr": if use_tokio_corr { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
+            "tokio_corr": if use_tokio_corr || has(Strategy::StaticMemfd) && sensors.tokio_corr != "off" { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
+            "static_memfd": sensors.static_memfd,
             "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush
         },
@@ -983,12 +779,11 @@ fn main() -> ExitCode {
         "facts": {"pt_interp": facts.pt_interp,
             "libc": if !facts.pt_interp { "static" } else if is_musl { "musl" } else { "glibc" },
             "libc_io": facts.libc_io, "libssl": facts.libssl,
-            "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers,
-            "bpf_ok": facts.bpf_ok, "bpftrace": facts.bpftrace, "ring_uprobe": facts.ring_uprobe},
-        "ebpf_spans": stats.exported, "spans_file_lines": total, "crash_spans": crash_spans,
+            "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers},
+        "spans_exported": stats.exported, "spans_file_lines": total, "crash_spans": crash_spans,
         "export_stats": {"enqueued": stats.enqueued, "exported": stats.exported,
             "dropped": stats.dropped, "batches": stats.batches, "errors": stats.errors},
-        "ebpf_tcp": tcp, "notes": notes, "limitations": limitations, "exit_code": code
+        "notes": notes, "limitations": limitations, "exit_code": code
     });
     match &o.meta_out {
         Some(p) => { let _ = fs::write(p, format!("{meta}\n")); }

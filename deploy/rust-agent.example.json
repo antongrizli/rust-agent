@@ -29,7 +29,7 @@
     "http_server": true,
     "http_client": true,
     "traceparent_extract": true,
-    "traceparent_inject": false,
+    "traceparent_inject": true,
     "tls_rustls": true,
     "tls_openssl": true,
     "http_plain": true,
@@ -46,6 +46,7 @@
     "quic": true,
     "grpc": true,
     "tokio_corr": "auto",
+    "static_memfd": true,
     "tower_events": true,
     "metrics": true,
     "crash_flush": true

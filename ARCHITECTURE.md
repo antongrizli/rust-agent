@@ -1,8 +1,6 @@
 # Архитектура автономного агента `rust-agent`
 
-Зафиксированная целевая модель: **внедрение через `LD_PRELOAD` при перезапуске
-приложения** (без live attach по PID, без пересборки приложения, без
-привилегий ядра в штатном режиме).
+Зафиксированная целевая модель: **непривилегированное zero-code внедрение при запуске приложения без eBPF** (`LD_PRELOAD` для динамических glibc/musl бинарников и `memfd_create` + `static-sensor.bin` для полностью статических бинарников в `FROM scratch` / `distroless`, без live attach по PID, без пересборки приложения, без `CAP_*`). Конфигурация задаётся через JSON-файл и переменные среды (`OTEL_*`, `RUST_AGENT_*`); активная W3C-инъекция включена по умолчанию.
 
 ## 1. Общая схема
 
@@ -11,12 +9,12 @@ flowchart LR
     Bin["Готовый бинарник Rust\n(release / LTO / stripped)"] --> Probe["sensor-probe\n(ELF + .rodata + сигнатуры)"]
     Probe --> Runner["rust-agent-run\n(автовыбор сенсоров)"]
 
-    Runner -->|"LD_PRELOAD (без привилегий)"| Preload["librust_agent_preload.so\n+ libtls_preload.so"]
+    Runner -->|"LD_PRELOAD (glibc / musl, без привилегий)"| Preload["librust_agent_preload.so\n+ libtls_preload.so\n+ libtokio_corr.so"]
     Runner -->|"stderr tee (если есть Tower)"| Tower["tower-events"]
-    Runner -.->|"fallback для static-crt\n(при наличии CAP_BPF)"| Ebpf["ring-uprobe (libbpf)"]
+    Runner -->|"memfd_create + execveat\n(static-crt / FROM scratch,\nбез привилегий и без eBPF)"| Static["static-sensor.bin\n(rustls + SECCOMP_RET_TRAP\n+ lazy Tokio Vtable)"]
 
     Preload -->|"HTTP/1.1, HTTP/2 + HPACK,\nTLS (OpenSSL / ring / aws-lc-rs)"| Live["LiveDecoder\n(потоковый разбор)"]
-    Ebpf --> Live
+    Static --> Live
     Live --> Batch["span-export\nBatchProcessor\n(очередь + батчи по размеру/таймеру)"]
     Tower --> Batch
 
@@ -39,7 +37,7 @@ flowchart LR
 | **`tower-events`** | Адаптер NDJSON-событий `tower_http::trace::on_response` (если приложение уже публикует события Tower) | [sensors/tower-events/README.md](sensors/tower-events/README.md) |
 | **`span-export`** | Универсальная библиотека непрерывной батчевой выгрузки и подключения SDK (`BatchProcessor`, `SpanExporter`, `OtlpHttpExporter`, `OneAgentExporter`, `JsonlExporter`, `MultiExporter`) | [core/span-export/README.md](core/span-export/README.md) |
 | **`rust-agent-run` (`agent-runner`)** | Единая точка запуска: вызывает `sensor-probe`, автоматически включает нужные сенсоры, потоково разбирает HTTP/1.1, HTTP/2 (HPACK), HTTP/3 (QPACK/QUIC), gRPC (`tonic` streaming + encoding/message), семантику AWS/GCP/Azure SDK, GenAI/LLM (`OpenAI`/`Anthropic`/`Gemini`/`Ollama`), GraphQL, ClickHouse, ES/OpenSearch, Qdrant, PostgreSQL (`sqlx`/`diesel`), Redis, MySQL, MongoDB `OP_MSG`, Scylla/CQL, Memcached, WebSockets, SQLite, DNS, NATS, Kafka (`rdkafka` + `GZIP`/`Snappy`/`LZ4`), RabbitMQ/AMQP, `server.address`/`port` (`PEER`) и аномалии рантайма (`tokio.long_poll`, `lock.contention`, `tokio.blocking_fsync`, `memory.large_alloc`, `rust.panic`), применяет OTel-сэмплинг и выгружает батчи через `span-export` | [core/agent-runner/README.md](core/agent-runner/README.md), [core/agent-runner/src/decoders/mod.rs](core/agent-runner/src/decoders/mod.rs), [core/agent-runner/src/sampler.rs](core/agent-runner/src/sampler.rs) |
-| **`ring-uprobe` (fallback)** | Нативный `libbpf`-помощник для полностью статических бинарников (`static-crt`, без `PT_INTERP`), где `LD_PRELOAD` не загружается | [experiments/rustls-uprobe/README.md](experiments/rustls-uprobe/README.md) |
+| **`static-sensor.bin`** | Freestanding PIC-сенсор (~9 КБ, без libc и без релокаций) для полностью статических ELF (`+crt-static`, без `PT_INTERP`, `FROM scratch --cap-drop=ALL --read-only`): инжектируется в RAM через `memfd_create` + `execveat`, ставит трамплины `rustls` (`ring`/`aws-lc-rs`), перехватывает сетевые syscall через `SECCOMP_RET_TRAP` (`SIGSYS` с фильтром по IP), передаёт `PEER`, инжектирует W3C и отложенно патчит Tokio `Vtable` + `RawWakerVTable` после `_dlstart_c` | [sensors/static-sensor/src/static_sensor.c](sensors/static-sensor/src/static_sensor.c), [core/agent-runner/src/memfd_inject.rs](core/agent-runner/src/memfd_inject.rs) |
 
 ## 3. Логика автовыбора сенсоров при перезапуске (`--mode auto`)
 
@@ -49,9 +47,9 @@ flowchart LR
    - **`ld_preload`** (`librust_agent_preload.so`, glibc) — TCP-метрики, открытый HTTP/1.1, TLS-метаданные.
    - **`ld_preload_tls`** (`libtls_preload.so`, без привилегий) — прямой HTTPS HTTP/1.1 и HTTP/2 для `OpenSSL`/`native-tls`, `rustls+ring` и `rustls+aws-lc-rs`, открытый HTTP/1.1 (автоматически при отсутствии `librust_agent_preload.so`), протоколы БД/брокеров и DNS, включая `stripped` и `LTO`.
    - **`tower_events`** — подключается параллельно на копию `stderr`, если в `.rodata` найден маркер `tower_http::trace::on_response`.
-3. Если бинарник статический (`+crt-static`, без `PT_INTERP`):
-   - При наличии `CAP_BPF` и `tracefs` используется fallback **`ebpf_rustls_ring`** (`ring-uprobe`) или **`ebpf_tcp`** (`kprobes`).
-   - При наличии событий Tower — **`tower_events`**.
+3. Если бинарник статический (`+crt-static`, без `PT_INTERP` — `FROM scratch` / `distroless`):
+   - **`static_memfd`** (`memfd_create` + `static-sensor.bin`, **без привилегий и без eBPF**): копирует ELF в RAM, добавляет `PT_LOAD` с PIC-сенсором, запускает через `execveat(..., AT_EMPTY_PATH)` — перехватывает HTTPS (`rustls`), открытые протоколы (HTTP, БД, брокеры) и Tokio-корреляцию (отключается через `sensors.static_memfd=false` или `RUST_AGENT_NO_STATIC_MEMFD=1`).
+   - При наличии событий Tower и отключённом `static_memfd` — **`tower_events`**.
 
 ## 4. Подтверждённая матрица возможностей (Docker Linux ARM64, без правок кода)
 
@@ -64,7 +62,7 @@ flowchart LR
 | Динамический Rust + `rustls` (`aws-lc-rs`, LTO+`stripped`, `silent`) | **не нужны** | ✅ | ✅ | ✅ | ✅ | ✅ OTLP / OneAgent / JSONL |
 | Динамический musl / Alpine Linux (`rustls+ring`, `OpenSSL 3`, `Tokio`/`Actix`/`smol`/`std`, `stripped`, `silent`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13 out-of-order) | ✅ (13/13 + `SERVER → DB/NATS`) | ✅ OTLP / OneAgent / JSONL |
 | Любой Rust с событиями `Tower TraceLayer` (`stripped`, `static-crt`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13) | ✅ (при полях W3C) | ✅ OTLP / OneAgent / JSONL |
-| Полностью статический `static-crt` + `rustls` (`silent`) | `CAP_BPF` (fallback) | — | ✅ (13/13) | ✅ (13/13) | ✅ (13/13) | ✅ OTLP / OneAgent / JSONL |
+| Полностью статический `static-crt` + `rustls` / Postgres / Redis (`FROM scratch --cap-drop=ALL --read-only`, `silent`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13) | ✅ (13/13 + `SERVER → DB`) | ✅ OTLP / OneAgent / JSONL |
 
 ## 5. Зафиксированные границы и ограничения
 

@@ -28,8 +28,9 @@ static uint64_t g_flags;
 static uint64_t g_sensor_lo;
 static uint64_t g_sensor_hi;
 
-/* Lock-free socket fd bitmap (zero-initialized in .bss). */
+/* Lock-free socket & peer fd bitmaps (zero-initialized in .bss). */
 static uint8_t fd_is_socket[MAX_FD_TRACK];
+static uint8_t fd_peer_sent[MAX_FD_TRACK];
 
 /* Direct-mapped per-TID state (avoids __thread TLS relocations in -nostdlib). */
 struct tid_dec_state {
@@ -493,6 +494,80 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     (void)sc3(S_SYS_write, g_out_fd, (int64_t)(uintptr_t)line, (int64_t)pos);
 }
 
+static void maybe_patch_w3c_inplace(uint8_t *buf, size_t len) {
+    if (!(g_flags & FLAG_INJECT_W3C) || !buf || len < 70 || !is_http1_request(buf, len))
+        return;
+    struct tid_ctx_state *ctx = my_ctx();
+    const char *tid = ctx->active ? ctx->trace_id : (ctx->disp_active ? ctx->disp_tid : NULL);
+    uint8_t fl = ctx->active ? ctx->flags : ctx->disp_flags;
+    if (!tid)
+        return;
+    const char hdr[] = "traceparent:";
+    const char hx[] = "0123456789abcdef";
+    size_t scan = len < 2048 ? len : 2048;
+    for (size_t i = 0; i + 66 <= scan; i++) {
+        int match = 1;
+        for (size_t j = 0; j < 12; j++) {
+            uint8_t c = buf[i + j];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (uint8_t)hdr[j]) { match = 0; break; }
+        }
+        if (!match) continue;
+        size_t v = i + 12;
+        while (v < scan && (buf[v] == ' ' || buf[v] == '\t')) v++;
+        if (v + 55 <= scan && buf[v] == '0' && buf[v + 1] == '0' && buf[v + 2] == '-' &&
+            buf[v + 35] == '-' && buf[v + 52] == '-') {
+            char child_sid[17];
+            fast_rand_hex(child_sid, 8);
+            s_memcpy(buf + v + 3, tid, 32);
+            s_memcpy(buf + v + 36, child_sid, 16);
+            buf[v + 53] = (uint8_t)hx[((fl & 1) >> 4) & 0xf];
+            buf[v + 54] = (uint8_t)hx[fl & 1];
+            return;
+        }
+    }
+}
+
+static void maybe_emit_peer(int fd) {
+    if (fd < 3 || fd >= MAX_FD_TRACK || fd == g_out_fd || fd_peer_sent[fd] || g_out_fd < 0)
+        return;
+    fd_peer_sent[fd] = 1;
+    uint8_t ss[128];
+    uint32_t slen = sizeof(ss);
+    if (sc3(S_SYS_getpeername, fd, (int64_t)(uintptr_t)ss, (int64_t)(uintptr_t)&slen) != 0)
+        return;
+    uint16_t family = (uint16_t)ss[0] | ((uint16_t)ss[1] << 8);
+    uint16_t port = ((uint16_t)ss[2] << 8) | (uint16_t)ss[3];
+    if (port == 0)
+        return;
+    char rec[96];
+    size_t pos = 0;
+    const char pfx[] = "PEER ";
+    s_memcpy(rec, pfx, 5);
+    pos = 5;
+    if (family == 2 /* AF_INET */ && slen >= 8) {
+        for (int i = 0; i < 4; i++) {
+            if (i > 0) rec[pos++] = '.';
+            pos += fmt_u64(rec + pos, ss[4 + i]);
+        }
+    } else if (family == 10 /* AF_INET6 */ && slen >= 24) {
+        const char hx[] = "0123456789abcdef";
+        for (int i = 0; i < 8; i++) {
+            if (i > 0) rec[pos++] = ':';
+            uint16_t w = ((uint16_t)ss[8 + i * 2] << 8) | (uint16_t)ss[8 + i * 2 + 1];
+            rec[pos++] = hx[(w >> 12) & 0xf];
+            rec[pos++] = hx[(w >> 8) & 0xf];
+            rec[pos++] = hx[(w >> 4) & 0xf];
+            rec[pos++] = hx[w & 0xf];
+        }
+    } else {
+        return;
+    }
+    rec[pos++] = ' ';
+    pos += fmt_u64(rec + pos, port);
+    emit_event('W', (const uint8_t *)rec, pos, (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)fd));
+}
+
 /* ---------- Layer 1: rustls (ring / aws-lc-rs) in-memory trampolines ---------- */
 
 static uint8_t tramp_pool[1024] __attribute__((aligned(64)));
@@ -513,8 +588,11 @@ static chacha_fn orig_cc_open;
 static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable) {
     size_t len = (size_t)(in_bits >> 3);
-    if (len > 0)
+    if (len > 0) {
+        if (in == out)
+            maybe_patch_w3c_inplace((uint8_t *)in, len);
         emit_event('W', in, len + 15, key);
+    }
     return orig_enc(in, in_bits, out, xi, ivec, key, htable);
 }
 
@@ -551,8 +629,11 @@ static void hook_gmult(uint64_t *xi, const void *htable) {
 
 static void hook_cc_seal(uint8_t *out, const uint8_t *in, size_t len,
                          const uint8_t *ad, size_t ad_len, void *data) {
-    if (len > 0)
+    if (len > 0) {
+        if (in == out)
+            maybe_patch_w3c_inplace((uint8_t *)in, len);
         emit_event('W', in, len, data);
+    }
     orig_cc_seal(out, in, len, ad, ad_len, data);
 }
 
@@ -627,8 +708,11 @@ static x86_chacha_fn orig_x86_cc_open;
 
 static size_t hook_x86_enc(const uint8_t *in, uint8_t *out, size_t len,
                            const void *key, uint8_t *ivec, uint64_t *xi, const void *htable) {
-    if (len > 0)
+    if (len > 0) {
+        if (in == out)
+            maybe_patch_w3c_inplace((uint8_t *)in, len);
         emit_event('W', in, len, key);
+    }
     return orig_x86_enc(in, out, len, key, ivec, xi, htable);
 }
 
@@ -642,8 +726,11 @@ static size_t hook_x86_dec(const uint8_t *in, uint8_t *out, size_t len,
 
 static void hook_x86_cc_seal(uint8_t *out, const uint8_t *in, size_t len,
                              const uint8_t *ad, size_t ad_len, void *data) {
-    if (len > 0)
+    if (len > 0) {
+        if (in == out)
+            maybe_patch_w3c_inplace((uint8_t *)in, len);
         emit_event('W', in, len, data);
+    }
     orig_x86_cc_seal(out, in, len, ad, ad_len, data);
 }
 
@@ -764,17 +851,21 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         if (a0 >= 0 && a0 < MAX_FD_TRACK && a0 != g_out_fd)
             fd_is_socket[a0] = 1;
     } else if (nr == S_SYS_close) {
-        if (a0 >= 0 && a0 < MAX_FD_TRACK)
+        if (a0 >= 0 && a0 < MAX_FD_TRACK) {
             fd_is_socket[a0] = 0;
+            fd_peer_sent[a0] = 0;
+        }
     } else if ((g_flags & FLAG_PLAIN_HTTP) && a0 >= 0 && a0 < MAX_FD_TRACK &&
                a0 != g_out_fd && fd_is_socket[a0]) {
         if ((nr == S_SYS_sendto || nr == S_SYS_write) && ret > 0 && a1) {
+            maybe_emit_peer((int)a0);
             emit_event('W', (const uint8_t *)(uintptr_t)a1, (size_t)ret,
                        (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)a0));
         } else if ((nr == S_SYS_recvfrom || nr == S_SYS_read) && ret > 0 && a1) {
             emit_event('R', (const uint8_t *)(uintptr_t)a1, (size_t)ret,
                        (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)a0));
         } else if (nr == S_SYS_writev && ret > 0 && a1) {
+            maybe_emit_peer((int)a0);
             emit_iovec('W', a0, (const struct s_iovec *)(uintptr_t)a1, a2, ret);
         } else if (nr == S_SYS_readv && ret > 0 && a1) {
             emit_iovec('R', a0, (const struct s_iovec *)(uintptr_t)a1, a2, ret);
