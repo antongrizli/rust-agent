@@ -59,6 +59,7 @@ static uint8_t amqp_fds[4096];
 static uint8_t mongodb_fds[4096];
 static uint8_t cql_fds[4096];
 static uint8_t ws_fds[4096];
+static uint8_t mc_fds[4096];
 static uint8_t pg_fds[4096];
 static uint8_t redis_fds[4096];
 static uint8_t http_hdr_fds[4096];
@@ -650,6 +651,16 @@ static int looks_like_cql_req(const uint8_t *buf, size_t len)
     return op == 0x01 || op == 0x05 || op == 0x07 || op == 0x09 || op == 0x0a || op == 0x0d || op == 0x0f;
 }
 
+static int looks_like_memcached_req(const uint8_t *buf, size_t len)
+{
+    if (len < 6)
+        return 0;
+    return (memcmp(buf, "get ", 4) == 0 || memcmp(buf, "gets ", 5) == 0 ||
+            memcmp(buf, "set ", 4) == 0 || memcmp(buf, "add ", 4) == 0 ||
+            memcmp(buf, "replace ", 8) == 0 || memcmp(buf, "delete ", 7) == 0 ||
+            memcmp(buf, "incr ", 5) == 0 || memcmp(buf, "decr ", 5) == 0);
+}
+
 static int looks_like_pg_v3(const uint8_t *buf, size_t len)
 {
     if (len < 5)
@@ -835,6 +846,10 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
         emit_event(dir, buf, len, plain_fd_key(fd));
         return;
     }
+    if (fd < 4096 && mc_fds[fd]) {
+        emit_event(dir, buf, len, plain_fd_key(fd));
+        return;
+    }
     int is_h2c = 0;
     if (enable_h2c && fd < 4096) {
         if (h2c_fds[fd]) {
@@ -916,6 +931,12 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             emit_event(dir, buf, len, plain_fd_key(fd));
             return;
         }
+    }
+    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis &&
+        dir == 'W' && fd < 4096 && looks_like_memcached_req(buf, len) && is_tcp_socket(fd)) {
+        mc_fds[fd] = 1;
+        emit_event(dir, buf, len, plain_fd_key(fd));
+        return;
     }
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && len < 4)
         return;
@@ -1461,6 +1482,7 @@ int close(int fd)
         mongodb_fds[fd] = 0;
         cql_fds[fd] = 0;
         ws_fds[fd] = 0;
+        mc_fds[fd] = 0;
         kafka_fds[fd] = 0;
         pg_fds[fd] = 0;
         redis_fds[fd] = 0;

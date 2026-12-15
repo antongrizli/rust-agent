@@ -4,7 +4,7 @@ mod sampler;
 mod strategy;
 mod stream;
 
-pub(crate) use decoders::{amqp, cql, dns, http1, http2, http3, kafka, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
+pub(crate) use decoders::{amqp, cql, dns, http1, http2, http3, kafka, memcached, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
 
 use config::{AgentConfig, ExporterKind};
 use serde_json::{Value, json};
