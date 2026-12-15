@@ -6,6 +6,7 @@ version = 4
 name = "agent-runner"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "serde_json",
  "span-export",
 ]

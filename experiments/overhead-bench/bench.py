@@ -2,7 +2,7 @@
 import http.server, json, os, socketserver, subprocess, threading, time
 from pathlib import Path
 
-TOOLS = Path("/target/http-events/release")
+TOOLS = Path(os.environ.get("RUST_AGENT_BIN_DIR", "/target/http-events/release"))
 RUNNER = TOOLS / "rust-agent-run"
 APP = Path("/target/rrp/stripped")
 ENV = dict(os.environ, RUST_AGENT_BIN_DIR=str(TOOLS))
@@ -31,7 +31,7 @@ def find_app_pid():
 
 # Local OTLP collector accepting both /v1/traces and /v1/metrics.
 lock = threading.Lock()
-otlp_stats = {"trace_batches": 0, "spans": 0, "metric_batches": 0, "metrics": 0}
+otlp_stats = {"trace_batches": 0, "spans": 0, "server_spans": 0, "metric_batches": 0, "metrics": 0}
 
 
 class OtlpCollector(http.server.BaseHTTPRequestHandler):
@@ -41,9 +41,12 @@ class OtlpCollector(http.server.BaseHTTPRequestHandler):
         with lock:
             if self.path == "/v1/traces":
                 otlp_stats["trace_batches"] += 1
-                otlp_stats["spans"] += sum(
-                    len(ss["spans"]) for rs in body.get("resourceSpans", []) for ss in rs.get("scopeSpans", [])
-                )
+                for rs in body.get("resourceSpans", []):
+                    for ss in rs.get("scopeSpans", []):
+                        for span in ss["spans"]:
+                            otlp_stats["spans"] += 1
+                            if span["kind"] == 2:
+                                otlp_stats["server_spans"] += 1
             elif self.path == "/v1/metrics":
                 otlp_stats["metric_batches"] += 1
                 otlp_stats["metrics"] += sum(
@@ -107,7 +110,9 @@ def measure(mode):
         m = json.loads(meta_p.read_text())
         with lock:
             otlp_snap = dict(otlp_stats)
-        assert otlp_snap["spans"] == (ROUNDS + 1) * 13, otlp_snap
+        # Runtime anomalies are exported alongside the 533 SERVER spans.
+        assert otlp_snap["server_spans"] == (ROUNDS + 1) * 13, otlp_snap
+        assert otlp_snap["spans"] == m["export_stats"]["exported"], otlp_snap
         assert otlp_snap["metric_batches"] >= 1, otlp_snap
         assert m["export_stats"]["dropped"] == 0 and m["export_stats"]["errors"] == 0, m
         rec = dict(mode=mode, requests=ROUNDS * 13, total_wall_ms=round(total_ms, 1),

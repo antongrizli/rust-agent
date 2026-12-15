@@ -11,5 +11,6 @@ name = "rust-agent-run"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "0.2"
 serde_json = "1"
 span-export = { path = "../span-export" }

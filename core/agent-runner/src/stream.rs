@@ -31,16 +31,20 @@ struct Pending {
 }
 
 fn gen_id(rnd_seq: &mut u64, bytes: usize) -> String {
-    *rnd_seq = rnd_seq.wrapping_add(1);
-    let mut b = vec![0u8; bytes];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
-        .is_ok()
-        && b.iter().any(|x| *x != 0)
-    {
-        return b.iter().map(|x| format!("{x:02x}")).collect();
+    // All decoders request either an 8-byte span ID or a 16-byte trace ID.
+    let mut raw = [0u8; 16];
+    let id = &mut raw[..bytes];
+    if getrandom::getrandom(id).is_ok() && id.iter().any(|&b| b != 0) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut encoded = String::with_capacity(bytes * 2);
+        for &b in id.iter() {
+            encoded.push(HEX[(b >> 4) as usize] as char);
+            encoded.push(HEX[(b & 15) as usize] as char);
+        }
+        return encoded;
     }
-    format!("{:0w$x}", *rnd_seq | 1, w = bytes * 2)
+    *rnd_seq = rnd_seq.wrapping_add(1).max(1);
+    format!("{:0w$x}", *rnd_seq, w = bytes * 2)
 }
 
 fn grpc_status_name(code: u16) -> &'static str {
@@ -830,18 +834,7 @@ impl LiveDecoder {
             || self.http3_enabled
         {
             let mut rnd_seq = self.rnd_seq;
-            let mut next_id = |bytes: usize| -> String {
-                rnd_seq = rnd_seq.wrapping_add(1);
-                let mut b = vec![0u8; bytes];
-                if std::fs::File::open("/dev/urandom")
-                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
-                    .is_ok()
-                    && b.iter().any(|x| *x != 0)
-                {
-                    return b.iter().map(|x| format!("{x:02x}")).collect();
-                }
-                format!("{:0w$x}", rnd_seq | 1, w = bytes * 2)
-            };
+            let mut next_id = |bytes| gen_id(&mut rnd_seq, bytes);
             if self.postgres_enabled {
                 self.pg.process(&line, out, &mut next_id);
             }
@@ -924,7 +917,8 @@ impl LiveDecoder {
         out
     }
 
-    fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+    /// Append completed spans to a caller-owned buffer for reuse between events.
+    pub fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         if line.dir == 'R' {
             let body = line.payload.len().saturating_sub(15);
             if let Some(prev) = self.pending_r.remove(&line.conn) {
@@ -945,20 +939,26 @@ impl LiveDecoder {
                 self.pending_r.insert(line.conn.clone(), line);
             }
         } else {
-            let pending: Vec<_> = self.pending_r.drain().map(|(_, v)| v).collect();
-            for p in pending {
-                self.dispatch(p, out);
-            }
+            self.flush_pending_reads(out);
             self.dispatch(line, out);
         }
     }
 
+    fn flush_pending_reads(&mut self, out: &mut Vec<SpanRecord>) {
+        if self.pending_r.is_empty() {
+            return;
+        }
+        // Dispatch does not buffer reads. Keep the table capacity for the next burst.
+        let mut pending = std::mem::take(&mut self.pending_r);
+        for (_, line) in pending.drain() {
+            self.dispatch(line, out);
+        }
+        self.pending_r = pending;
+    }
+
     pub fn finish(&mut self) -> Vec<SpanRecord> {
         let mut out = vec![];
-        let pending: Vec<_> = self.pending_r.drain().map(|(_, v)| v).collect();
-        for p in pending {
-            self.dispatch(p, &mut out);
-        }
+        self.flush_pending_reads(&mut out);
         out
     }
 
@@ -975,10 +975,7 @@ impl LiveDecoder {
         }
         if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.mongodb_enabled || self.cql_enabled {
             let mut rnd_seq = self.rnd_seq;
-            let mut next_id = |bytes: usize| -> String {
-                rnd_seq = rnd_seq.wrapping_add(1);
-                format!("{:0w$x}", rnd_seq | 1, w = bytes * 2)
-            };
+            let mut next_id = |bytes| gen_id(&mut rnd_seq, bytes);
             if self.postgres_enabled {
                 self.pg.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
             }

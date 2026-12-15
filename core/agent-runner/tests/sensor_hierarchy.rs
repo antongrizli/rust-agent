@@ -48,7 +48,18 @@ fn assert_scenario(sc: fixtures::SensorScenario) {
 
 #[test]
 fn http1_server_and_client_w3c_hierarchy() {
-    assert_scenario(fixtures::scenario_http1(BASE_WALL_NS, "http1-svc"));
+    let sc = fixtures::scenario_http1(BASE_WALL_NS, "http1-svc");
+    for span in &sc.spans {
+        for (id, width) in [(&span.trace_id, 32), (&span.span_id, 16)] {
+            assert_eq!(id.len(), width);
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+            assert!(id.bytes().any(|b| b != b'0'));
+        }
+    }
+    assert_scenario(sc);
 }
 
 #[test]

@@ -344,87 +344,89 @@ pub fn scenario_http1(base_wall_ns: u128, service: &str) -> SensorScenario {
     let cli_sid = "1111111111110002";
     let srv_ctx = Some((tid.into(), srv_sid.into(), 1));
 
+    let mut push = |line| dec.push_parsed_into(line, &mut spans);
+
     // Split 24B peek incoming SERVER request
-    spans.extend(dec.push_parsed_line(line(
+    push(line(
         'R',
         10_000,
         base_wall_ns,
         "fd:10",
         b"POST /v1/orders HTTP".to_vec(),
         srv_ctx.clone(),
-    )));
-    spans.extend(dec.push_parsed_line(line(
+    ));
+    push(line(
         'R',
         11_000,
         base_wall_ns,
         "fd:10",
         b"/1.1\r\nHost: api.local\r\n\r\n".to_vec(),
         srv_ctx.clone(),
-    )));
+    ));
 
     // Outgoing HTTP/1.1 CLIENT with W3C traceparent
     let cli_req = format!(
         "GET /v1/inventory HTTP/1.1\r\nHost: inv.local\r\ntraceparent: 00-{tid}-{cli_sid}-01\r\n\r\n"
     );
-    spans.extend(dec.push_parsed_line(line(
+    push(line(
         'W',
         20_000,
         base_wall_ns,
         "fd:11",
         cli_req.clone().into_bytes(),
         srv_ctx.clone(),
-    )));
+    ));
     // Remote SERVER receiving that same traceparent
-    spans.extend(dec.push_parsed_line(line(
+    push(line(
         'R',
         22_000,
         base_wall_ns,
         "fd:12",
         cli_req.into_bytes(),
         None,
-    )));
-    spans.extend(dec.push_parsed_line(line(
+    ));
+    push(line(
         'W',
         30_000,
         base_wall_ns,
         "fd:12",
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         None,
-    )));
-    spans.extend(dec.push_parsed_line(line(
+    ));
+    push(line(
         'R',
         32_000,
         base_wall_ns,
         "fd:11",
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         None,
-    )));
-    spans.extend(dec.push_parsed_line(line(
+    ));
+    push(line(
         'W',
         40_000,
         base_wall_ns,
         "fd:10",
         b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         None,
-    )));
+    ));
 
     // Standalone top-level CLIENT entrypoint (e.g. CLI/cron job)
-    spans.extend(dec.push_parsed_line(line(
+    push(line(
         'W',
         50_000,
         base_wall_ns,
         "fd:13",
         b"GET /cron/ping HTTP/1.1\r\nHost: health.local\r\n\r\n".to_vec(),
         None,
-    )));
-    spans.extend(dec.push_parsed_line(line(
+    ));
+    push(line(
         'R',
         60_000,
         base_wall_ns,
         "fd:13",
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
         None,
-    )));
+    ));
     spans.extend(dec.finish());
 
     SensorScenario {

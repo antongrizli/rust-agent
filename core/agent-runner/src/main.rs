@@ -219,6 +219,23 @@ fn resolve_sensor_lib(bin_dir: &Path, env_var: &str, name: &str, is_musl: bool) 
     bin_dir.join(name)
 }
 
+#[derive(Default)]
+struct CaptureStats {
+    events: usize,
+    decoded: usize,
+    ring_dropped: u64,
+}
+
+impl CaptureStats {
+    fn read_counter(&mut self, line: &str) -> bool {
+        let Some(value) = line.strip_prefix("RING_DROPPED ") else { return false };
+        if let Ok(n) = value.parse::<u64>() {
+            self.ring_dropped = self.ring_dropped.max(n);
+        }
+        true
+    }
+}
+
 fn main() -> ExitCode {
     let o = match parse() {
         Ok(o) => o,
@@ -314,7 +331,7 @@ fn main() -> ExitCode {
     let has = |s: Strategy| strategies.contains(&s);
     let mut notes: Vec<String> = vec![];
 
-    let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(usize, LiveDecoder)>)> = None;
+    let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(CaptureStats, LiveDecoder)>)> = None;
     let mut memfd_parent_fds: Vec<i32> = vec![];
 
     let mut cmd = Command::new(&target);
@@ -331,6 +348,7 @@ fn main() -> ExitCode {
             preload_libs.push(tls_preload_lib.display().to_string());
             cmd.env("RUST_AGENT_TLS_EVENTS", &fifo_path);
             cmd.env("RUST_AGENT_BINARY_EVENTS", "1");
+            cmd.env("RUST_AGENT_RING_STATS", "1");
             if let Some(vaddrs) = elf["hook_vaddrs"].as_object()
                 && !vaddrs.is_empty()
             {
@@ -430,9 +448,10 @@ fn main() -> ExitCode {
                 .with_websocket(s_ws)
                 .with_sqlite(s_sq)
                 .with_http3(s_q);
-                let mut count = 0usize;
+                let mut capture = CaptureStats::default();
                 let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();
+                let mut spans = Vec::new();
                 let mut clock_anchor: Option<(u64, u128)> = None;
                 let mut map_wall_ns = |mono_ts: u64| -> u128 {
                     let (m0, w0) = *clock_anchor.get_or_insert_with(|| (mono_ts, now_ns()));
@@ -447,12 +466,12 @@ fn main() -> ExitCode {
                         Ok([]) | Err(_) => break,
                         Ok(buf) => buf[0],
                     };
-                    let spans = if first == 0x1e {
+                    if first == 0x1e {
                         match stream::read_tls1_frame(&mut r, 0) {
                             Ok(Some(mut parsed)) => {
                                 parsed.wall_ns = map_wall_ns(parsed.ts);
-                                count += 1;
-                                dec.push_parsed_line(parsed)
+                                capture.events += 1;
+                                dec.push_parsed_into(parsed, &mut spans);
                             }
                             _ => break,
                         }
@@ -465,15 +484,16 @@ fn main() -> ExitCode {
                                 if trimmed == "__RUST_AGENT_EOF__" {
                                     break;
                                 }
-                                if trimmed.is_empty() {
+                                if trimmed.is_empty() || capture.read_counter(trimmed) {
                                     continue;
                                 }
-                                count += 1;
-                                dec.push_line(now_ns(), trimmed)
+                                capture.events += 1;
+                                spans.extend(dec.push_line(now_ns(), trimmed));
                             }
                         }
-                    };
-                    for span in spans {
+                    }
+                    capture.decoded += spans.len();
+                    for span in spans.drain(..) {
                         if sampler.should_sample(&span) {
                             b_tls.enqueue(span);
                         } else {
@@ -481,7 +501,7 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                (count, dec)
+                (capture, dec)
             });
             tls_fifo = Some((Some(rw_wake), handle));
         } else {
@@ -563,7 +583,7 @@ fn main() -> ExitCode {
                             .with_nats(s_na).with_kafka(s_kf).with_rabbitmq(s_rmq)
                             .with_mongodb(s_mongo).with_cql(s_cql).with_websocket(s_ws)
                             .with_sqlite(s_sq).with_http3(s_q);
-                            let mut count = 0usize;
+                            let mut capture = CaptureStats::default();
                             let mut r = BufReader::with_capacity(65536, pipe_read);
                             let mut line = String::new();
                             loop {
@@ -574,13 +594,14 @@ fn main() -> ExitCode {
                                 }
                                 let trimmed = line.trim_end_matches(['\r', '\n']);
                                 if trimmed.is_empty() { continue; }
-                                count += 1;
+                                capture.events += 1;
                                 for span in dec.push_line(now_ns(), trimmed) {
+                                    capture.decoded += 1;
                                     if sampler.should_sample(&span) { b_tls.enqueue(span); }
                                     else { so_tls.fetch_add(1, Ordering::Relaxed); }
                                 }
                             }
-                            (count, dec)
+                            (capture, dec)
                         });
                         tls_fifo = Some((None, handle));
                         notes.push("static_memfd=active".into());
@@ -706,12 +727,14 @@ fn main() -> ExitCode {
     };
     let _ = tee.join();
     let mut crash_spans = 0usize;
+    let mut capture_stats = Value::Null;
     if let Some((wake_opt, h)) = tls_fifo {
+        let uses_fifo = wake_opt.is_some();
         if let Some(mut wake) = wake_opt {
             let _ = writeln!(wake, "__RUST_AGENT_EOF__");
             let _ = wake.flush();
         }
-        if let Ok((n, mut dec)) = h.join() {
+        if let Ok((capture, mut dec)) = h.join() {
             let fatal_sig = exit_sig.or_else(|| dec.crash_signal()).filter(|s| *s != 15 && *s != 2);
             let tail_spans = if let Some(sig) = fatal_sig {
                 let s = dec.drain_in_flight_on_crash(sig_name(sig));
@@ -721,6 +744,11 @@ fn main() -> ExitCode {
             } else {
                 dec.finish()
             };
+            capture_stats = json!({
+                "events_read": capture.events,
+                "spans_decoded": capture.decoded + tail_spans.len(),
+                "ring_dropped": uses_fifo.then_some(capture.ring_dropped),
+            });
             for span in tail_spans {
                 if sampler.should_sample(&span) {
                     batcher.enqueue(span);
@@ -728,7 +756,7 @@ fn main() -> ExitCode {
                     sampled_out.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            notes.push(format!("preload_tls_events={n}"));
+            notes.push(format!("preload_tls_events={}", capture.events));
         }
     }
     if let Some(mut t) = tower { let _ = t.wait(); }
@@ -773,6 +801,7 @@ fn main() -> ExitCode {
             "libc_io": facts.libc_io, "libssl": facts.libssl,
             "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers},
         "spans_exported": stats.exported, "spans_file_lines": total, "crash_spans": crash_spans,
+        "capture_stats": capture_stats,
         "export_stats": {"enqueued": stats.enqueued, "exported": stats.exported,
             "dropped": stats.dropped, "batches": stats.batches, "errors": stats.errors},
         "notes": notes, "limitations": limitations, "exit_code": code
@@ -789,6 +818,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_drop_snapshots_are_cumulative_and_never_counted_as_spans() {
+        let mut stats = CaptureStats::default();
+        for line in ["RING_DROPPED 12", "RING_DROPPED 12", "RING_DROPPED ", "RING_DROPPED 41"] {
+            assert!(stats.read_counter(line));
+        }
+        assert!(!stats.read_counter("CRASH 11"));
+        assert_eq!((stats.ring_dropped, stats.events, stats.decoded), (41, 0, 0));
+    }
 
     #[test]
     fn detects_musl_interpreter() {

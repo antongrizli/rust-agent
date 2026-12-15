@@ -1,6 +1,8 @@
 # Бенчмарк overhead и OTLP traces + metrics (520 HTTPS HTTP/2 запросов)
 
 ```sh
+# Подготовить stripped-приложение в Docker volume, если его там ещё нет
+sh experiments/rust-runtime-probe/run.sh
 sh build-release.sh
 sh experiments/overhead-bench/run.sh > experiments/overhead-bench/results.jsonl
 ```
@@ -8,7 +10,24 @@ sh experiments/overhead-bench/run.sh > experiments/overhead-bench/results.jsonl
 100% непривилегированный Docker Linux ARM64 (`--network none --read-only --tmpfs /tmp:exec`).
 Стенд: тихий `stripped` Axum/Hyper/h2/rustls (`/target/rrp/stripped`), 1 прогревочный
 раунд + 40 измерительных раундов по 13 параллельных HTTPS HTTP/2 запросов (520
-измерительных / 533 всего). Результаты — [results.jsonl](results.jsonl).
+измерительных / 533 всего). Скрипт загружает runner и сенсоры из `target/dist/rust-agent-linux-$arch`.
+Проверяется доставка ровно 533 спанов SERVER. Счётчик `otlp.spans` включает также
+аномалии рантайма и должен совпасть с `export_stats.exported`.
+
+## Диагностика потерь
+
+При запуске через `rust-agent-run --meta-out meta.json` в итоговой записи доступны:
+
+- `capture_stats.events_read` — сколько событий получил поток чтения сенсора.
+- `capture_stats.spans_decoded` — сколько спанов сформировал этот декодер до сэмплирования, включая завершение процесса.
+- `capture_stats.ring_dropped` — последнее полученное число событий, отброшенных кольцевыми буферами C-сенсора. При аварийном завершении последние изменения могут не дойти. Для статического пути значение равно `null`.
+- `export_stats.dropped` — сколько спанов отклонила очередь экспортёра для всех источников.
+
+У одного запроса может быть несколько событий. Числа отброшенных событий и спанов нельзя складывать. Если поток чтения не запускался или его статистика недоступна, `capture_stats` равен `null`.
+
+## Исторические результаты
+
+Исходный замер — [results.jsonl](results.jsonl).
 
 | Метрика | Baseline (без агента) | `rust-agent-run` (OTLP traces + metrics) | Разница |
 |---|---:|---:|---|

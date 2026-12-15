@@ -82,6 +82,47 @@ mod tests {
     }
 
     #[test]
+    fn otlp_preserves_types_escaping_order_and_error_context() {
+        let mut a = sample_span("SERVER", "/a\"\n", 503);
+        a.attributes.extend([
+            ("a".into(), json!(-42)),
+            ("b".into(), json!(u64::MAX)),
+            ("c".into(), json!(2.5)),
+            ("d".into(), json!(false)),
+            ("e".into(), json!(["é", "\\"])),
+            ("error.type".into(), json!("bad\nrequest")),
+            ("f".into(), json!(null)),
+        ]);
+        let mut other = sample_span("CLIENT", "/b", 200);
+        other.service_name = "alpha".into();
+        let extra = BTreeMap::from([("service.name".into(), "ignored".into()), ("env".into(), "dev".into())]);
+        let encoded = encode_otlp_json_with_resource(&[a, other, sample_span("CONSUMER", "/c", 200)], &extra);
+        let groups = encoded["resourceSpans"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["resource"]["attributes"][0]["value"]["stringValue"], "alpha");
+        let resource = &groups[1]["resource"]["attributes"];
+        assert_eq!(resource.as_array().unwrap().len(), 5);
+        assert_eq!(resource[4], json!({"key":"env","value":{"stringValue":"dev"}}));
+        let spans = &groups[1]["scopeSpans"][0]["spans"];
+        assert_eq!(spans[1]["kind"], 5);
+        assert!(spans[1].get("parentSpanId").is_none());
+        let first = &spans[0];
+        assert_eq!(first["parentSpanId"], "0000000000000001");
+        assert_eq!(first["name"], "GET /a\"\n");
+        assert_eq!(first["status"], json!({"code":2,"message":"bad\nrequest"}));
+        let attrs = first["attributes"].as_array().unwrap();
+        for (i, expected) in [
+            json!({"intValue":"-42"}), json!({"intValue":u64::MAX.to_string()}),
+            json!({"doubleValue":2.5}), json!({"boolValue":false}),
+            json!({"stringValue":json!(["é", "\\"]).to_string()}),
+            json!({"stringValue":"bad\nrequest"}), json!({"stringValue":"null"}),
+        ].iter().enumerate() {
+            assert_eq!(attrs[i]["value"], *expected);
+        }
+        assert_eq!(encode_otlp_json(&[]), json!({"resourceSpans":[]}));
+    }
+
+    #[test]
     fn otlp_http_exporter_sends_valid_v1_traces_payload() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

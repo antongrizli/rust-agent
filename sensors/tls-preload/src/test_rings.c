@@ -49,7 +49,14 @@ int main(void)
     atomic_store_explicit(&tls_ring_active, 1, memory_order_release);
 
     /* Leave lane 0 allocated & empty (regression check: inactive lane must not replay). */
-    assert(tls_claim_lane() != NULL);
+    struct tls_lane *lane = tls_claim_lane();
+    assert(lane != NULL);
+    /* Simulate a full lane. No stale payload may be replayed. */
+    atomic_store(&lane->head, TLS_RING_CAP);
+    assert(tls_enqueue_binary('R', 1, NULL, (const uint8_t *)"x", 1, 0, NULL, NULL, 0) == 1);
+    assert(atomic_load(&tls_ring_dropped) == 1);
+    atomic_store(&lane->head, 0);
+    assert(setenv("RUST_AGENT_RING_STATS", "1", 1) == 0);
 
     assert(pthread_barrier_init(&both_claimed, NULL, 2) == 0);
     struct worker_arg a1 = {1000, 3000, "msg1", "msg3"};
@@ -77,7 +84,9 @@ int main(void)
     close(pfd[0]);
 
     /* Parse all TLS1 frames and verify strict monotonic ts order and exact count == 4. */
-    size_t pos = 0;
+    const char prefix[] = "RING_DROPPED 1\n";
+    size_t pos = sizeof(prefix) - 1;
+    assert(total >= pos && memcmp(buf, prefix, pos) == 0);
     uint64_t seen_ts[8] = {0};
     int count = 0;
     while (pos + 32 <= total) {

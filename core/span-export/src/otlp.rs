@@ -1,37 +1,13 @@
 //! OpenTelemetry OTLP/HTTP JSON exporter (/v1/traces) with retry/backoff and zero HTTP crate bloat.
 use crate::{exporter::SpanExporter, model::SpanRecord};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
 
-fn otlp_any_value(v: &Value) -> Value {
-    match v {
-        Value::String(s) => json!({ "stringValue": s }),
-        Value::Bool(b) => json!({ "boolValue": b }),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                json!({ "intValue": i.to_string() })
-            } else if let Some(u) = n.as_u64() {
-                json!({ "intValue": u.to_string() })
-            } else {
-                json!({ "doubleValue": n.as_f64().unwrap_or(0.0) })
-            }
-        }
-        _ => json!({ "stringValue": v.to_string() }),
-    }
-}
-
-fn span_display_name(s: &SpanRecord) -> String {
-    if let Some(path) = s.attributes.get("url.path").and_then(|v| v.as_str()) {
-        if !s.name.contains(' ') {
-            return format!("{} {}", s.name, path);
-        }
-    }
-    s.name.clone()
-}
+mod traces;
 
 /// Encodes a batch of SpanRecords into a standard OTLP/HTTP JSON ExportTraceServiceRequest.
 pub fn encode_otlp_json(batch: &[SpanRecord]) -> Value {
@@ -43,70 +19,8 @@ pub fn encode_otlp_json_with_resource(
     batch: &[SpanRecord],
     extra_resource_attrs: &BTreeMap<String, String>,
 ) -> Value {
-    let mut by_service: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-    for s in batch {
-        let kind = match s.kind.as_str() {
-            "SERVER" => 2,
-            "CLIENT" => 3,
-            "PRODUCER" => 4,
-            "CONSUMER" => 5,
-            _ => 1,
-        };
-        let status_code = match s.status.as_str() {
-            "OK" => 1,
-            "ERROR" => 2,
-            _ => 0,
-        };
-        let attrs: Vec<Value> = s
-            .attributes
-            .iter()
-            .map(|(k, v)| json!({ "key": k, "value": otlp_any_value(v) }))
-            .collect();
-        let mut span = json!({
-            "traceId": s.trace_id,
-            "spanId": s.span_id,
-            "flags": s.trace_flags,
-            "name": span_display_name(s),
-            "kind": kind,
-            "startTimeUnixNano": s.start_unix_ns.to_string(),
-            "endTimeUnixNano": s.start_unix_ns.saturating_add(s.duration_ns.max(1)).to_string(),
-            "attributes": attrs,
-            "status": { "code": status_code }
-        });
-        if let Some(p) = &s.parent_span_id {
-            span["parentSpanId"] = json!(p);
-        }
-        if status_code == 2
-            && let Some(err) = s.attributes.get("error.type").and_then(|v| v.as_str())
-        {
-            span["status"]["message"] = json!(err);
-        }
-        by_service.entry(&s.service_name).or_default().push(span);
-    }
-    let resource_spans: Vec<Value> = by_service
-        .into_iter()
-        .map(|(svc, spans)| {
-            let mut res_attrs = vec![
-                json!({ "key": "service.name", "value": { "stringValue": svc } }),
-                json!({ "key": "telemetry.sdk.name", "value": { "stringValue": "rust-agent" } }),
-                json!({ "key": "telemetry.sdk.language", "value": { "stringValue": "rust" } }),
-                json!({ "key": "telemetry.sdk.version", "value": { "stringValue": "0.1.0" } }),
-            ];
-            for (k, v) in extra_resource_attrs {
-                if k != "service.name" {
-                    res_attrs.push(json!({ "key": k, "value": { "stringValue": v } }));
-                }
-            }
-            json!({
-                "resource": { "attributes": res_attrs },
-                "scopeSpans": [{
-                    "scope": { "name": "rust-agent", "version": "0.1.0" },
-                    "spans": spans
-                }]
-            })
-        })
-        .collect();
-    json!({ "resourceSpans": resource_spans })
+    serde_json::to_value(traces::request(batch, extra_resource_attrs))
+        .expect("OTLP request contains only JSON-compatible fields")
 }
 
 fn percent_decode(s: &str) -> String {
@@ -294,19 +208,24 @@ impl HttpTransport {
     }
 
     pub(crate) fn build_post(&self, body: &[u8], headers: &[(String, String)]) -> Vec<u8> {
-        let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            self.path,
-            self.host,
-            body.len()
-        );
-        for (k, v) in headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        let mut wire = req.into_bytes();
-        wire.extend_from_slice(body);
+        let mut wire = Vec::new();
+        self.build_post_into(body, headers, &mut wire);
         wire
+    }
+
+    fn build_post_into(&self, body: &[u8], headers: &[(String, String)], wire: &mut Vec<u8>) {
+        wire.clear();
+        wire.reserve(body.len() + 256);
+        write!(
+            wire,
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            self.path, self.host, body.len()
+        ).expect("writing to a Vec cannot fail");
+        for (k, v) in headers {
+            write!(wire, "{k}: {v}\r\n").expect("writing to a Vec cannot fail");
+        }
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(body);
     }
 
     fn exchange<S: Read + Write>(&self, stream: &mut S, wire: &[u8]) -> Result<u16, String> {
@@ -355,6 +274,8 @@ impl HttpTransport {
 }
 
 pub struct OtlpHttpExporter {
+    body: Vec<u8>,
+    wire: Vec<u8>,
     transport: HttpTransport,
     headers: Vec<(String, String)>,
     resource_attrs: BTreeMap<String, String>,
@@ -367,6 +288,8 @@ impl OtlpHttpExporter {
     pub fn from_endpoint(endpoint: &str, headers: Vec<(String, String)>) -> Result<Self, String> {
         let transport = HttpTransport::parse(endpoint, "/v1/traces", Duration::from_secs(3))?;
         Ok(Self {
+            body: Vec::new(),
+            wire: Vec::new(),
             transport,
             headers,
             resource_attrs: BTreeMap::new(),
@@ -416,13 +339,27 @@ impl SpanExporter for OtlpHttpExporter {
     }
 
     fn export_batch(&mut self, batch: &[SpanRecord]) -> Result<(), String> {
-        let body = serde_json::to_vec(&encode_otlp_json_with_resource(batch, &self.resource_attrs))
+        self.body.clear();
+        serde_json::to_writer(&mut self.body, &traces::request(batch, &self.resource_attrs))
             .map_err(|e| e.to_string())?;
-        let wire = self.transport.build_post(&body, &self.headers);
+        self.transport.build_post_into(&self.body, &self.headers, &mut self.wire);
+        let result = self.send_with_retries();
+        // A single oversized batch should not set the steady-state memory footprint.
+        for buf in [&mut self.body, &mut self.wire] {
+            buf.clear();
+            if buf.capacity() > 1024 * 1024 {
+                *buf = Vec::new();
+            }
+        }
+        result
+    }
+}
 
+impl OtlpHttpExporter {
+    fn send_with_retries(&self) -> Result<(), String> {
         let mut last_err = String::new();
         for attempt in 0..=self.max_retries {
-            match self.transport.send_once(&wire) {
+            match self.transport.send_once(&self.wire) {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     last_err = e;
@@ -440,6 +377,19 @@ impl SpanExporter for OtlpHttpExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusing_http_buffer_replaces_body_and_length() {
+        let transport = HttpTransport::parse("http://localhost:4318", "/v1/traces", Duration::from_secs(1)).unwrap();
+        let mut wire = Vec::new();
+        transport.build_post_into(b"longer previous batch", &[], &mut wire);
+        transport.build_post_into(b"{}", &[], &mut wire);
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert_eq!(text.matches("Content-Length:").count(), 1);
+        assert!(text.contains("Content-Length: 2\r\n"));
+        assert!(text.ends_with("\r\n\r\n{}"));
+        assert!(!text.contains("previous"));
+    }
 
     #[test]
     fn sanitizes_zero_duration_to_at_least_one_ns_for_jaeger_v2() {

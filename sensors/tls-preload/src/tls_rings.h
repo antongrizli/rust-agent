@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -188,6 +189,10 @@ static void *tls_flush_loop(void *unused)
         atomic_store(&tls_ring_stopping, 1);
         return NULL;
     }
+    /* Only the runner opts into mixed text/TLS1 frames. Keep formatting
+       off the application threads and send cumulative counts on changes. */
+    const int report_drops = getenv("RUST_AGENT_RING_STATS") != NULL;
+    unsigned long last_drops = 0;
     for (;;) {
         int done = atomic_load_explicit(&tls_ring_stopping, memory_order_acquire);
         unsigned heads[TLS_LANES] = {0};
@@ -212,6 +217,13 @@ static void *tls_flush_loop(void *unused)
         unsigned orig_n = active_n;
         unsigned total = 0;
         size_t used = 0;
+        if (report_drops) {
+            unsigned long drops = atomic_load_explicit(&tls_ring_dropped, memory_order_relaxed);
+            if (drops != last_drops) {
+                used = (size_t)snprintf((char *)batch, TLS_BATCH_SIZE, "RING_DROPPED %lu\n", drops);
+                last_drops = drops;
+            }
+        }
         /* K-way merge by monotonic timestamp across active lanes to preserve causal R->W order. */
         while (total < 256 && active_n > 0) {
             unsigned best_pos = 0;

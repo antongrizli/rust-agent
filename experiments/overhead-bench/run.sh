@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 . ./docker-platform.sh
 docker run --rm --platform "$platform" --network none --read-only --tmpfs /tmp:exec \
+    -v "$PWD/target/dist/rust-agent-linux-$arch:/agent:ro" -e RUST_AGENT_BIN_DIR=/agent \
     -v "${target_volume}":/target:ro -v "$PWD:/src:ro" -w /tmp "$image" sh -ec '
     umask 077
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
