@@ -129,10 +129,10 @@ __attribute__((unused)) static void clear_spawn_hint(word p) {
   uint32_t idx = hint_idx(p);
   if (__atomic_load_n(&spawn_hints[idx].key, __ATOMIC_RELAXED) != p)
     return;
-  pthread_mutex_lock(&hint_stripes[idx & 63]);
-  if (__atomic_load_n(&spawn_hints[idx].key, __ATOMIC_RELAXED) == p)
-    __atomic_store_n(&spawn_hints[idx].key, 0, __ATOMIC_RELEASE);
-  pthread_mutex_unlock(&hint_stripes[idx & 63]);
+  /* free never reads ctx. Only invalidate the matching key, even if a
+   * colliding allocation published its own context after the fast check. */
+  __atomic_compare_exchange_n(&spawn_hints[idx].key, &p, 0, 0,
+                              __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
 static struct entry *slot(word p) {
@@ -383,16 +383,25 @@ static void (*real_free)(void *);
 #endif
 static pthread_once_t alloc_once = PTHREAD_ONCE_INIT;
 
+static int alloc_ready;
+
 static void resolve_alloc(void) {
   real_align = dlsym(RTLD_NEXT, "posix_memalign");
 #ifdef __GLIBC__
   real_malloc = dlsym(RTLD_NEXT, "malloc");
   real_free = dlsym(RTLD_NEXT, "free");
 #endif
+  __atomic_store_n(&alloc_ready, 1, __ATOMIC_RELEASE);
+}
+
+/* Publish all allocator entry points together, including failed lookups. */
+static inline void ensure_alloc(void) {
+  if (__builtin_expect(!__atomic_load_n(&alloc_ready, __ATOMIC_ACQUIRE), 0))
+    pthread_once(&alloc_once, resolve_alloc);
 }
 
 int posix_memalign(void **out, size_t align, size_t size) {
-  pthread_once(&alloc_once, resolve_alloc);
+  ensure_alloc();
   if (!real_align)
     return ENOMEM;
   int rc = real_align(out, align, size);
@@ -411,7 +420,7 @@ int posix_memalign(void **out, size_t align, size_t size) {
 
 #if defined(__GLIBC__) && !defined(TOKIO_CORR_UNIT_TEST)
 void *malloc(size_t size) {
-  pthread_once(&alloc_once, resolve_alloc);
+  ensure_alloc();
   if (!real_malloc)
     return NULL;
   void *p = real_malloc(size);
@@ -428,7 +437,7 @@ void *malloc(size_t size) {
 void free(void *p) {
   if (!p)
     return;
-  pthread_once(&alloc_once, resolve_alloc);
+  ensure_alloc();
   if (__builtin_expect(active_mask != 0, 1))
     clear_spawn_hint((word)p);
   if (real_free)
@@ -572,7 +581,7 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
   struct task_ctx inh = {.valid = 0};
   if (active_mask && capture_active_ctx(&inh)) {
 #ifdef __GLIBC__
-    pthread_once(&alloc_once, resolve_alloc);
+    ensure_alloc();
     struct thread_tramp_arg *ta = real_malloc
         ? (struct thread_tramp_arg *)real_malloc(sizeof(*ta))
         : NULL;

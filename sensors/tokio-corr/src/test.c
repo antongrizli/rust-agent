@@ -119,7 +119,49 @@ static void *thread_child_a(void *arg) {
   return NULL;
 }
 
+/* Freeing an older allocation must not erase a colliding spawn hint.
+ * The barrier permits either ordering of free and publication. */
+static pthread_barrier_t hint_barrier;
+static const word first_key = 0x1000;
+
+static void *free_hint_worker(void *unused) {
+  (void)unused;
+  for (unsigned i = 0; i < 1000; i++) {
+    pthread_barrier_wait(&hint_barrier);
+    ensure_alloc();
+    clear_spawn_hint(first_key);
+    pthread_barrier_wait(&hint_barrier);
+  }
+  return NULL;
+}
+
+static void test_hint_collision(void) {
+  word second = first_key + 16;
+  while (hint_idx(first_key) != hint_idx(second))
+    second += 16;
+  struct task_ctx a = {.valid = 1, .flags = 1};
+  struct task_ctx b = {.valid = 1, .flags = 2};
+  struct task_ctx out = {0};
+  pthread_t worker;
+  assert(pthread_barrier_init(&hint_barrier, NULL, 2) == 0);
+  assert(pthread_create(&worker, NULL, free_hint_worker, NULL) == 0);
+  for (unsigned i = 0; i < 1000; i++) {
+    record_spawn_hint(first_key, &a);
+    pthread_barrier_wait(&hint_barrier);
+    ensure_alloc();
+    record_spawn_hint(second, &b);
+    pthread_barrier_wait(&hint_barrier);
+    assert(real_align != NULL);
+    assert(!take_spawn_hint(first_key, &out));
+    assert(take_spawn_hint(second, &out) && out.flags == b.flags);
+    assert(!take_spawn_hint(second, &out));
+  }
+  assert(pthread_join(worker, NULL) == 0);
+  assert(pthread_barrier_destroy(&hint_barrier) == 0);
+}
+
 int main(void) {
+  test_hint_collision();
   active_mask = 3;
   fake_task_a[2] = (word)fake_vtable;
   fake_task_b[2] = (word)fake_vtable;
