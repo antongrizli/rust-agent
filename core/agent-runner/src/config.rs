@@ -472,6 +472,21 @@ mod tests {
     }
 
     #[test]
+    fn deployment_example_accepts_high_load_buffer_override() {
+        let mut cfg = AgentConfig::default();
+        cfg.apply_json_str(
+            include_str!("../../../deploy/rust-agent.example.json"),
+            "deploy/rust-agent.example.json",
+        ).unwrap();
+        assert_eq!(cfg.exporter, ExporterKind::Otlp);
+        assert_eq!(cfg.otlp_buffer_bytes, 10 * 1024 * 1024);
+        cfg.apply_env(|key| (key == "RUST_AGENT_OTLP_BUFFER_BYTES").then(|| "16777216".into()));
+        assert_eq!(cfg.otlp_buffer_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.resolved_batch_size(), 256);
+        assert_eq!(cfg.max_queue_size, 2048);
+    }
+
+    #[test]
     fn otlp_batch_default_respects_explicit_limits_and_exporter_changes() {
         let mut cfg = AgentConfig::default();
         assert_eq!(cfg.resolved_batch_size(), 32);
