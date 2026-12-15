@@ -13,7 +13,7 @@
       "timeout_ms": 3000
     },
     "batch": {
-      "max_batch_size": 32,
+      "max_batch_size": 256,
       "flush_interval_ms": 200,
       "max_queue_size": 2048,
       "shutdown_timeout_ms": 2000

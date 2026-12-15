@@ -40,7 +40,10 @@ pub fn decode(s: &str) -> Vec<u8> {
 }
 
 fn parse_tid_ctx(tok: &str) -> Option<(String, String, u8)> {
-    let (_, raw) = tok.split_once('@')?;
+    parse_context(tok.split_once('@')?.1)
+}
+
+fn parse_context(raw: &str) -> Option<(String, String, u8)> {
     let mut parts = raw.split('-');
     let (tid, sid, fl) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -214,18 +217,19 @@ pub(crate) fn status(p: &[u8]) -> Option<u16> {
 }
 
 pub(crate) fn traceparent(p: &[u8]) -> Option<(String, String, u8)> {
-    let text = String::from_utf8_lossy(p).to_ascii_lowercase();
-    let v = text.split("traceparent:").nth(1)?.trim_start();
-    let v = v.get(..55)?;
-    let f: Vec<&str> = v.split('-').collect();
-    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if f.len() != 4 || f[0] != "00" || !hex(f[1], 32) || !hex(f[2], 16) || !hex(f[3], 2) {
-        return None;
+    // Scan bytes without allocating a lower-case copy of the entire payload.
+    let mut offset = 0;
+    for part in p.split_inclusive(|&b| b == b':') {
+        offset += part.len();
+        if part.len() < 12 || !part[part.len() - 12..].eq_ignore_ascii_case(b"traceparent:") {
+            continue;
+        }
+        let rest = &p[offset..];
+        let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+        let v = rest.get(start..start + 55)?;
+        return parse_context(std::str::from_utf8(v.strip_prefix(b"00-")?).ok()?);
     }
-    if f[1].bytes().all(|b| b == b'0') || f[2].bytes().all(|b| b == b'0') {
-        return None;
-    }
-    Some((f[1].into(), f[2].into(), u8::from_str_radix(f[3], 16).ok()?))
+    None
 }
 
 #[cfg(test)]
@@ -314,6 +318,22 @@ mod tests {
         assert_eq!(v["parent_span_id"], "0000000000000001");
         assert_eq!(v["attributes"]["url.path"], "/orders/1");
         assert!(!v.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn traceparent_handles_mixed_case_binary_body_and_truncation() {
+        let header = b"Host: api\r\nTrAcEpArEnT:\t00-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-BBBBBBBBBBBBBBBB-0F";
+        for n in 0..header.len() {
+            assert!(traceparent(&header[..n]).is_none());
+        }
+        let mut data = header.to_vec();
+        data.extend_from_slice(b"\r\n\r\n\xff");
+        assert_eq!(traceparent(&data), Some(("a".repeat(32), "b".repeat(16), 15)));
+        for invalid in [b'G', 0xff] {
+            let mut bad = header.to_vec();
+            *bad.last_mut().unwrap() = invalid;
+            assert!(traceparent(&bad).is_none());
+        }
     }
 
     #[test]

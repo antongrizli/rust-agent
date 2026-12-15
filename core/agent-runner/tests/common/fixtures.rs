@@ -364,9 +364,17 @@ pub fn scenario_http1(base_wall_ns: u128, service: &str) -> SensorScenario {
         srv_ctx.clone(),
     ));
 
+    push(line(
+        'W',
+        19_000,
+        base_wall_ns,
+        "fd:11",
+        b"PEER 10.0.0.8 8080".to_vec(),
+        None,
+    ));
     // Outgoing HTTP/1.1 CLIENT with W3C traceparent
     let cli_req = format!(
-        "GET /v1/inventory HTTP/1.1\r\nHost: inv.local\r\ntraceparent: 00-{tid}-{cli_sid}-01\r\n\r\n"
+        "GET /v1/inventory HTTP/1.1\r\nHost: inv.local\r\nTraceParent: 00-{tid}-{cli_sid}-01\r\n\r\n"
     );
     push(line(
         'W',

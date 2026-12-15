@@ -111,7 +111,7 @@ pub struct AgentConfig {
     pub exporter: ExporterKind,
     pub jsonl_path: String,
     pub otlp: OtlpSettings,
-    pub batch_size: usize,
+    pub batch_size: Option<usize>,
     pub flush_ms: u64,
     pub max_queue_size: usize,
     pub shutdown_ms: u64,
@@ -128,7 +128,7 @@ impl Default for AgentConfig {
             exporter: ExporterKind::Jsonl,
             jsonl_path: "rust-agent-spans.jsonl".into(),
             otlp: OtlpSettings::default(),
-            batch_size: 32,
+            batch_size: None,
             flush_ms: 200,
             max_queue_size: 2048,
             shutdown_ms: 2000,
@@ -167,6 +167,15 @@ fn parse_mode(s: &str) -> Option<Mode> {
 }
 
 impl AgentConfig {
+    // Resolve only after all config sources, including CLI exporter overrides.
+    pub fn resolved_batch_size(&self) -> usize {
+        self.batch_size.unwrap_or(match self.exporter {
+            ExporterKind::Otlp => 256,
+            ExporterKind::Jsonl | ExporterKind::OneAgent => 32,
+        })
+    }
+
+
     /// Auto-discovers config file path: explicit `--config` > `RUST_AGENT_CONFIG` > `./rust-agent.json` > `/etc/rust-agent/config.json`.
     pub fn discover_config_path(cli_path: Option<&Path>) -> Option<PathBuf> {
         if let Some(p) = cli_path {
@@ -242,7 +251,7 @@ impl AgentConfig {
                 }
             }
             if let Some(b) = exp.get("batch").and_then(Value::as_object) {
-                if let Some(v) = b.get("max_batch_size").and_then(Value::as_u64) { self.batch_size = v as usize; }
+                if let Some(v) = b.get("max_batch_size").and_then(Value::as_u64) { self.batch_size = Some(v as usize); }
                 if let Some(v) = b.get("flush_interval_ms").and_then(Value::as_u64) { self.flush_ms = v; }
                 if let Some(v) = b.get("max_queue_size").and_then(Value::as_u64) { self.max_queue_size = v as usize; }
                 if let Some(v) = b.get("shutdown_timeout_ms").and_then(Value::as_u64) { self.shutdown_ms = v; }
@@ -365,7 +374,7 @@ impl AgentConfig {
             self.otlp.timeout_ms = ms;
         }
         if let Some(n) = get("OTEL_BSP_MAX_EXPORT_BATCH_SIZE").and_then(|s| s.parse::<usize>().ok()) {
-            self.batch_size = n;
+            self.batch_size = Some(n);
         }
         if let Some(ms) = get("OTEL_BSP_SCHEDULE_DELAY").and_then(|s| s.parse::<u64>().ok()) {
             self.flush_ms = ms;
@@ -444,6 +453,20 @@ impl AgentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn otlp_batch_default_respects_explicit_limits_and_exporter_changes() {
+        let mut cfg = AgentConfig::default();
+        assert_eq!(cfg.resolved_batch_size(), 32);
+        cfg.exporter = ExporterKind::Otlp;
+        assert_eq!(cfg.resolved_batch_size(), 256);
+        cfg.exporter = ExporterKind::OneAgent;
+        assert_eq!(cfg.resolved_batch_size(), 32);
+        cfg.apply_json_str(r#"{"exporter":{"kind":"otlp","batch":{"max_batch_size":32}}}"#, "test").unwrap();
+        assert_eq!(cfg.resolved_batch_size(), 32);
+        cfg.apply_env(|k| (k == "OTEL_BSP_MAX_EXPORT_BATCH_SIZE").then(|| "64".into()));
+        assert_eq!(cfg.resolved_batch_size(), 64);
+    }
 
     #[test]
     fn json_config_and_otel_env_precedence_and_sensors() {

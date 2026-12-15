@@ -13,6 +13,7 @@ static inline ssize_t raw_write(int fd, const void *buf, size_t len)
 }
 
 #include "tls_rings.h"
+#include "peer_cache.h"
 
 struct worker_arg {
     uint64_t ts1;
@@ -37,8 +38,30 @@ static void *worker_fn(void *p)
     return NULL;
 }
 
+static void test_peer_identity(void)
+{
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int fd = pair[0];
+    assert(fd < 4096);
+    uint64_t cookie = peer_socket_cookie(fd);
+    assert(!peer_cache_hit(fd, 0));
+    peer_cache_store(fd, cookie);
+    if (cookie != 0) {
+        assert(peer_cache_hit(fd, peer_socket_cookie(fd)));
+        /* Replace the socket without invoking an interposed close. */
+        assert(dup2(pair[1], fd) == fd);
+        assert(!peer_cache_hit(fd, peer_socket_cookie(fd)));
+    }
+    peer_cache_store(fd, 0);
+    assert(!peer_cache_hit(fd, cookie));
+    close(fd);
+    close(pair[1]);
+}
+
 int main(void)
 {
+    test_peer_identity();
     int pfd[2];
     assert(pipe(pfd) == 0);
     out_fd = pfd[1];

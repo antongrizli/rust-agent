@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 const MAX_PENDING: usize = 4096;
 const MAX_CONNS: usize = 1024;
+// Match the fd range cached by tls-preload so live peers survive socket churn.
+const MAX_PEERS: usize = 4096;
 
 struct Pending {
     is_server: bool,
@@ -118,7 +120,7 @@ pub struct LiveDecoder {
     h1_by_conn: HashMap<(bool, String), Pending>,
     h1_fifo_srv: VecDeque<Pending>,
     h1_fifo_cli: VecDeque<Pending>,
-    h2_conns: HashMap<String, bool>,
+    h2_conns: HashSet<String>,
     h2_decoders: HashMap<(String, char), http2::Hpack>,
     h2_continuations: HashMap<(String, char, u32), Vec<u8>>,
     h2_pending: HashMap<(bool, u32), Pending>,
@@ -184,7 +186,7 @@ impl LiveDecoder {
             h1_by_conn: HashMap::new(),
             h1_fifo_srv: VecDeque::new(),
             h1_fifo_cli: VecDeque::new(),
-            h2_conns: HashMap::new(),
+            h2_conns: HashSet::new(),
             h2_decoders: HashMap::new(),
             h2_continuations: HashMap::new(),
             h2_pending: HashMap::new(),
@@ -417,18 +419,18 @@ impl LiveDecoder {
         let l = if l.dir == 'R' {
             if let Some(mut prev) = self.h1_partial_req.remove(&l.conn) {
                 prev.payload.extend_from_slice(&l.payload);
-                if http1::request(&prev.payload).is_none()
-                    && prev.payload.len() < 4096
+                if prev.payload.len() < 4096
                     && !prev.payload.contains(&b'\n')
+                    && http1::request(&prev.payload).is_none()
                 {
                     self.h1_partial_req.insert(l.conn.clone(), prev);
                     return;
                 }
                 merged_storage = prev;
                 &merged_storage
-            } else if http1::request(&l.payload).is_none()
-                && l.payload.len() <= 64
+            } else if l.payload.len() <= 64
                 && http1::is_request_prefix(&l.payload)
+                && http1::request(&l.payload).is_none()
             {
                 if self.h1_partial_req.len() >= MAX_CONNS {
                     self.h1_partial_req.clear();
@@ -548,7 +550,7 @@ impl LiveDecoder {
             };
             if let Some(p) = p {
                 let sp = self.build_span(p, l.ts, Some(code), None, None);
-                if !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
+                if self.emitted_sdk.is_empty() || !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
                     out.push(sp);
                 }
             }
@@ -556,17 +558,15 @@ impl LiveDecoder {
     }
 
     fn process_h2(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>) {
-        if self.h2_conns.len() >= MAX_CONNS {
-            self.h2_conns.clear();
-            self.h2_decoders.clear();
-        }
-        let is_h2 = self.h2_conns.entry(l.conn.clone()).or_insert(false);
-        if !*is_h2 {
-            if http2::looks_like_h2_record(&l.payload) {
-                *is_h2 = true;
-            } else {
+        if !self.h2_conns.contains(&l.conn) {
+            if !http2::looks_like_h2_record(&l.payload) {
                 return;
             }
+            if self.h2_conns.len() >= MAX_CONNS {
+                self.h2_conns.clear();
+                self.h2_decoders.clear();
+            }
+            self.h2_conns.insert(l.conn.clone());
         }
         let data_frames = http2::extract_data_frames(&l.payload);
         let frags = http2::extract_header_fragments(&l.payload);
@@ -795,7 +795,7 @@ impl LiveDecoder {
         }
         for (p, code, gcode) in completed {
             let sp = self.build_span(p, l.ts, code, gcode, None);
-            if !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
+            if self.emitted_sdk.is_empty() || !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
                 out.push(sp);
             }
         }
@@ -809,7 +809,7 @@ impl LiveDecoder {
             let text = String::from_utf8_lossy(rest);
             let mut parts = text.split_whitespace();
             if let (Some(addr), Some(port)) = (parts.next(), parts.next().and_then(|p| p.parse::<u16>().ok())) {
-                if self.peers.len() >= MAX_CONNS && !self.peers.contains_key(&line.conn) {
+                if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&line.conn) {
                     self.peers.clear();
                 }
                 self.peers.insert(line.conn, (addr.to_owned(), port));
@@ -1695,6 +1695,17 @@ mod tests {
             let child = spans.iter().find(|s| s.name == child_name).expect(child_name);
             assert_eq!(child.parent_span_id.as_deref(), Some(sid), "{child_name} must link to SERVER");
         }
+    }
+
+    #[test]
+    fn live_peer_survives_socket_churn_and_updates_on_fd_reuse() {
+        let mut dec = LiveDecoder::new_auto("svc".into(), "preload_plain".into(), false);
+        for fd in 3..4096 {
+            dec.push_line(90, &format!("W 90 1 0x10000{fd:04x} 18 PEER 10.0.1.5 6379"));
+        }
+        assert_eq!(dec.peers["0x100000003"].1, 6379);
+        dec.push_line(91, "W 91 1 0x100000003 18 PEER 10.0.1.6 8080");
+        assert_eq!(dec.peers["0x100000003"], ("10.0.1.6".to_owned(), 8080));
     }
 
     #[test]

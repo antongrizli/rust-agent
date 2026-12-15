@@ -132,7 +132,7 @@ fn parse() -> Result<Opts, String> {
     if let Some(v) = cli_exporter { cfg.exporter = v; }
     if let Some(v) = cli_otlp_ep { cfg.otlp.traces_endpoint = v; }
     if let Some(v) = cli_otlp_metrics_ep { cfg.otlp.metrics_endpoint = Some(v); }
-    if let Some(v) = cli_batch_size { cfg.batch_size = v; }
+    if let Some(v) = cli_batch_size { cfg.batch_size = Some(v); }
     if let Some(v) = cli_flush_ms { cfg.flush_ms = v; }
     if let Some(v) = cli_shutdown_ms { cfg.shutdown_ms = v; }
     if let Some(v) = cli_sampler { cfg.sampler.kind = v; }
@@ -318,7 +318,7 @@ fn main() -> ExitCode {
     let batcher = Arc::new(BatchProcessor::start(
         exporter,
         BatchConfig {
-            max_batch_size: o.cfg.batch_size,
+            max_batch_size: o.cfg.resolved_batch_size(),
             flush_interval: Duration::from_millis(o.cfg.flush_ms),
             max_queue_size: o.cfg.max_queue_size,
         },

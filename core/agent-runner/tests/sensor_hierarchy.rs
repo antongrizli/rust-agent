@@ -49,6 +49,13 @@ fn assert_scenario(sc: fixtures::SensorScenario) {
 #[test]
 fn http1_server_and_client_w3c_hierarchy() {
     let sc = fixtures::scenario_http1(BASE_WALL_NS, "http1-svc");
+    let client = sc
+        .spans
+        .iter()
+        .find(|s| s.kind == "CLIENT" && s.parent_span_id.is_some())
+        .unwrap();
+    assert_eq!(client.attributes["server.address"], "10.0.0.8");
+    assert_eq!(client.attributes["server.port"], 8080);
     for span in &sc.spans {
         for (id, width) in [(&span.trace_id, 32), (&span.span_id, 16)] {
             assert_eq!(id.len(), width);

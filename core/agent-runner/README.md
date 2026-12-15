@@ -17,6 +17,12 @@ rust-agent-run [--role server|client] [--service NAME] [--spans-out FILE] \
 инъекцию исходящего W3C `traceparent` на `SSL_write`/`SSL_write_ex`.
 Зафиксированная архитектура: [docs/architecture.md](../../ARCHITECTURE.md).
 
+По умолчанию runner отправляет до 256 спанов за один запрос OTLP и до 32
+за раз для JSONL и OneAgent. Интервал сброса составляет 200 мс.
+Явное значение `--batch-size` имеет приоритет над
+`OTEL_BSP_MAX_EXPORT_BATCH_SIZE` и `exporter.batch.max_batch_size` в JSON.
+Если коллектор ограничивает размер запроса, задайте меньший пакет.
+
 Рядом должны лежать `sensor-probe`, `tower-events`, `librust_agent_preload.so`,
 `libagent_openssl.so`, а для `rustls` — `ring-uprobe` и `ring_uprobe.bpf.o`
 (каталог из `RUST_AGENT_BIN_DIR`; библиотеки можно задать

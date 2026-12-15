@@ -29,6 +29,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "peer_cache.h"
+
 #define CAP 4096
 
 static int out_fd = -1;
@@ -64,7 +66,6 @@ static uint8_t mc_fds[4096];
 static uint8_t pg_fds[4096];
 static uint8_t redis_fds[4096];
 static uint8_t http_hdr_fds[4096];
-static uint8_t peer_reported_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
 struct agent_tls_ctx {
@@ -840,11 +841,10 @@ static inline const void *plain_fd_key(int fd)
     return (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)fd);
 }
 
-static void maybe_emit_peer(int fd)
+static void maybe_emit_peer(int fd, uint64_t cookie)
 {
-    if (fd < 3 || fd >= 4096 || peer_reported_fds[fd] || out_fd < 0)
+    if (fd < 3 || fd >= 4096 || out_fd < 0)
         return;
-    peer_reported_fds[fd] = 1;
     struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
     if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0)
@@ -868,8 +868,13 @@ static void maybe_emit_peer(int fd)
         return;
     char rec[128];
     int n = snprintf(rec, sizeof(rec), "PEER %s %u", ip, (unsigned)port);
-    if (n > 0)
+    if (n > 0) {
+        /* Retry on the next I/O if the ring was full during publication. */
+        unsigned long before = atomic_load_explicit(&tls_ring_dropped, memory_order_relaxed);
         emit_event('W', (const uint8_t *)rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1, plain_fd_key(fd));
+        if (before == atomic_load_explicit(&tls_ring_dropped, memory_order_relaxed))
+            peer_cache_store(fd, cookie);
+    }
 }
 
 static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
@@ -986,14 +991,17 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             http_hdr_fds[fd] = 1;
         else if (is_http_cont && memmem(buf, len, "\r\n\r\n", 4))
             http_hdr_fds[fd] = 0;
-        peer_reported_fds[fd] = 0;
     }
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && !is_nats && !is_http)
         return;
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && !is_tcp_socket(fd))
-        return;
-    if (fd < 4096 && !peer_reported_fds[fd] && is_tcp_socket(fd))
-        maybe_emit_peer(fd);
+    uint64_t cookie = fd < 4096 ? peer_socket_cookie(fd) : 0;
+    if (!cookie || !peer_cache_hit(fd, cookie)) {
+        int tcp = is_tcp_socket(fd);
+        if (!tcp && !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis)
+            return;
+        if (tcp && fd < 4096)
+            maybe_emit_peer(fd, cookie);
+    }
     emit_event(dir, buf, len, plain_fd_key(fd));
 }
 
@@ -1524,7 +1532,7 @@ int close(int fd)
         pg_fds[fd] = 0;
         redis_fds[fd] = 0;
         http_hdr_fds[fd] = 0;
-        peer_reported_fds[fd] = 0;
+        peer_cache_store(fd, 0);
     }
     return real_close ? real_close(fd) : -1;
 }
