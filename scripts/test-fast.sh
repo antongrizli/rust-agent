@@ -24,6 +24,7 @@ cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --qu
 
 echo "==> [4/5] Rust unit & 18-sensor hierarchy tests: core/agent-runner"
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet
+cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet --example sensor_cost
 '
 
 echo "==> [5/5] Python unit tests: scripts/e2e/verify_jaeger_v2.py"

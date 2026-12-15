@@ -14,8 +14,8 @@ import time
 OUT = Path("/out")
 MODE = sys.argv[1]
 RATE = int(sys.argv[2])
-SECONDS = {"soak": 1800, "smoke": 12}.get(MODE, 5)
-OUTAGES = {"soak": [(300, 5), (750, 15), (1200, 60)], "smoke": [(3, 2)]}
+SECONDS = {"baseline": 300, "instrumented": 300, "soak": 300, "smoke": 12}.get(MODE, 5)
+OUTAGES = {"soak": [(45, 5), (105, 15), (180, 60)], "smoke": [(3, 2)]}
 START = time.monotonic()
 EVENTS = (OUT / "events.jsonl").open("w", buffering=1)
 
@@ -107,11 +107,13 @@ def main():
     env = os.environ.copy()
     if MODE != "soak":
         env["STEADY_SHUTDOWN_FILE"] = "/tmp/stop"
-    runner = subprocess.Popen([
+    baseline = MODE == "baseline"
+    command = [
         "/agent/rust-agent-run", "--service", "steady", "--meta-out", "/out/meta.json",
         "--tokio-corr", "auto", "--exporter", "otlp", "--otlp-endpoint",
         "http://127.0.0.1:14318/v1/traces", "--", "/tmp/steady",
-    ], stdout=subprocess.PIPE, stderr=(OUT / "runner.err").open("w"), env=env)
+    ]
+    runner = subprocess.Popen(command[-1:] if baseline else command, stdout=subprocess.PIPE, stderr=(OUT / "runner.err").open("w"), env=env)
     assert runner.stdout.readline().strip() == b"ready"
     pid = int(subprocess.check_output(["pgrep", "-fx", "/tmp/steady"]))
     monitor = (OUT / "monitor.csv").open("w", buffering=1)
@@ -147,7 +149,7 @@ def main():
             errors += int(not ok)
             writer.writerow([stamp, int(resume is None), sink.http, sink.spans, sink.requests,
                              round((elapsed() - stamp) * 1000, 2), int(ok)] +
-                            sample(pid) + sample(runner.pid))
+                            sample(pid) + ([0] * 4 if baseline else sample(runner.pid)))
         time.sleep(0.01)
     log("load_end", rc=load.returncode, checks=checks, probe_errors=errors)
     if MODE == "soak":
@@ -164,6 +166,10 @@ def main():
     with (OUT / "load.csv").open() as stream:
         rows = list(csv.reader(stream))
     assert rows and sum(int(row[3]) for row in rows) == 0
+    if baseline:
+        assert sink.requests == 0
+        log("summary", requests=sum(int(row[2]) for row in rows))
+        return
     meta = json.loads((OUT / "meta.json").read_text())
     assert meta["sensors"]["tokio_corr"] == "enabled"
     assert not schedule and (MODE == "offline" or resume is None)

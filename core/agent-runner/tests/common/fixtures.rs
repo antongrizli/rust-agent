@@ -14,6 +14,17 @@ pub struct SensorScenario {
     pub spans: Vec<SpanRecord>,
 }
 
+// Record the exact wire inputs once, outside the measured replay loop.
+thread_local! {
+    static RECORDING: std::cell::RefCell<Option<Vec<Line>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn record_inputs(make: fn(u128, &str) -> SensorScenario) -> (SensorScenario, Vec<Line>) {
+    RECORDING.set(Some(Vec::new()));
+    let scenario = make(1_750_000_000_000_000_000, "replay");
+    (scenario, RECORDING.take().unwrap())
+}
+
 fn line(
     dir: char,
     ts: u64,
@@ -22,14 +33,20 @@ fn line(
     payload: Vec<u8>,
     parent_ctx: Option<(String, String, u8)>,
 ) -> Line {
-    Line {
+    let event = Line {
         dir,
         ts,
         conn: conn.to_owned(),
         payload,
         wall_ns: base_wall_ns + ts as u128,
         parent_ctx,
-    }
+    };
+    RECORDING.with_borrow_mut(|recording| {
+        if let Some(lines) = recording {
+            lines.push(event.clone());
+        }
+    });
+    event
 }
 
 fn h2_frame(ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
@@ -504,7 +521,7 @@ pub fn scenario_http1_pool(base_wall_ns: u128, service: &str) -> SensorScenario 
     }
 }
 
-pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario {
+pub fn grpc_correlator() -> Arc<Mutex<TokioCorrelator>> {
     let corr = Arc::new(Mutex::new(TokioCorrelator::default()));
     {
         let mut c = corr.lock().unwrap();
@@ -529,7 +546,11 @@ pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario 
             reason: String::new(),
         });
     }
+    corr
+}
 
+pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario {
+    let corr = grpc_correlator();
     let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false)
         .with_tokio_correlator(corr);
     let mut spans = Vec::new();

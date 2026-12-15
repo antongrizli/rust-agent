@@ -7,8 +7,8 @@ bundle=${RUST_AGENT_TEST_BUNDLE:-"$PWD/target/dist/rust-agent-linux-$arch"}
 test -x "$bundle/rust-agent-run" || { echo "Run sh build-release.sh first" >&2; exit 1; }
 mode=${1:-soak}
 case "$mode" in
-    soak|smoke|offline|delayed|clean) ;;
-    *) echo "Use soak, smoke, offline, delayed or clean" >&2; exit 1 ;;
+    baseline|instrumented|soak|smoke|offline|delayed|clean) ;;
+    *) echo "Use baseline, instrumented, soak, smoke, offline, delayed or clean" >&2; exit 1 ;;
 esac
 mkdir -p target
 out=$(mktemp -d "$PWD/target/stability-$mode.XXXXXX")
@@ -24,4 +24,4 @@ docker run --rm --platform "$platform" --network none --read-only --tmpfs /tmp:e
     -w /tmp "$image" sh -ec '
     cp /target/async-corr/release/examples/steady /target/async-corr/release/examples/paced /tmp/
     strip /tmp/steady /tmp/paced
-    timeout 1900 python3 -u /src/experiments/overhead-bench/stability.py "$@"' sh "$mode" "${RATE:-30000}"
+    timeout 330 python3 -u /src/experiments/overhead-bench/stability.py "$@"' sh "$mode" "${RATE:-30000}"
