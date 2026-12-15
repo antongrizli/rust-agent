@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn consumer_adopts_in_process_span_id_for_downstream_correlation() {
-        let mut dec = NatsDecoder::new("worker-svc".into(), "preload_plain_nats".into());
+        let dec = NatsDecoder::new("worker-svc".into(), "preload_plain_nats".into());
         let mut next_id = |n: usize| "9".repeat(n * 2);
         let mut spans = vec![];
         let tid = "4bf92f3577b34da6a3ce929d0e0e4736";

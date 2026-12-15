@@ -1590,12 +1590,51 @@ static __thread struct {
     int state;
 } tls_dec;
 
+/* Safe fixed-length in-place W3C traceparent update for rustls AEAD buffers (in == out).
+ * Preserves exact TLS record length and GCM/Poly1305 AAD (0 bytes added/removed). */
+static void maybe_patch_rustls_traceparent(uint8_t *buf, size_t len)
+{
+    if (!inject_w3c || !buf || len < 70 || !is_http1_request(buf, len))
+        return;
+    pthread_once(&tokio_bridge_once, resolve_tokio_bridge);
+    char tid[33], psid[17];
+    uint8_t fl = 1;
+    if (tls_ctx.active) {
+        memcpy(tid, tls_ctx.trace_id, 33);
+        fl = tls_ctx.flags;
+    } else if (tokio_resolve && tokio_resolve(tid, psid, &fl)) {
+        /* inherited from Tokio/thread/Rayon */
+    } else {
+        return;
+    }
+    size_t scan = len < 2048 ? len : 2048;
+    for (size_t i = 0; i + 66 <= scan; i++) {
+        if ((buf[i] != 't' && buf[i] != 'T') || strncasecmp((const char *)(buf + i), "traceparent:", 12) != 0)
+            continue;
+        size_t v = i + 12;
+        while (v < scan && (buf[v] == ' ' || buf[v] == '\t'))
+            v++;
+        if (v + 55 <= scan && buf[v] == '0' && buf[v + 1] == '0' && buf[v + 2] == '-' &&
+            buf[v + 35] == '-' && buf[v + 52] == '-') {
+            char child_sid[17];
+            fast_rand_hex(child_sid, 8);
+            char repl[56];
+            snprintf(repl, sizeof(repl), "00-%s-%s-%02x", tid, child_sid, (unsigned)(fl & 0x01));
+            memcpy(buf + v, repl, 55);
+            return;
+        }
+    }
+}
+
 static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
 {
     size_t len = (size_t)(in_bits >> 3);
-    if (len > 0)
+    if (len > 0) {
+        if (inject_w3c && in == out)
+            maybe_patch_rustls_traceparent((uint8_t *)in, len);
         emit_event('W', in, len + 15, key);
+    }
     return orig_enc(in, in_bits, out, xi, ivec, key, htable);
 }
 
