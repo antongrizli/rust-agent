@@ -70,12 +70,35 @@ static word *find_waker(word start, word end, word lo, word hi) {
 static void (*wake_val)(word *);
 static void (*wake_ref)(word *);
 
+static inline int wake_source_ctx(word target, struct task_ctx *out) {
+  if (current.task && current.task == target)
+    return 0;
+  if (current.task && current.ctx.valid == 1) {
+    *out = current.ctx;
+    return 1;
+  }
+  if (current.task && current.dispatched.valid == 1) {
+    *out = current.dispatched;
+    return 1;
+  }
+  if (rayon_ctx.valid == 1) {
+    *out = rayon_ctx;
+    return 1;
+  }
+  if (thread_ctx.valid == 1) {
+    *out = thread_ctx;
+    return 1;
+  }
+  return 0;
+}
+
 static void record_wake(word p) {
-  if (!current.task || current.task == p || current.ctx.valid != 1)
+  struct task_ctx src = {.valid = 0};
+  if (!wake_source_ctx(p, &src))
     return;
   pthread_mutex_lock(stripe(p));
   struct entry *e = slot(p);
-  /* Only propagate wake hint to a context-less driver task (e.g. tokio-postgres, Hyper pool). */
+  /* Only propagate wake hint to a context-less driver/receiver task (Hyper pool, mpsc/oneshot). */
   if (e->key == p && e->ctx.valid == 0) {
     word state = __atomic_load_n((word *)p, __ATOMIC_ACQUIRE);
     word excluded = state & 0x23;
@@ -89,7 +112,7 @@ static void record_wake(word p) {
       /* Conflict: multiple wakes before poll; clear to guarantee 0 wrong links. */
       e->source.valid = 2;
     } else {
-      e->source = current.ctx;
+      e->source = src;
     }
     e->notified = 1;
   }
@@ -97,14 +120,12 @@ static void record_wake(word p) {
 }
 
 static void wrapped_val(word *p) {
-  if (current.task && current.ctx.valid == 1)
-    record_wake((word)p);
+  record_wake((word)p);
   wake_val(p);
 }
 
 static void wrapped_ref(word *p) {
-  if (current.task && current.ctx.valid == 1)
-    record_wake((word)p);
+  record_wake((word)p);
   wake_ref(p);
 }
 

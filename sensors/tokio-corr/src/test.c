@@ -228,6 +228,24 @@ int main(void) {
     assert(__atomic_load_n(&metric_os_threads_active, __ATOMIC_RELAXED) == 0);
   }
 
+  /* 10. Cross-thread & multi-hop channel wake propagation (OS thread -> oneshot/mpsc -> Tokio task) */
+  {
+    word rx_task[4] = {0, 0, (word)vtable_b, 0};
+    struct task_ctx empty_rx = {.valid = 0};
+    put_task((word)rx_task, &empty_rx);
+    current.task = 0;
+    current.ctx.valid = 0;
+    thread_ctx = parent;
+    record_wake((word)rx_task);
+    thread_ctx.valid = 0;
+    struct frame rf = poll_frame((word)rx_task, &rf);
+    assert(rf.dispatched.valid == 1);
+    assert(strcmp(rf.dispatched.trace_id, "22222222222222222222222222222222") == 0);
+    assert(strcmp(rf.dispatched.span_id, "bbbbbbbbbbbbbbbb") == 0);
+    finish_poll((word)rx_task, &rf);
+    drop_task((word)rx_task);
+  }
+
   printf("tokio_corr unit tests: ok\n");
   return 0;
 }
