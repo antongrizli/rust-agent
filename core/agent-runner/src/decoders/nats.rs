@@ -74,9 +74,11 @@ impl NatsDecoder {
                     (None, None) => (next_id(16), next_id(8), None, 1),
                 }
             } else {
-                match wire_ctx {
-                    Some((t, s, f)) => (t, next_id(8), Some(s), f),
-                    None => (next_id(16), next_id(8), None, 1),
+                match (wire_ctx, &l.parent_ctx) {
+                    (Some((t, s, f)), Some((in_t, in_s, _))) if in_t == &t => (t, in_s.clone(), Some(s), f),
+                    (Some((t, s, f)), _) => (t, next_id(8), Some(s), f),
+                    (None, Some((in_t, in_s, in_f))) => (in_t.clone(), in_s.clone(), None, *in_f),
+                    (None, None) => (next_id(16), next_id(8), None, 1),
                 }
             };
 
@@ -187,5 +189,39 @@ mod tests {
 
         let serialized = serde_json::to_string(&spans).unwrap();
         assert!(!serialized.contains("SECRET_ORDER_PAYLOAD"));
+    }
+
+    #[test]
+    fn consumer_adopts_in_process_span_id_for_downstream_correlation() {
+        let mut dec = NatsDecoder::new("worker-svc".into(), "preload_plain_nats".into());
+        let mut next_id = |n: usize| "9".repeat(n * 2);
+        let mut spans = vec![];
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let pub_sid = "2222222222222222";
+        let bound_sid = "7777777777777777";
+        let hdr = format!("NATS/1.0\r\ntraceparent: 00-{tid}-{pub_sid}-01\r\n\r\n");
+        let body = b"ok";
+        let mut hmsg = format!("HMSG jobs.run 1 {} {}\r\n", hdr.len(), hdr.len() + body.len()).into_bytes();
+        hmsg.extend_from_slice(hdr.as_bytes());
+        hmsg.extend_from_slice(body);
+        hmsg.extend_from_slice(b"\r\n");
+
+        dec.process(
+            &Line {
+                dir: 'R',
+                ts: 100,
+                conn: "fd:5".into(),
+                payload: hmsg,
+                wall_ns: 100,
+                parent_ctx: Some((tid.into(), bound_sid.into(), 1)),
+            },
+            &mut spans,
+            &mut next_id,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, "CONSUMER");
+        assert_eq!(spans[0].trace_id, tid);
+        assert_eq!(spans[0].span_id, bound_sid);
+        assert_eq!(spans[0].parent_span_id.as_deref(), Some(pub_sid));
     }
 }

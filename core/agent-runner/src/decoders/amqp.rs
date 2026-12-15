@@ -158,9 +158,11 @@ impl AmqpDecoder {
                 (None, None) => (next_id(16), next_id(8), None, 1),
             }
         } else {
-            match wire_ctx {
-                Some((t, s, f)) => (t, next_id(8), Some(s), f),
-                None => (next_id(16), next_id(8), None, 1),
+            match (wire_ctx, &p.parent_ctx) {
+                (Some((t, s, f)), Some((in_t, in_s, _))) if in_t == &t => (t, in_s.clone(), Some(s), f),
+                (Some((t, s, f)), _) => (t, next_id(8), Some(s), f),
+                (None, Some((in_t, in_s, in_f))) => (in_t.clone(), in_s.clone(), None, *in_f),
+                (None, None) => (next_id(16), next_id(8), None, 1),
             }
         };
 

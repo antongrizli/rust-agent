@@ -283,9 +283,11 @@ impl KafkaDecoder {
                     i = i.saturating_add(6);
                 }
                 if let Some((topic, wire_ctx, body_size)) = parse_fetch_response_first_batch(frame, i, api_ver, flexible) {
-                    let (trace_id, span_id, parent_span_id, trace_flags) = match wire_ctx {
-                        Some((t, s, f)) => (t, next_id(8), Some(s), f),
-                        None => (next_id(16), next_id(8), None, 1),
+                    let (trace_id, span_id, parent_span_id, trace_flags) = match (wire_ctx, &l.parent_ctx) {
+                        (Some((t, s, f)), Some((in_t, in_s, _))) if in_t == &t => (t, in_s.clone(), Some(s), f),
+                        (Some((t, s, f)), _) => (t, next_id(8), Some(s), f),
+                        (None, Some((in_t, in_s, in_f))) => (in_t.clone(), in_s.clone(), None, *in_f),
+                        (None, None) => (next_id(16), next_id(8), None, 1),
                     };
                     let mut attributes = BTreeMap::new();
                     attributes.insert("messaging.system".into(), json!("kafka"));

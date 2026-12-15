@@ -254,6 +254,38 @@ static int parse_http1_traceparent(const uint8_t *buf, size_t len, char *tid_out
     return 0;
 }
 
+/* Scans binary or text broker frames (NATS HMSG, AMQP content-header, Kafka FetchResponse)
+ * for an embedded W3C traceparent value ("00-<32hex>-<16hex>-<2hex>") preceded by "traceparent". */
+static int find_broker_traceparent(const uint8_t *buf, size_t len, char *tid_out, uint8_t *flags_out)
+{
+    size_t scan = len < 2048 ? len : 2048;
+    if (scan < 66)
+        return 0;
+    for (size_t i = 0; i + 66 <= scan; i++) {
+        if ((buf[i] != 't' && buf[i] != 'T') || strncasecmp((const char *)(buf + i), "traceparent", 11) != 0)
+            continue;
+        size_t lim = i + 20;
+        if (lim + 55 > scan)
+            lim = scan - 55;
+        for (size_t v = i + 11; v <= lim; v++) {
+            if (buf[v] == '0' && buf[v + 1] == '0' && buf[v + 2] == '-' &&
+                buf[v + 35] == '-' && buf[v + 52] == '-' &&
+                is_hex_str(buf + v + 3, 32) && is_hex_str(buf + v + 36, 16) &&
+                is_hex_str(buf + v + 53, 2)) {
+                for (size_t k = 0; k < 32; k++) {
+                    uint8_t c = buf[v + 3 + k];
+                    tid_out[k] = (c >= 'A' && c <= 'F') ? (char)(c + 32) : (char)c;
+                }
+                tid_out[32] = '\0';
+                char fhex[3] = {(char)buf[v + 53], (char)buf[v + 54], '\0'};
+                *flags_out = (uint8_t)strtoul(fhex, NULL, 16);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int is_http1_request(const uint8_t *buf, size_t len);
 
 #include "tls_rings.h"
@@ -291,6 +323,16 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
             if (parse_http1_traceparent(buf, len, tid, &fl)) {
                 char sid[17];
                 memcpy(sid, tls_ctx.span_id, 17);
+                if (tokio_bind(tid, sid, fl)) {
+                    rust_agent_set_context(tid, sid, fl);
+                }
+            }
+        } else {
+            /* Incoming broker CONSUMER frame (NATS HMSG, RabbitMQ AMQP, Kafka Fetch) with W3C traceparent. */
+            char tid[33], sid[17];
+            uint8_t fl = 1;
+            if (find_broker_traceparent(buf, len, tid, &fl)) {
+                fast_rand_hex(sid, 8);
                 if (tokio_bind(tid, sid, fl)) {
                     rust_agent_set_context(tid, sid, fl);
                 }
