@@ -1,0 +1,134 @@
+mod common;
+
+use common::fixtures;
+use common::hierarchy::verify_hierarchy;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+const BASE_WALL_NS: u128 = 1_750_000_000_000_000_000;
+
+/// Every `pub mod <name>;` in `core/agent-runner/src/decoders/mod.rs` MUST be listed here
+/// and exercised by a trace-hierarchy test in this file.
+const COVERED_DECODERS: &[&str] = &[
+    "amqp",
+    "cql",
+    "dns",
+    "http1",
+    "http2",
+    "http3",
+    "kafka",
+    "kafka_codec",
+    "memcached",
+    "mongodb",
+    "mysql",
+    "nats",
+    "postgres",
+    "redis",
+    "runtime",
+    "semantic",
+    "sqlite",
+    "tokio_events",
+    "websocket",
+];
+
+fn assert_scenario(sc: fixtures::SensorScenario) {
+    if let Err(errs) = verify_hierarchy(&sc.spans, &sc.expected_trees, &sc.allowed_roots) {
+        panic!(
+            "scenario `{}` failed hierarchy verification:\n{errs:#?}\nemitted spans: {:#?}",
+            sc.name, sc.spans
+        );
+    }
+}
+
+#[test]
+fn http1_server_and_client_w3c_hierarchy() {
+    assert_scenario(fixtures::scenario_http1(BASE_WALL_NS, "http1-svc"));
+}
+
+#[test]
+fn http2_and_grpc_tonic_hierarchy() {
+    let sc = fixtures::scenario_http2_grpc(BASE_WALL_NS, "grpc-svc");
+    assert!(sc.spans.iter().any(|s| s.attributes.get("rpc.system") == Some(&serde_json::json!("grpc"))));
+    assert_scenario(sc);
+}
+
+#[test]
+fn http3_quic_hierarchy() {
+    let sc = fixtures::scenario_http3(BASE_WALL_NS, "http3-svc");
+    assert!(sc.spans.iter().any(|s| s.attributes.get("network.protocol.version") == Some(&serde_json::json!("3"))));
+    assert_scenario(sc);
+}
+
+#[test]
+fn kafka_producer_consumer_and_codecs_hierarchy() {
+    let sc = fixtures::scenario_kafka(BASE_WALL_NS, "kafka-svc");
+    assert!(sc.spans.iter().any(|s| s.kind == "PRODUCER" && s.name == "orders.events publish"));
+    assert!(sc.spans.iter().any(|s| s.kind == "CONSUMER" && s.name == "orders.events receive"));
+    assert_scenario(sc);
+}
+
+#[test]
+fn nats_and_amqp_messaging_hierarchy() {
+    assert_scenario(fixtures::scenario_nats_amqp(BASE_WALL_NS, "mq-svc"));
+}
+
+#[test]
+fn databases_and_caches_hierarchy() {
+    assert_scenario(fixtures::scenario_databases_and_caches(BASE_WALL_NS, "db-svc"));
+}
+
+#[test]
+fn dns_websocket_and_semantic_enrichment_hierarchy() {
+    let sc = fixtures::scenario_dns_ws_semantic(BASE_WALL_NS, "ai-svc");
+    assert!(sc.spans.iter().any(|s| s.attributes.get("gen_ai.system") == Some(&serde_json::json!("openai"))));
+    assert_scenario(sc);
+}
+
+#[test]
+fn runtime_anomalies_hierarchy() {
+    let sc = fixtures::scenario_runtime_anomalies(BASE_WALL_NS, "rt-svc");
+    for name in [
+        "tokio.long_poll",
+        "lock.contention",
+        "tokio.blocking_fsync",
+        "memory.large_alloc",
+        "rust.panic",
+    ] {
+        assert!(sc.spans.iter().any(|s| s.name == name), "missing runtime anomaly span {name}");
+    }
+    assert_scenario(sc);
+}
+
+#[test]
+fn crash_draining_preserves_hierarchy() {
+    let sc = fixtures::scenario_crash_draining(BASE_WALL_NS, "crash-svc");
+    assert!(sc.spans.iter().all(|s| s.status == "ERROR"));
+    assert_scenario(sc);
+}
+
+#[test]
+fn all_decoder_modules_are_covered_in_sensor_matrix() {
+    let mod_rs_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decoders/mod.rs");
+    let content = fs::read_to_string(&mod_rs_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", mod_rs_path.display()));
+
+    let mut actual_mods = BTreeSet::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pub mod ") {
+            if let Some(name) = rest.strip_suffix(';') {
+                actual_mods.insert(name.trim().to_owned());
+            }
+        }
+    }
+
+    let covered: BTreeSet<String> = COVERED_DECODERS.iter().map(|s| (*s).to_owned()).collect();
+    let missing: Vec<_> = actual_mods.difference(&covered).cloned().collect();
+    let stale: Vec<_> = covered.difference(&actual_mods).cloned().collect();
+
+    assert!(
+        missing.is_empty() && stale.is_empty(),
+        "Decoder coverage registry mismatch!\n  Missing from sensor_hierarchy.rs: {missing:?}\n  Stale entries in COVERED_DECODERS: {stale:?}\nEvery new decoder in src/decoders/mod.rs MUST be covered by a trace hierarchy test."
+    );
+}
