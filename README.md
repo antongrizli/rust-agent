@@ -33,6 +33,8 @@ cargo test --locked --manifest-path core/agent-runner/Cargo.toml
 sh build-release.sh
 ```
 
-Последняя команда запускает Docker, проверяет компоненты и создаёт
-`target/dist/rust-agent-linux-arm64.tar.gz`. Для x86-64 используйте
-`RUST_AGENT_ARCH=amd64 sh build-release.sh`.
+Последняя команда запускает Docker, проверяет компоненты под glibc и musl и создаёт
+единый dual-ABI архив `target/dist/rust-agent-linux-arm64.tar.gz` (статические musl CLI-бинарники
+`rust-agent-run`/`sensor-probe`/`tower-events`, glibc-сенсоры в корне и `musl/*.so` для Alpine Linux;
+`rust-agent-run` автоматически выбирает нужный ABI по `PT_INTERP` целевого приложения). Для x86-64
+используйте `RUST_AGENT_ARCH=amd64 sh build-release.sh`.

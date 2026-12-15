@@ -143,7 +143,7 @@ static struct entry *slot(word p) {
   return bucket;
 }
 
-static void put_task(word p, const struct task_ctx *ctx) {
+__attribute__((unused)) static void put_task(word p, const struct task_ctx *ctx) {
   pthread_mutex_lock(stripe(p));
   struct entry *e = slot(p);
   *e = (struct entry){.key = p, .ctx = *ctx};
@@ -196,7 +196,7 @@ static void record_blocking_fsync(int fd, uint64_t dur_ns) {
   }
 }
 
-static void record_large_alloc(size_t size) {
+__attribute__((unused)) static void record_large_alloc(size_t size) {
   if (large_alloc_threshold_bytes && size >= large_alloc_threshold_bytes) {
     char rec[64];
     int n = snprintf(rec, sizeof(rec), "ALOC %zu", size);
@@ -373,16 +373,22 @@ static void observed_poll(word *task) {
   apply_tls_ctx(&prev_tls);
 }
 
-/* Inherit active task context across tokio::spawn & tokio::task::spawn_blocking (glibc allocator). */
+/* Inherit active task context across tokio::spawn (posix_memalign align=128) & spawn_blocking.
+ * Note: musl supports wrapping posix_memalign via RTLD_NEXT, but does NOT support partial
+ * malloc/free wrapping (exporting malloc sets musl's malloc_replaced flag and makes RTLD_NEXT NULL). */
 static int (*real_align)(void **, size_t, size_t);
+#ifdef __GLIBC__
 static void *(*real_malloc)(size_t);
 static void (*real_free)(void *);
+#endif
 static pthread_once_t alloc_once = PTHREAD_ONCE_INIT;
 
 static void resolve_alloc(void) {
   real_align = dlsym(RTLD_NEXT, "posix_memalign");
+#ifdef __GLIBC__
   real_malloc = dlsym(RTLD_NEXT, "malloc");
   real_free = dlsym(RTLD_NEXT, "free");
+#endif
 }
 
 int posix_memalign(void **out, size_t align, size_t size) {
@@ -403,7 +409,7 @@ int posix_memalign(void **out, size_t align, size_t size) {
   return rc;
 }
 
-#ifndef TOKIO_CORR_UNIT_TEST
+#if defined(__GLIBC__) && !defined(TOKIO_CORR_UNIT_TEST)
 void *malloc(size_t size) {
   pthread_once(&alloc_once, resolve_alloc);
   if (!real_malloc)
@@ -428,6 +434,9 @@ void free(void *p) {
   if (real_free)
     real_free(p);
 }
+#endif /* __GLIBC__ && !TOKIO_CORR_UNIT_TEST */
+
+#ifndef TOKIO_CORR_UNIT_TEST
 
 typedef int (*pthread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 typedef int (*pthread_mutex_lock_fn)(pthread_mutex_t *);
@@ -562,17 +571,27 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
   __atomic_fetch_add(&metric_os_threads_created, 1, __ATOMIC_RELAXED);
   struct task_ctx inh = {.valid = 0};
   if (active_mask && capture_active_ctx(&inh)) {
+#ifdef __GLIBC__
     pthread_once(&alloc_once, resolve_alloc);
     struct thread_tramp_arg *ta = real_malloc
         ? (struct thread_tramp_arg *)real_malloc(sizeof(*ta))
         : NULL;
+#else
+    struct thread_tramp_arg *ta = (struct thread_tramp_arg *)malloc(sizeof(*ta));
+#endif
     if (ta) {
       ta->start_routine = start_routine;
       ta->arg = arg;
       ta->inherited = inh;
       int rc = real_pthread_create(thread, attr, thread_trampoline, ta);
-      if (rc != 0 && real_free)
-        real_free(ta);
+      if (rc != 0) {
+#ifdef __GLIBC__
+        if (real_free)
+          real_free(ta);
+#else
+        free(ta);
+#endif
+      }
       return rc;
     }
   }
@@ -692,8 +711,7 @@ static int format_runtime_metrics_json(char *buf, size_t cap) {
 static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   (void)size;
   (void)arg;
-  if (info->dlpi_name[0])
-    return 0;
+  /* First dl_iterate_phdr entry is always the main executable (dlpi_name is "" on glibc, argv[0] on musl). */
 #if (!defined(__aarch64__) && !defined(__x86_64__)) || !defined(__linux__)
   return 1;
 #endif

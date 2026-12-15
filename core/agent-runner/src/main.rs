@@ -315,6 +315,23 @@ fn stop_live_probe(mut p: LiveProbe) -> (usize, Vec<String>) {
     p.reader.join().unwrap_or((0, vec![]))
 }
 
+fn is_musl_interp(interp: Option<&str>) -> bool {
+    interp.is_some_and(|s| s.contains("ld-musl"))
+}
+
+fn resolve_sensor_lib(bin_dir: &Path, env_var: &str, name: &str, is_musl: bool) -> PathBuf {
+    if let Some(p) = env::var_os(env_var).filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if is_musl {
+        let musl_dir = bin_dir.join("musl");
+        if musl_dir.is_dir() {
+            return musl_dir.join(name);
+        }
+    }
+    bin_dir.join(name)
+}
+
 fn main() -> ExitCode {
     let o = match parse() {
         Ok(o) => o,
@@ -331,10 +348,6 @@ fn main() -> ExitCode {
     let bin_dir = env::var_os("RUST_AGENT_BIN_DIR").map(PathBuf::from)
         .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf)).unwrap_or_default();
     let tool = |n: &str| bin_dir.join(n);
-    let preload_lib = env::var_os("RUST_AGENT_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("librust_agent_preload.so"));
-    let openssl_lib = env::var_os("RUST_AGENT_OPENSSL_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libagent_openssl.so"));
-    let tls_preload_lib = env::var_os("RUST_AGENT_TLS_PRELOAD_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libtls_preload.so"));
-    let tokio_corr_lib = env::var_os("RUST_AGENT_TOKIO_CORR_LIB").map(PathBuf::from).unwrap_or_else(|| tool("libtokio_corr.so"));
 
     let target = o.cmd[0].clone();
 
@@ -349,6 +362,11 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
     let (elf, host) = (&report["elf"], &report["host"]);
+    let is_musl = is_musl_interp(elf["interp"].as_str());
+    let preload_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_PRELOAD_LIB", "librust_agent_preload.so", is_musl);
+    let openssl_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_OPENSSL_LIB", "libagent_openssl.so", is_musl);
+    let tls_preload_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_TLS_PRELOAD_LIB", "libtls_preload.so", is_musl);
+    let tokio_corr_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_TOKIO_CORR_LIB", "libtokio_corr.so", is_musl);
     let needed = elf["dt_needed"].as_array().cloned().unwrap_or_default();
     let libssl_name = needed.iter().filter_map(Value::as_str).find(|n| n.starts_with("libssl")).map(str::to_owned);
     let marker = |m: &str| elf["markers"][m].as_bool().unwrap_or(false);
@@ -597,10 +615,14 @@ fn main() -> ExitCode {
         && tokio_corr_lib.exists()
         && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio));
     let tls_owns_plain_http = has(Strategy::PreloadTls)
-        && (use_tokio_corr || env::var("RUST_AGENT_CAPTURE_PLAIN_HTTP").ok().as_deref() == Some("1"));
+        && (use_tokio_corr
+            || (!has(Strategy::Preload) && sensors.http_plain)
+            || env::var("RUST_AGENT_CAPTURE_PLAIN_HTTP").ok().as_deref() == Some("1"));
+    if tls_owns_plain_http {
+        cmd.env("RUST_AGENT_CAPTURE_PLAIN_HTTP", "1");
+    }
     if use_tokio_corr {
         preload_libs.push(tokio_corr_lib.display().to_string());
-        cmd.env("RUST_AGENT_CAPTURE_PLAIN_HTTP", "1");
         if sensors.metrics && o.cfg.otlp.metrics_endpoint.is_some() {
             cmd.env("RUST_AGENT_RUNTIME_METRICS_MS", "5000");
         }
@@ -829,7 +851,9 @@ fn main() -> ExitCode {
         },
         "strategies": strategies.iter().map(|s| s.name()).collect::<Vec<_>>(),
         "hook_sources": elf["hook_sources"],
-        "facts": {"pt_interp": facts.pt_interp, "libc_io": facts.libc_io, "libssl": facts.libssl,
+        "facts": {"pt_interp": facts.pt_interp,
+            "libc": if !facts.pt_interp { "static" } else if is_musl { "musl" } else { "glibc" },
+            "libc_io": facts.libc_io, "libssl": facts.libssl,
             "rustls_ring": facts.rustls_ring, "tower_markers": facts.tower_markers,
             "bpf_ok": facts.bpf_ok, "bpftrace": facts.bpftrace, "ring_uprobe": facts.ring_uprobe},
         "ebpf_spans": stats.exported, "spans_file_lines": total, "crash_spans": crash_spans,
@@ -844,4 +868,43 @@ fn main() -> ExitCode {
     let _ = fs::remove_dir_all(&tmp);
     let _ = Mutex::new(());
     ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_musl_interpreter() {
+        assert!(is_musl_interp(Some("/lib/ld-musl-aarch64.so.1")));
+        assert!(is_musl_interp(Some("/lib/ld-musl-x86_64.so.1")));
+        assert!(!is_musl_interp(Some("/lib/ld-linux-aarch64.so.1")));
+        assert!(!is_musl_interp(Some("/lib64/ld-linux-x86-64.so.2")));
+        assert!(!is_musl_interp(None));
+    }
+
+    #[test]
+    fn resolves_musl_subdir_for_dual_abi_bundle() {
+        let base = env::temp_dir().join(format!("rust-agent-musl-test-{}", std::process::id()));
+        let musl = base.join("musl");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&musl).unwrap();
+        let env_key = "RUST_AGENT_TEST_NONEXISTENT_LIB_OVERRIDE";
+
+        assert_eq!(
+            resolve_sensor_lib(&base, env_key, "libtls_preload.so", false),
+            base.join("libtls_preload.so")
+        );
+        assert_eq!(
+            resolve_sensor_lib(&base, env_key, "libtls_preload.so", true),
+            musl.join("libtls_preload.so")
+        );
+        // Without musl/ directory (flat musl-only install), falls back to bin_dir.
+        fs::remove_dir_all(&musl).unwrap();
+        assert_eq!(
+            resolve_sensor_lib(&base, env_key, "libtls_preload.so", true),
+            base.join("libtls_preload.so")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }

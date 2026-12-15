@@ -44,9 +44,10 @@ flowchart LR
 ## 3. Логика автовыбора сенсоров при перезапуске (`--mode auto`)
 
 1. **`sensor-probe`** читает ELF запускаемого бинарника до старта процесса.
-2. Если бинарник динамический (`PT_INTERP` присутствует — стандартный случай для Linux glibc):
-   - **`ld_preload`** (`librust_agent_preload.so`) — TCP-метрики, открытый HTTP/1.1, TLS-метаданные.
-   - **`ld_preload_tls`** (`libtls_preload.so`, без привилегий) — прямой HTTPS HTTP/1.1 и HTTP/2 для `OpenSSL`/`native-tls`, `rustls+ring` и `rustls+aws-lc-rs`, включая `stripped` и `LTO`.
+2. Если бинарник динамический (`PT_INTERP` присутствует — glibc Linux или динамический musl / Alpine Linux):
+   - **`rust-agent-run`** проверяет `elf.interp`: при наличии `ld-musl` автоматически выбирает `musl/libtls_preload.so` и `musl/libtokio_corr.so` (без зависимости от `libgcc_s.so.1`, работают в голом Alpine), иначе — glibc-сенсоры из корня архива (`facts.libc`: `"musl"` / `"glibc"` / `"static"`).
+   - **`ld_preload`** (`librust_agent_preload.so`, glibc) — TCP-метрики, открытый HTTP/1.1, TLS-метаданные.
+   - **`ld_preload_tls`** (`libtls_preload.so`, без привилегий) — прямой HTTPS HTTP/1.1 и HTTP/2 для `OpenSSL`/`native-tls`, `rustls+ring` и `rustls+aws-lc-rs`, открытый HTTP/1.1 (автоматически при отсутствии `librust_agent_preload.so`), протоколы БД/брокеров и DNS, включая `stripped` и `LTO`.
    - **`tower_events`** — подключается параллельно на копию `stderr`, если в `.rodata` найден маркер `tower_http::trace::on_response`.
 3. Если бинарник статический (`+crt-static`, без `PT_INTERP`):
    - При наличии `CAP_BPF` и `tracefs` используется fallback **`ebpf_rustls_ring`** (`ring-uprobe`) или **`ebpf_tcp`** (`kprobes`).
@@ -61,6 +62,7 @@ flowchart LR
 | Динамический Rust + `OpenSSL` / `native-tls` (`stripped`, `silent`) | **не нужны** | ✅ | ✅ | ✅ | ✅ (+ активная инъекция) | ✅ OTLP / OneAgent / JSONL |
 | Динамический Rust + `rustls` (`ring`, `stripped`, `silent`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13 out-of-order) | ✅ (13/13) | ✅ OTLP / OneAgent / JSONL |
 | Динамический Rust + `rustls` (`aws-lc-rs`, LTO+`stripped`, `silent`) | **не нужны** | ✅ | ✅ | ✅ | ✅ | ✅ OTLP / OneAgent / JSONL |
+| Динамический musl / Alpine Linux (`rustls+ring`, `OpenSSL 3`, `Tokio`/`Actix`/`smol`/`std`, `stripped`, `silent`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13 out-of-order) | ✅ (13/13 + `SERVER → DB/NATS`) | ✅ OTLP / OneAgent / JSONL |
 | Любой Rust с событиями `Tower TraceLayer` (`stripped`, `static-crt`) | **не нужны** | ✅ | ✅ (13/13) | ✅ (13/13) | ✅ (при полях W3C) | ✅ OTLP / OneAgent / JSONL |
 | Полностью статический `static-crt` + `rustls` (`silent`) | `CAP_BPF` (fallback) | — | ✅ (13/13) | ✅ (13/13) | ✅ (13/13) | ✅ OTLP / OneAgent / JSONL |
 

@@ -1872,8 +1872,7 @@ struct phdr_ctx {
 static int scan_main_exe(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
-    if (info->dlpi_name && info->dlpi_name[0] != '\0')
-        return 0;
+    /* First dl_iterate_phdr entry is always the main executable (dlpi_name is "" on glibc, argv[0] on musl). */
     struct phdr_ctx *ctx = (struct phdr_ctx *)data;
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const Elf64_Phdr *ph = &info->dlpi_phdr[i];
@@ -2055,8 +2054,7 @@ struct x86_ctx {
 static int scan_main_exe_x86(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
-    if (info->dlpi_name && info->dlpi_name[0] != '\0')
-        return 0;
+    /* First dl_iterate_phdr entry is always the main executable (dlpi_name is "" on glibc, argv[0] on musl). */
     struct x86_ctx *c = (struct x86_ctx *)data;
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const Elf64_Phdr *ph = &info->dlpi_phdr[i];
@@ -2148,8 +2146,7 @@ struct sqlite_phdr_ctx {
 static int resolve_sqlite_env_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
-    if (info->dlpi_name && info->dlpi_name[0] != '\0')
-        return 0;
+    /* First dl_iterate_phdr entry is always the main executable (dlpi_name is "" on glibc, argv[0] on musl). */
     const char *env = getenv("RUST_AGENT_HOOK_OFFSETS");
     if (!env || !env[0])
         return 1;
@@ -2166,8 +2163,7 @@ static int resolve_sqlite_env_cb(struct dl_phdr_info *info, size_t size, void *d
 static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
-    if (info->dlpi_name && info->dlpi_name[0] != '\0')
-        return 0;
+    /* First dl_iterate_phdr entry is always the main executable (dlpi_name is "" on glibc, argv[0] on musl). */
     const char *env = getenv("RUST_AGENT_HOOK_OFFSETS");
     if (!env || !env[0])
         return 1;
