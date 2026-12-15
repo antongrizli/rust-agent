@@ -1,7 +1,7 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
 use crate::decoders::tokio_events::{self, TokioCorrelator};
-use crate::{amqp, cql, http1, http2, http3, kafka, mongodb, mysql, nats, postgres, redis, semantic, sqlite, websocket};
+use crate::{amqp, cql, http1, http2, http3, kafka, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -103,6 +103,7 @@ pub struct LiveDecoder {
     sqlite: sqlite::SqliteDecoder,
     http3_enabled: bool,
     h3: http3::Http3Decoder,
+    runtime: runtime::RuntimeDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_partial_req: HashMap<String, http1::Line>,
@@ -133,6 +134,7 @@ impl LiveDecoder {
         let ws = websocket::WebSocketDecoder::new(service.clone(), source.clone());
         let sqlite = sqlite::SqliteDecoder::new(service.clone(), source.clone());
         let h3 = http3::Http3Decoder::new(service.clone(), source.clone());
+        let runtime = runtime::RuntimeDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -162,6 +164,7 @@ impl LiveDecoder {
             sqlite,
             http3_enabled: true,
             h3,
+            runtime,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_partial_req: HashMap::new(),
@@ -847,6 +850,7 @@ impl LiveDecoder {
             if self.http3_enabled {
                 self.h3.process(&line, out, &mut next_id);
             }
+            self.runtime.process(&line, out, &mut next_id);
             self.rnd_seq = rnd_seq;
         }
     }

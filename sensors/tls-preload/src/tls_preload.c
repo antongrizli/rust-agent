@@ -350,6 +350,14 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     (void)_;
 }
 
+__attribute__((visibility("default")))
+void rust_agent_emit_runtime_event(const char *buf, size_t len)
+{
+    if (out_fd < 0 || !buf || len == 0 || len > 512)
+        return;
+    emit_event('W', (const uint8_t *)buf, len, (const void *)0x2);
+}
+
 /* ---------- Active W3C traceparent injection for outgoing HTTP/1.1 ---------- */
 static void rand_hex(char *dst, size_t nbytes)
 {

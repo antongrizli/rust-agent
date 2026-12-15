@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "profile.h"
@@ -77,6 +78,20 @@ static __thread struct task_ctx rayon_ctx;
 static __thread struct task_ctx thread_ctx;
 __attribute__((unused)) static _Atomic uint64_t metric_os_threads_created;
 __attribute__((unused)) static _Atomic uint64_t metric_os_threads_active;
+__attribute__((unused)) static _Atomic uint64_t metric_tokio_polls_total;
+__attribute__((unused)) static _Atomic uint64_t metric_tokio_long_polls_total;
+__attribute__((unused)) static _Atomic uint64_t metric_tokio_tasks_created;
+__attribute__((unused)) static _Atomic uint64_t metric_tokio_tasks_dropped;
+__attribute__((unused)) static _Atomic uint64_t metric_mutex_contentions_total;
+
+/* Default 50ms threshold for blocking-on-async detection (RUST_AGENT_LONG_POLL_MS=0 disables). */
+static uint64_t long_poll_threshold_ns = 50ULL * 1000ULL * 1000ULL;
+
+static inline uint64_t tc_now_mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 __attribute__((unused)) static void record_spawn_hint(word p, const struct task_ctx *ctx) {
   uint32_t idx = hint_idx(p);
@@ -130,16 +145,25 @@ static void put_task(word p, const struct task_ctx *ctx) {
 typedef void (*set_ctx_fn)(const char *, const char *, uint8_t);
 typedef void (*clear_ctx_fn)(void);
 typedef int (*get_ctx_fn)(char *, char *, uint8_t *);
+typedef void (*emit_rt_fn)(const char *, size_t);
 
 static set_ctx_fn tls_set_ctx;
 static clear_ctx_fn tls_clear_ctx;
 static get_ctx_fn tls_get_ctx;
+static emit_rt_fn tls_emit_rt;
 static pthread_once_t bridge_once = PTHREAD_ONCE_INIT;
 
 static void resolve_bridge(void) {
   tls_set_ctx = (set_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_set_context");
   tls_clear_ctx = (clear_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_clear_context");
   tls_get_ctx = (get_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_get_context");
+  tls_emit_rt = (emit_rt_fn)dlsym(RTLD_DEFAULT, "rust_agent_emit_runtime_event");
+}
+
+static inline void emit_runtime_event(const char *buf, size_t len) {
+  pthread_once(&bridge_once, resolve_bridge);
+  if (tls_emit_rt)
+    tls_emit_rt(buf, len);
 }
 
 static inline void apply_tls_ctx(const struct task_ctx *c) {
@@ -218,6 +242,7 @@ static struct frame poll_frame(word p, const void *owner_token) {
     e->notified = 0;
   } else {
     /* First poll of a task allocated via malloc (e.g. spawn_blocking) or non-glibc allocator. */
+    __atomic_fetch_add(&metric_tokio_tasks_created, 1, __ATOMIC_RELAXED);
     struct task_ctx hinted = {.valid = 0};
     if (take_spawn_hint(p, &hinted)) {
       *e = (struct entry){.key = p, .ctx = hinted, .poll_owner = owner_token};
@@ -241,8 +266,10 @@ static void finish_poll(word p, const void *owner_token) {
 static void drop_task(word p) {
   pthread_mutex_lock(stripe(p));
   struct entry *e = slot(p);
-  if (e->key == p)
+  if (e->key == p) {
     *e = (struct entry){0};
+    __atomic_fetch_add(&metric_tokio_tasks_dropped, 1, __ATOMIC_RELAXED);
+  }
   pthread_mutex_unlock(stripe(p));
 }
 
@@ -288,7 +315,20 @@ static void observed_poll(word *task) {
   current = poll_frame((word)task, &saved);
   apply_tls_ctx(&current.ctx);
 
+  __atomic_fetch_add(&metric_tokio_polls_total, 1, __ATOMIC_RELAXED);
+  uint64_t poll_t0 = long_poll_threshold_ns ? tc_now_mono_ns() : 0;
   target(task);
+  if (long_poll_threshold_ns) {
+    uint64_t dur = tc_now_mono_ns() - poll_t0;
+    if (dur >= long_poll_threshold_ns) {
+      __atomic_fetch_add(&metric_tokio_long_polls_total, 1, __ATOMIC_RELAXED);
+      char rec[96];
+      int n = snprintf(rec, sizeof(rec), "TPOL %llu %p",
+                       (unsigned long long)dur, (void *)task);
+      if (n > 0)
+        emit_runtime_event(rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1);
+    }
+  }
   finish_poll(current.task, &saved);
   current = saved;
   apply_tls_ctx(&prev_tls);
@@ -459,6 +499,19 @@ rust_agent_resolve_outgoing_context(char *trace_id_out, char *span_id_out,
   return 1;
 }
 
+__attribute__((visibility("default"))) void
+rust_agent_get_runtime_metrics(uint64_t out[7]) {
+  if (!out)
+    return;
+  out[0] = __atomic_load_n(&metric_tokio_polls_total, __ATOMIC_RELAXED);
+  out[1] = __atomic_load_n(&metric_tokio_long_polls_total, __ATOMIC_RELAXED);
+  out[2] = __atomic_load_n(&metric_tokio_tasks_created, __ATOMIC_RELAXED);
+  out[3] = __atomic_load_n(&metric_tokio_tasks_dropped, __ATOMIC_RELAXED);
+  out[4] = __atomic_load_n(&metric_os_threads_created, __ATOMIC_RELAXED);
+  out[5] = __atomic_load_n(&metric_os_threads_active, __ATOMIC_RELAXED);
+  out[6] = __atomic_load_n(&metric_mutex_contentions_total, __ATOMIC_RELAXED);
+}
+
 #ifndef TOKIO_CORR_UNIT_TEST
 /* ---------- ELF PT_GNU_RELRO 2-stage validator & patcher ---------- */
 
@@ -567,6 +620,11 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
 }
 
 __attribute__((constructor)) static void tokio_corr_init(void) {
+  const char *lp = getenv("RUST_AGENT_LONG_POLL_MS");
+  if (lp && lp[0]) {
+    unsigned long long ms = strtoull(lp, NULL, 10);
+    long_poll_threshold_ns = ms * 1000000ULL;
+  }
   const char *disable = getenv("RUST_AGENT_DISABLE_TOKIO_CORR");
   if (disable && disable[0] == '1')
     return;

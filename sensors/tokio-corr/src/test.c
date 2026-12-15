@@ -32,6 +32,17 @@ rust_agent_get_context(char *t, char *s, uint8_t *f) {
   return 1;
 }
 
+static int stub_rt_events;
+static char stub_last_rt[128];
+
+__attribute__((visibility("default"))) void
+rust_agent_emit_runtime_event(const char *buf, size_t len) {
+  stub_rt_events++;
+  size_t n = len < sizeof(stub_last_rt) - 1 ? len : sizeof(stub_last_rt) - 1;
+  memcpy(stub_last_rt, buf, n);
+  stub_last_rt[n] = '\0';
+}
+
 static word fake_vtable[10];
 static word fake_task_a[4];
 static word fake_task_b[4];
@@ -244,6 +255,24 @@ int main(void) {
     assert(strcmp(rf.dispatched.span_id, "bbbbbbbbbbbbbbbb") == 0);
     finish_poll((word)rx_task, &rf);
     drop_task((word)rx_task);
+  }
+
+  /* 11. Tokio long-poll anomaly detector & runtime metrics */
+  {
+    long_poll_threshold_ns = 1; /* 1ns threshold so any poll triggers */
+    int before_ev = stub_rt_events;
+    hooks[0].poll = second_poll;
+    /* Re-bind task A with ctx first */
+    put_task((word)fake_task_a, &parent);
+    hooks[0].poll = inner_poll;
+    observed_poll(fake_task_a);
+    assert(stub_rt_events > before_ev);
+    assert(strncmp(stub_last_rt, "TPOL ", 5) == 0);
+    uint64_t m[7] = {0};
+    rust_agent_get_runtime_metrics(m);
+    assert(m[0] >= 1); /* polls_total */
+    assert(m[1] >= 1); /* long_polls_total */
+    long_poll_threshold_ns = 50ULL * 1000ULL * 1000ULL;
   }
 
   printf("tokio_corr unit tests: ok\n");
