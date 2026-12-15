@@ -1,7 +1,7 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
 use crate::decoders::tokio_events::{self, TokioCorrelator};
-use crate::{amqp, cql, http1, http2, http3, kafka, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
+use crate::{amqp, cql, dns, http1, http2, http3, kafka, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
 use serde_json::json;
 use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -104,6 +104,7 @@ pub struct LiveDecoder {
     http3_enabled: bool,
     h3: http3::Http3Decoder,
     runtime: runtime::RuntimeDecoder,
+    dns: dns::DnsDecoder,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_partial_req: HashMap<String, http1::Line>,
@@ -135,6 +136,7 @@ impl LiveDecoder {
         let sqlite = sqlite::SqliteDecoder::new(service.clone(), source.clone());
         let h3 = http3::Http3Decoder::new(service.clone(), source.clone());
         let runtime = runtime::RuntimeDecoder::new(service.clone(), source.clone());
+        let dns = dns::DnsDecoder::new(service.clone(), source.clone());
         Self {
             service,
             source,
@@ -165,6 +167,7 @@ impl LiveDecoder {
             http3_enabled: true,
             h3,
             runtime,
+            dns,
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_partial_req: HashMap::new(),
@@ -851,6 +854,7 @@ impl LiveDecoder {
                 self.h3.process(&line, out, &mut next_id);
             }
             self.runtime.process(&line, out, &mut next_id);
+            self.dns.process(&line, out, &mut next_id);
             self.rnd_seq = rnd_seq;
         }
     }
@@ -1621,5 +1625,47 @@ mod tests {
             client_span.parent_span_id.is_some(),
             "H2/gRPC SERVER must register with TokioCorrelator so downstream CLIENT inherits parent_span_id"
         );
+    }
+
+    #[test]
+    fn correlates_full_polyglot_trace_http_dns_sqlite_libpq_rdkafka_and_runtime_anomalies() {
+        let mut dec = LiveDecoder::new_auto("polyglot-svc".into(), "preload_ffi".into(), false);
+        let mut spans = vec![];
+        let tid = "99999999999999999999999999999999";
+        let sid = "8888888888888888";
+        let tag = format!("1@{tid}-{sid}-01");
+
+        // Incoming HTTP SERVER span adopts (tid, sid)
+        spans.extend(dec.push_line(
+            1000,
+            &format!("R 1000 {tag} 0x100000005 40 GET /checkout HTTP/1.1\\r\\nHost: api\\r\\n\\r\\n"),
+        ));
+        // Downstream DNS, SQLite, Diesel/libpq, rdkafka, tokio.long_poll, lock.contention
+        spans.extend(dec.push_line(1100, &format!("W 1100 {tag} 0x3 30 DNSR 2000000 0 db.prod.internal")));
+        spans.extend(dec.push_line(1200, &format!("W 1200 {tag} 0x4 50 SQLI 40000 101 SELECT id FROM cache WHERE k = 'x'")));
+        spans.extend(dec.push_line(1300, &format!("W 1300 {tag} 0x5 50 PGPQ 90000 2 INSERT INTO orders (v) VALUES ('s')")));
+        spans.extend(dec.push_line(1400, &format!("W 1400 {tag} 0x6 40 KFKC publish 0 1 -1 64 orders.placed")));
+        spans.extend(dec.push_line(1500, &format!("W 1500 {tag} 0x2 30 TPOL 60000000 0x7f001111")));
+        spans.extend(dec.push_line(1600, &format!("W 1600 {tag} 0x2 30 LOCK 12000000 0x7f002222")));
+        spans.extend(dec.push_line(2000, "W 2000 1 0x100000005 19 HTTP/1.1 200 OK\\r\\n\\r\\n"));
+        spans.extend(dec.finish());
+
+        assert_eq!(spans.len(), 7);
+        for sp in &spans {
+            assert_eq!(sp.trace_id, tid);
+        }
+        let srv = spans.iter().find(|s| s.kind == "SERVER").unwrap();
+        assert_eq!(srv.span_id, sid);
+        for child_name in [
+            "DNS db.prod.internal",
+            "SELECT cache",
+            "INSERT orders",
+            "orders.placed publish",
+            "tokio.long_poll",
+            "lock.contention",
+        ] {
+            let child = spans.iter().find(|s| s.name == child_name).expect(child_name);
+            assert_eq!(child.parent_span_id.as_deref(), Some(sid), "{child_name} must link to SERVER");
+        }
     }
 }

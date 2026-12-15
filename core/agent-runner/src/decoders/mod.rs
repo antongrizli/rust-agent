@@ -2,6 +2,7 @@
 
 pub mod amqp;
 pub mod cql;
+pub mod dns;
 pub mod http1;
 pub mod http2;
 pub mod http3;

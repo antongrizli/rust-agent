@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,6 +46,7 @@ static int enable_cql = 1;
 static int enable_websocket = 1;
 static int enable_sqlite = 1;
 static int enable_quic = 1;
+static int enable_dns = 1;
 static int enable_h2c = 1;
 static int enable_rustls = 1;
 static int enable_crash_handler = 1;
@@ -1375,6 +1377,53 @@ struct rdkafka_msg_abi *rd_kafka_consumer_poll(void *rk, int timeout_ms)
     return msg;
 }
 
+/* ---------- 1f. DNS resolution (getaddrinfo) interposition ---------- */
+typedef int (*getaddrinfo_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static getaddrinfo_fn real_getaddrinfo;
+
+static int is_ip_literal(const char *s)
+{
+    if (!s || !s[0])
+        return 1;
+    int has_alpha = 0;
+    for (const char *p = s; *p; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) {
+            if (*p > 'f' && *p <= 'z')
+                return 0;
+            if (*p > 'F' && *p <= 'Z')
+                return 0;
+            has_alpha = 1;
+        }
+        if (*p == ':')
+            return 1; /* IPv6 literal */
+    }
+    return !has_alpha;
+}
+
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    if (!real_getaddrinfo)
+        real_getaddrinfo = (getaddrinfo_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+    if (!real_getaddrinfo)
+        return EAI_SYSTEM;
+    int trace = enable_dns && out_fd >= 0 && node && node[0] &&
+                (!hints || !(hints->ai_flags & AI_NUMERICHOST)) &&
+                !is_ip_literal(node);
+    uint64_t t0 = trace ? now_mono_ns() : 0;
+    int rc = real_getaddrinfo(node, service, hints, res);
+    if (trace) {
+        uint64_t t1 = now_mono_ns();
+        char rec[320];
+        int n = snprintf(rec, sizeof(rec), "DNSR %llu %d %.240s",
+                         (unsigned long long)(t1 >= t0 ? t1 - t0 : 0), rc, node);
+        if (n > 0) {
+            size_t len = (size_t)n >= sizeof(rec) ? sizeof(rec) - 1 : (size_t)n;
+            emit_event('W', (const uint8_t *)rec, len, (const void *)0x3);
+        }
+    }
+    return rc;
+}
+
 typedef int (*close_fn)(int);
 static close_fn real_close;
 
@@ -2094,6 +2143,9 @@ static void agent_tls_preload_init(void)
     const char *d_quic = getenv("RUST_AGENT_DISABLE_QUIC");
     if (d_quic && d_quic[0] == '1')
         enable_quic = 0;
+    const char *d_dns = getenv("RUST_AGENT_DISABLE_DNS");
+    if (d_dns && d_dns[0] == '1')
+        enable_dns = 0;
     const char *d_redis = getenv("RUST_AGENT_DISABLE_REDIS");
     if (d_redis && d_redis[0] == '1')
         enable_redis = 0;
