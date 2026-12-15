@@ -1,0 +1,262 @@
+"""Exercise both directions with independent, stripped Tokio services."""
+from collections import Counter
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+
+OUT = Path("/out")
+STOP = Path("/tmp/stop")
+WORKERS = 32
+ROUNDS = 8
+TRACE = "33333333333333333333333333333303"
+
+
+def h2(stream, block):
+    return len(block).to_bytes(3, "big") + b"\x01\x05" + stream.to_bytes(4, "big") + block
+
+
+def multiplex(channel):
+    requests = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    replies = b""
+    for stream in range(1, 16, 2):
+        path = f"/mux/{channel}/{stream}".encode()
+        tp = f"00-{TRACE}-{channel * 100 + stream:016x}-01".encode()
+        block = b"\x82\x86\x04" + bytes([len(path)]) + path + b"\x00\x0btraceparent\x37" + tp
+        requests += h2(stream, block)
+        # Reversed response order and alternating HTTP 200 / 404.
+        replies = h2(stream, b"\x88" if (channel + stream // 2) % 2 else b"\x8d") + replies
+    return requests, replies
+
+
+def packets():
+    with open("/tmp/packets") as source, open("/tmp/pair.bin", "wb") as target:
+        for fd in (22, 23):
+            for direction, data in zip((b"W", b"R"), multiplex(fd)):
+                target.write(struct.pack("!BcH", fd, direction, len(data)) + data)
+        for fd, direction, payload in map(json.loads, source):
+            data = bytes(payload).replace(b"44444444444444444444444444444404", TRACE.encode())
+            if fd in (42, 52, 54):
+                # The peer fetches deliveries from the publishing side.
+                direction = "W" if direction == "R" else "R"
+            if direction == "W":
+                tp = f"00-{TRACE}-{fd:016x}-01".encode()
+                if fd == 21:
+                    field = b"\x00\x0btraceparent\x37" + tp
+                    n = int.from_bytes(data[24:27], "big")
+                    data = data[:24] + (n + len(field)).to_bytes(3, "big") + data[27:33+n] + field + data[33+n:]
+                elif data.startswith((b"GET ", b"POST ", b"PUT ")):
+                    data = data.replace(b"\r\n\r\n", b"\r\ntraceparent: " + tp + b"\r\n\r\n", 1)
+            target.write(struct.pack("!BcH", fd, direction.encode(), len(data)) + data)
+
+
+def traffic(worker):
+    side = worker % 2
+    conn = http.client.HTTPConnection("127.0.0.1", 19000 + side, timeout=5)
+    try:
+        for i in range(ROUNDS):
+            key = i * WORKERS + worker
+            conn.request("GET", f"/start/{key}")
+            response = conn.getresponse()
+            assert response.status == 200 and response.read() == str(key).encode()
+    finally:
+        conn.close()
+
+
+def run(label, origin=None):
+    STOP.unlink(missing_ok=True)
+    config = Path("/tmp/config.json")
+    config.write_text(json.dumps({"sensors": {"traceparent_inject": origin is None}}))
+    runners = []
+    try:
+        for side, name in enumerate("AB"):
+            base = OUT / (label + name)
+            env = os.environ.copy()
+            if origin is not None and origin != side:
+                env["SERVE_WIRE"] = "1"
+            with base.with_suffix(".log").open("w") as log:
+                proc = subprocess.Popen([
+                    "/agent/rust-agent-run", "--config", str(config), "--service", name,
+                    "--tokio-corr", "auto", "--exporter", "jsonl",
+                    "--spans-out", str(base.with_suffix(".jsonl")),
+                    "--meta-out", str(base.with_suffix(".json")), "--", "/tmp/pair", str(19000 + side),
+                ], env=env, stdout=subprocess.PIPE, stderr=log)
+            runners.append(proc)
+            assert proc.stdout.readline().strip() == b"ready"
+        if origin is None:
+            with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+                list(pool.map(traffic, range(WORKERS)))
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", 19000 + origin, timeout=5)
+            conn.request("GET", "/matrix", headers={"traceparent": f"00-{TRACE}-aaaaaaaaaaaaaaaa-01"})
+            reply = conn.getresponse()
+            assert reply.status == 200 and reply.read() == b"ok"
+            conn.close()
+    finally:
+        STOP.touch()
+        codes = [p.wait(timeout=10) for p in runners]
+        assert not any(codes), codes
+
+    result = []
+    for name in "AB":
+        base = OUT / (label + name)
+        meta = json.loads(base.with_suffix(".json").read_text())
+        assert meta["sensors"]["tokio_corr"] == "enabled"
+        assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
+        with base.with_suffix(".jsonl").open() as stream:
+            result.extend(map(json.loads, stream))
+    print(label, len(result))
+    return result
+
+
+def path(span):
+    return span["attributes"].get("url.path", "")
+
+
+def verify_ids(spans):
+    assert "TEST_SECRET" not in json.dumps(spans)
+    assert len({(s["trace_id"], s["span_id"]) for s in spans}) == len(spans)
+    for s in spans:
+        assert int(s["trace_id"], 16) and int(s["span_id"], 16)
+
+
+def link(child, parent):
+    assert child["trace_id"] == parent["trace_id"], (child["name"], path(child))
+    assert child.get("parent_span_id") == parent["span_id"], (child["name"], path(child))
+
+
+def verify_async(spans):
+    verify_ids(spans)
+    index = {(s["service.name"], s["kind"], path(s)): s for s in spans}
+    count = WORKERS * ROUNDS
+    assert len(index) == len(spans) == count * 5
+    assert len({s["trace_id"] for s in spans}) == count
+    reversed_pairs = 0
+    for key in range(count):
+        local = "AB"[key % 2]
+        remote = "BA"[key % 2]
+        root = index[local, "SERVER", f"/start/{key}"]
+        assert not root.get("parent_span_id")
+        ends = []
+        for leg in range(2):
+            url = f"/hop/{key}/{leg}"
+            client = index[local, "CLIENT", url]
+            server = index[remote, "SERVER", url]
+            link(client, root)
+            link(server, client)
+            status = 503 if leg == 1 and key % 7 == 0 else 200
+            for span in (client, server):
+                assert span["attributes"]["http.response.status_code"] == status
+            ends.append(client["start_unix_ns"] + client["duration_ns"])
+        reversed_pairs += ends[1] < ends[0]
+    assert reversed_pairs > 0
+    print("ASYNC_OK", count, "traces,", reversed_pairs, "second branches finished first")
+
+
+def verify_matrix(spans, origin):
+    verify_ids(spans)
+    assert len(spans) == 69
+    local = [s for s in spans if s["service.name"] == "AB"[origin]]
+    remote = [s for s in spans if s["service.name"] == "BA"[origin]]
+    root, = [s for s in local if s["kind"] == "SERVER"]
+    assert path(root) == "/matrix" and root["trace_id"] == TRACE
+    assert root["parent_span_id"] == "aaaaaaaaaaaaaaaa"
+    for s in local:
+        if s is not root:
+            link(s, root)
+
+    # Every pair of multiplexed streams uses the same IDs on two sockets.
+    for fd in (22, 23):
+        for stream in range(1, 16, 2):
+            url = f"/mux/{fd}/{stream}"
+            client, = [s for s in local if path(s) == url]
+            server, = [s for s in remote if path(s) == url]
+            assert client["kind"] == "CLIENT" and server["kind"] == "SERVER"
+            assert client["span_id"] == f"{fd * 100 + stream:016x}"
+            link(server, client)
+            for s in (client, server):
+                assert s["attributes"]["network.protocol.version"] == "2"
+                assert s["attributes"]["http.response.status_code"] == (200 if (fd + stream // 2) % 2 else 404)
+    local = [s for s in local if not path(s).startswith("/mux/") and s is not root]
+    remote = [s for s in remote if not path(s).startswith("/mux/")]
+    expected = Counter([
+        "DNS peer.test", "qdrant.Points/Search", "orders.events publish", "alerts.new publish", "jobs.ex publish",
+        "SELECT products", "SELECT orders", "GET", "SET", "SELECT accounts", "find reviews",
+        "SELECT metrics", "MEMCACHED GET", "chat gpt-4o", "GET", "ws send /ws/stream",
+        "ws receive /ws/stream", "S3.PutObject", "PubSub.publish", "AzureBlob.PUT",
+        "graphql mutation CreateOrder",
+    ])
+    assert Counter(s["name"] for s in local) == expected
+    assert len(remote) == 15
+    for topic, n in [("orders.events", 4), ("alerts.new", 1), ("jobs.ex", 1)]:
+        producer, = [s for s in local if s["name"] == topic + " publish"]
+        assert producer["kind"] == "PRODUCER"
+        deliveries = [s for s in remote if s["name"] == topic + " receive"]
+        assert len(deliveries) == n
+        for delivery in deliveries:
+            assert delivery["kind"] == "CONSUMER"
+            link(delivery, producer)
+    for fd in (21, 71, 72, 73, 74, 75, 76):
+        client, = [s for s in local if s["span_id"] == f"{fd:016x}"]
+        server, = [s for s in remote if s["kind"] == "SERVER" and path(s) == path(client)]
+        link(server, client)
+        if fd == 21:
+            assert server["name"] == client["name"] == "qdrant.Points/Search"
+        if fd == 72:
+            for op in ("send", "receive"):
+                frame, = [s for s in remote if s["name"] == f"ws {op} /ws/stream"]
+                link(frame, server)
+    print("MATRIX_OK", "AB"[origin], "->", "BA"[origin], len(spans), "spans")
+
+
+def secure(label, sender, receiver, protocol):
+    # Static GET / over HTTPS, authority localhost, literal traceparent.
+    block = (b"\x00\x00\xd1\xd7\xc1\x50\x09localhost\x27\x04traceparent\x37"
+             + f"00-{TRACE}-bbbbbbbbbbbbbbbb-01".encode())
+    Path("request.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
+    jobs = []
+    for name, role in [(receiver, "server"), (sender, "client")]:
+        base = OUT / (label + name)
+        with base.with_suffix(".log").open("w") as log:
+            proc = subprocess.Popen([
+                "/agent/rust-agent-run", "--service", name, "--exporter", "jsonl",
+                "--spans-out", str(base.with_suffix(".jsonl")), "--meta-out", str(base.with_suffix(".json")),
+                "--", "/tmp/secure", role, protocol,
+            ], stdout=subprocess.PIPE, stderr=log)
+        jobs.append(proc)
+        if role == "server":
+            assert proc.stdout.readline().strip() == b"ready"
+    assert [job.wait(timeout=10) for job in reversed(jobs)] == [0, 0]
+    spans = []
+    for name in (sender, receiver):
+        base = OUT / (label + name)
+        meta = json.loads(base.with_suffix(".json").read_text())
+        assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
+        with base.with_suffix(".jsonl").open() as stream:
+            span, = map(json.loads, stream)
+        assert span["service.name"] == name and span["trace_id"] == TRACE
+        if protocol == "h3":
+            assert span["attributes"]["network.protocol.version"] == "3"
+        else:
+            assert path(span) == "/secure"
+        assert span["attributes"]["http.response.status_code"] == 200
+        spans.append(span)
+    verify_ids(spans)
+    client, server = spans
+    assert client["kind"] == "CLIENT" and not client.get("parent_span_id")
+    assert server["kind"] == "SERVER"
+    link(server, client)
+    print(label, "SECURE_OK", sender, "->", receiver)
+
+
+if __name__ == "__main__":
+    packets()
+    verify_async(run("async"))
+    verify_matrix(run("forward", 0), 0)
+    verify_matrix(run("reverse", 1), 1)
+    for protocol in ("h3", "https"):
+        secure(protocol + "-forward", "A", "B", protocol)
+        secure(protocol + "-reverse", "B", "A", protocol)

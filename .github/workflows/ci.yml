@@ -28,7 +28,7 @@ jobs:
 
       - name: Run Jaeger v2 verifier unit tests
         run: |
-          python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py -v
+          python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py scripts/e2e/test_check_pair.py -v
 
       - name: Build native sensors & agent-runner (x86_64)
         run: |

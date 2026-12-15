@@ -28,6 +28,6 @@ cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release
 '
 
 echo "==> [5/5] Python unit tests: scripts/e2e/verify_jaeger_v2.py"
-python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py
+python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py scripts/e2e/test_check_pair.py
 
 echo "FAST_REGRESSION_SUITE_OK"

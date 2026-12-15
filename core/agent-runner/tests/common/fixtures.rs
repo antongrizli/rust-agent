@@ -635,7 +635,9 @@ pub fn scenario_http3(base_wall_ns: u128, service: &str) -> SensorScenario {
         &format!("00-{tid}-2222222222220002-01"),
     );
     let w4 = quic_stream_h3_headers(4, &q4);
-    let r4 = quic_stream_h3_headers(4, &[0x00, 0x00, 0xc0 | 25]); // :status 200
+    // Quinn may coalesce ACK_ECN and the response STREAM.
+    let mut r4 = vec![3, 9, 10, 0, 3, 10, 0, 0];
+    r4.extend(quic_stream_h3_headers(4, &[0x00, 0x00, 0xc0 | 25])); // :status 200
 
     spans.extend(dec.push_parsed_line(line(
         'W',
@@ -1359,4 +1361,44 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_runtime_anomalies(base_wall_ns, service),
         scenario_crash_draining(base_wall_ns, service),
     ]
+}
+
+/// Overlapping stream IDs on distinct connections, sharing one task per read.
+pub fn scenario_http2_mux(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    let tid = "99999999999999999999999999999999";
+    let ctx = Some((tid.into(), "1111111111111111".into(), 1));
+    let mut push = |dir, ts, fd: &str, bytes, parent| {
+        dec.push_parsed_into(line(dir, ts, base, fd, bytes, parent), &mut spans);
+    };
+    push('R', 1, "fd:5", b"GET /mux HTTP/1.1\r\n\r\n".to_vec(), ctx.clone());
+    for (i, (client, server)) in [("fd:6", "fd:7"), ("fd:8", "fd:9")].into_iter().enumerate() {
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        for stream in [1, 3] {
+            let mut headers = vec![0x82, 0x86];
+            hpack_lit(&mut headers, ":path", &format!("/{i}/{stream}"));
+            let id = i * 10 + stream as usize;
+            hpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
+            bytes.extend(h2_frame(1, 5, stream, &headers));
+        }
+        push('W', 10, client, bytes.clone(), ctx.clone());
+        push('R', 20, server, bytes, ctx.clone());
+    }
+    for (client, server) in [("fd:8", "fd:9"), ("fd:6", "fd:7")] {
+        let mut bytes = h2_frame(1, 5, 3, &[0x8d]);
+        bytes.extend(h2_frame(1, 5, 1, &[0x88]));
+        push('W', 30, server, bytes.clone(), None);
+        push('R', 40, client, bytes, None);
+    }
+    push('W', 50, "fd:5", b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None);
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "http2_mux",
+        spans,
+        allowed_roots: vec!["SERVER"],
+        expected_trees: vec![node("SERVER", "GET", vec![
+            node("CLIENT", "GET", vec![node("SERVER", "GET", vec![])]); 4
+        ])],
+    }
 }

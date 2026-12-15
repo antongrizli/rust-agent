@@ -123,7 +123,7 @@ pub struct LiveDecoder {
     h2_conns: HashSet<String>,
     h2_decoders: HashMap<(String, char), http2::Hpack>,
     h2_continuations: HashMap<(String, char, u32), Vec<u8>>,
-    h2_pending: HashMap<(bool, u32), Pending>,
+    h2_pending: HashMap<(String, bool, u32), Pending>,
     last_ts: u64,
     crash_signal: Option<i32>,
     rnd_seq: u64,
@@ -557,7 +557,7 @@ impl LiveDecoder {
         }
     }
 
-    fn process_h2(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>) {
+    fn process_h2(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>, bound: &mut bool) {
         if !self.h2_conns.contains(&l.conn) {
             if !http2::looks_like_h2_record(&l.payload) {
                 return;
@@ -568,6 +568,14 @@ impl LiveDecoder {
             }
             self.h2_conns.insert(l.conn.clone());
         }
+        // Plain sockets and OpenSSL share a key across directions. Rustls
+        // encryption and decryption hooks can report unrelated key addresses.
+        let conn = if self.fifo_h1 && !l.conn.starts_with("fd:") && !l.conn.starts_with("0x10000") {
+            ""
+        } else {
+            l.conn.as_str()
+        };
+        let key_for = |server, stream| (conn.to_owned(), server, stream);
         let data_frames = http2::extract_data_frames(&l.payload);
         let frags = http2::extract_header_fragments(&l.payload);
         if frags.is_empty() && data_frames.is_empty() {
@@ -580,26 +588,26 @@ impl LiveDecoder {
         for df in data_frames {
             let mut matched = false;
             if l.dir == 'R' {
-                if let Some(p) = self.h2_pending.get_mut(&(true, df.stream))
+                if let Some(p) = self.h2_pending.get_mut(&key_for(true, df.stream))
                     && p.is_grpc
                 {
                     p.grpc_req_frames = p.grpc_req_frames.saturating_add(1);
                     matched = true;
                 }
-                if let Some(p) = self.h2_pending.get_mut(&(false, df.stream))
+                if let Some(p) = self.h2_pending.get_mut(&key_for(false, df.stream))
                     && p.is_grpc
                 {
                     p.grpc_res_frames = p.grpc_res_frames.saturating_add(1);
                     matched = true;
                 }
             } else {
-                if let Some(p) = self.h2_pending.get_mut(&(true, df.stream))
+                if let Some(p) = self.h2_pending.get_mut(&key_for(true, df.stream))
                     && p.is_grpc
                 {
                     p.grpc_res_frames = p.grpc_res_frames.saturating_add(1);
                     matched = true;
                 }
-                if let Some(p) = self.h2_pending.get_mut(&(false, df.stream))
+                if let Some(p) = self.h2_pending.get_mut(&key_for(false, df.stream))
                     && p.is_grpc
                 {
                     p.grpc_req_frames = p.grpc_req_frames.saturating_add(1);
@@ -697,22 +705,20 @@ impl LiveDecoder {
                     }
                     let conn_fd = tokio_events::parse_conn_fd(&l.conn);
                     let mut parent_ctx = if is_server { None } else { l.parent_ctx.clone() };
-                    let mut assigned_server_ctx = if is_server
-                        && let Some((in_t, in_s, in_f)) = &l.parent_ctx
-                    {
-                        if self.traceparent_extract
-                            && let Some((wt, ws, wf)) = &ctx
+                    // The preload scanner can bind the first traceparent in
+                    // this read. Never reuse that ID for another stream.
+                    let mut assigned_server_ctx = match (&l.parent_ctx, &ctx) {
+                        (Some((t, id, _)), Some((wt, parent, flags)))
+                            if is_server && *bound && self.traceparent_extract && t == wt && id != parent =>
                         {
-                            Some((wt.clone(), in_s.clone(), Some(ws.clone()), *wf))
-                        } else {
-                            Some((in_t.clone(), in_s.clone(), None, *in_f))
+                            *bound = false;
+                            Some((t.clone(), id.clone(), Some(parent.clone()), *flags))
                         }
-                    } else {
-                        None
+                        _ => None,
                     };
                     if let Some(corr) = self.tokio_corr.clone() {
                         if is_server {
-                            let pre = assigned_server_ctx.clone().unwrap_or_else(|| {
+                            let pre = assigned_server_ctx.unwrap_or_else(|| {
                                 if self.traceparent_extract
                                     && let Some((t, s, f)) = &ctx
                                 {
@@ -735,7 +741,7 @@ impl LiveDecoder {
                         }
                     }
                     self.h2_pending.insert(
-                        (is_server, stream_id),
+                        key_for(is_server, stream_id),
                         Pending {
                             is_server,
                             is_grpc,
@@ -761,10 +767,10 @@ impl LiveDecoder {
                 let is_server = l.dir == 'W';
                 let finish_grpc = self
                     .h2_pending
-                    .get(&(is_server, stream_id))
+                    .get(&key_for(is_server, stream_id))
                     .is_some_and(|p| p.is_grpc);
                 if finish_grpc {
-                    if let Some(p) = self.h2_pending.get_mut(&(is_server, stream_id)) {
+                    if let Some(p) = self.h2_pending.get_mut(&key_for(is_server, stream_id)) {
                         if let Some(code) = status_code {
                             p.http_status = Some(code);
                         }
@@ -773,13 +779,13 @@ impl LiveDecoder {
                         }
                     }
                     if grpc_status.is_some() || frag.end_stream {
-                        if let Some(p) = self.h2_pending.remove(&(is_server, stream_id)) {
+                        if let Some(p) = self.h2_pending.remove(&key_for(is_server, stream_id)) {
                             let hcode = p.http_status.or(status_code);
                             completed.push((p, hcode, grpc_status));
                         }
                     }
                 } else if let Some(code) = status_code
-                    && let Some(p) = self.h2_pending.remove(&(is_server, stream_id))
+                    && let Some(p) = self.h2_pending.remove(&key_for(is_server, stream_id))
                 {
                     completed.push((p, Some(code), None));
                 }
@@ -787,7 +793,7 @@ impl LiveDecoder {
         }
         for stream_id in deferred_data {
             let is_server = l.dir == 'R';
-            if let Some(p) = self.h2_pending.get_mut(&(is_server, stream_id))
+            if let Some(p) = self.h2_pending.get_mut(&key_for(is_server, stream_id))
                 && p.is_grpc
             {
                 p.grpc_req_frames = p.grpc_req_frames.saturating_add(1);
@@ -823,7 +829,7 @@ impl LiveDecoder {
         let start_out = out.len();
         if self.http_server || self.http_client {
             self.process_h1(&line, out);
-            self.process_h2(&line, out);
+            self.process_h2(&line, out, &mut bound);
         }
         if self.postgres_enabled
             || self.redis_enabled

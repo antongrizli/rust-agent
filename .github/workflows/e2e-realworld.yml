@@ -22,6 +22,16 @@ jobs:
         run: |
           RUST_AGENT_ARCH=amd64 sh build-release.sh
 
+      - name: Verify bidirectional protocol and asynchronous tracing
+        env:
+          RUST_AGENT_ARCH: amd64
+        run: |
+          . ./docker-platform.sh
+          docker run --rm --platform "$platform" -v "$PWD:/src:ro" \
+            -v rust-agent-registry:/usr/local/cargo/registry "$image" \
+            cargo fetch --locked --target "$triple" --manifest-path /src/experiments/pair/Cargo.toml
+          sh scripts/test-pair.sh
+
       - name: Start shared Postgres 16, Redis 7, Redpanda (Kafka), and Jaeger v2
         run: |
           docker network create rust-agent-real-e2e || true

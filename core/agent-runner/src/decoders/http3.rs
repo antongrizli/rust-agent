@@ -153,9 +153,34 @@ pub(crate) fn extract_h3_headers_from_quic(b: &[u8]) -> Vec<(u64, &[u8])> {
     let mut i = 0usize;
     while i < b.len() {
         let ftype = b[i];
-        // Skip PADDING (0x00)
-        if ftype == 0x00 {
+        // PADDING, PING and HANDSHAKE_DONE may precede the stream.
+        if matches!(ftype, 0x00 | 0x01 | 0x1e) {
             i += 1;
+            continue;
+        }
+        // Connection management can share a packet with the first request.
+        if ftype == 0x18 || ftype == 0x19 {
+            i += 1;
+            let Some(sequence) = read_quic_varint(b, &mut i) else { break };
+            if ftype == 0x18 {
+                let Some(retire) = read_quic_varint(b, &mut i) else { break };
+                let Some(&size) = b.get(i) else { break };
+                if retire > sequence || !(1..=20).contains(&size) { break; }
+                i += 1 + usize::from(size) + 16; // CID and stateless reset token
+                if i > b.len() { break; }
+            }
+            continue;
+        }
+        // Quinn coalesces ACK or ACK_ECN with response HEADERS. Every
+        // range needs at least two bytes, even with one-byte varints.
+        if matches!(ftype, 0x02 | 0x03) {
+            i += 1;
+            let mut field = || read_quic_varint(b, &mut i);
+            if field().is_none() || field().is_none() { break; }
+            let Some(ranges) = field() else { break };
+            if ranges > b.len() as u64 / 2 { break; }
+            let fields = 1 + 2 * ranges + if ftype == 3 { 3 } else { 0 };
+            if (0..fields).any(|_| field().is_none()) { break; }
             continue;
         }
         // STREAM frame: 0x08..=0x0f
@@ -295,9 +320,18 @@ impl Http3Decoder {
                 );
             } else if let Some(code) = status_code {
                 let is_server = l.dir == 'W';
-                let Some(p) = self.pending.remove(&(l.conn.clone(), is_server, stream_id)) else {
-                    continue;
-                };
+                let mut key = (l.conn.clone(), is_server, stream_id);
+                // Ring's encrypt/decrypt hooks report different scratch addresses.
+                // Match only a unique outstanding stream for this direction.
+                if self.source.ends_with("rustls_trampoline") && l.conn.starts_with("0x") {
+                    let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
+                        conn.starts_with("0x") && *server == is_server && *stream == stream_id
+                    });
+                    let Some(candidate) = matches.next() else { continue };
+                    if matches.next().is_some() { continue; }
+                    key = candidate.clone();
+                }
+                let Some(p) = self.pending.remove(&key) else { continue };
                 let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, &p.parent_ctx, p.is_server) {
                     (Some((t, s, f)), _, true) => (t.clone(), next_id(8), Some(s.clone()), *f),
                     (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => (t.clone(), s.clone(), Some(ps.clone()), *f),
@@ -395,6 +429,38 @@ mod tests {
         put_varint(&mut pkt, h3.len() as u64);
         pkt.extend_from_slice(&h3);
         pkt
+    }
+
+    #[test]
+    fn quinn_ack_ecn_before_headers_and_split_direction_keys() {
+        let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
+        let ack = [3, 9, 10, 0, 3, 10, 0, 0];
+        for n in 0..ack.len() {
+            assert!(extract_h3_headers_from_quic(&ack[..n]).is_empty());
+        }
+        let mut bytes = vec![0x18, 1, 0, 8];
+        bytes.extend([0; 24]);
+        bytes.extend([0x19, 0]);
+        for n in 0..bytes.len() {
+            assert!(extract_h3_headers_from_quic(&bytes[..n]).is_empty());
+        }
+        bytes.extend(ack);
+        bytes.extend(reply);
+        let mut dec = Http3Decoder::new("pair".into(), "preload_rustls_trampoline".into());
+        let mut spans = Vec::new();
+        let mut push = |dir, conn: &str, payload| {
+            let line = Line { dir, conn: conn.into(), payload, wall_ns: 1, ts: 1, parent_ctx: None };
+            dec.process(&line, &mut spans, &mut |n| "1".repeat(2*n));
+        };
+        let request = quic_stream_h3_headers(0, &[0, 0, 0xd1, 0xd7, 0xc1]);
+        push('W', "0x100", request.clone());
+        push('R', "0x200", bytes.clone());
+        push('W', "0x300", request.clone());
+        push('W', "0x400", request);
+        push('R', "0x500", bytes);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].attributes["http.response.status_code"], 200);
+        assert_eq!(dec.pending.len(), 2);
     }
 
     #[test]

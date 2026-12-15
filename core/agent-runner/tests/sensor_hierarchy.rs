@@ -213,3 +213,18 @@ fn all_decoder_modules_are_covered_in_sensor_matrix() {
         "Decoder coverage registry mismatch!\n  Missing from sensor_hierarchy.rs: {missing:?}\n  Stale entries in COVERED_DECODERS: {stale:?}\nEvery new decoder in src/decoders/mod.rs MUST be covered by a trace hierarchy test."
     );
 }
+
+#[test]
+fn http2_parallel_connections_reuse_stream_ids() {
+    let sc = fixtures::scenario_http2_mux(BASE_WALL_NS, "mux");
+    for span in sc.spans.iter().filter(|s| s.attributes["url.path"] != "/mux") {
+        let path = span.attributes["url.path"].as_str().unwrap();
+        let status = if path.ends_with("/3") { 404 } else { 200 };
+        assert_eq!(span.attributes["http.response.status_code"], status);
+        if span.kind == "SERVER" {
+            let parent = sc.spans.iter().find(|p| Some(&p.span_id) == span.parent_span_id.as_ref()).unwrap();
+            assert_eq!(parent.attributes["url.path"], path);
+        }
+    }
+    assert_scenario(sc);
+}
