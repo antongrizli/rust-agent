@@ -80,5 +80,17 @@ async fn main() {
         Router::new().route("/b/{id}", get(|Path(id): Path<String>| async move { id }));
     tokio::spawn(async move { axum::serve(b, downstream).await.unwrap() });
     println!("ready");
-    axum::serve(a, upstream).await.unwrap();
+    let server = axum::serve(a, upstream);
+    if let Some(path) = std::env::var_os("STEADY_SHUTDOWN_FILE") {
+        server
+            .with_graceful_shutdown(async move {
+                while !std::path::Path::new(&path).exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+    } else {
+        server.await.unwrap();
+    }
 }
