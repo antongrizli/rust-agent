@@ -424,10 +424,199 @@ fn classify_qdrant_http(method: &str, path: &str) -> Option<SemanticEnrichment> 
     })
 }
 
-/// Classifies an outgoing HTTP/1.1 or HTTP/2 `CLIENT` span into a higher-level
-/// cloud or database semantic convention when recognized.
+/// Extracts a simple top-level JSON string field value (e.g. `"model":"gpt-4o"`)
+/// without parsing or retaining prompts, messages, or variables.
+fn json_str_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = body.find(&needle)?;
+    let rest = body[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    if val.is_empty() || val.len() > 128 || val.contains('\\') {
+        return None;
+    }
+    Some(val.to_owned())
+}
+
+fn classify_genai(method: &str, path: &str, meta: &HttpMeta) -> Option<SemanticEnrichment> {
+    if method != "POST" {
+        return None;
+    }
+    let host = meta
+        .host
+        .as_deref()
+        .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (system, op, path_model): (&str, &str, Option<String>) = if host == "api.openai.com" || host.ends_with(".openai.azure.com") {
+        let sys = if host.ends_with(".openai.azure.com") { "az.ai.openai" } else { "openai" };
+        let op = if path.contains("/chat/completions") {
+            "chat"
+        } else if path.contains("/responses") {
+            "responses"
+        } else if path.contains("/embeddings") {
+            "embeddings"
+        } else if path.contains("/completions") {
+            "text_completion"
+        } else {
+            return None;
+        };
+        (sys, op, None)
+    } else if host == "api.anthropic.com" && path.contains("/messages") {
+        ("anthropic", "chat", None)
+    } else if host == "generativelanguage.googleapis.com" && path.contains("/models/") {
+        // e.g. /v1beta/models/gemini-2.5-pro:generateContent
+        let after = path.split("/models/").nth(1)?;
+        let (m, act) = after.split_once(':').unwrap_or((after, "generate"));
+        let op = if act.contains("embed") { "embeddings" } else { "chat" };
+        ("gcp.gemini", op, Some(m.chars().take(128).collect()))
+    } else if path == "/api/chat" || path == "/api/generate" || path == "/api/embed" || path == "/api/embeddings" {
+        let op = if path.contains("embed") { "embeddings" } else { "chat" };
+        ("ollama", op, None)
+    } else {
+        return None;
+    };
+
+    let model = path_model.or_else(|| meta.body_preview.as_deref().and_then(|b| json_str_field(b, "model")));
+    let mut attrs = vec![
+        ("gen_ai.system", json!(system)),
+        ("gen_ai.operation.name", json!(op)),
+    ];
+    let span_name = match model {
+        Some(m) => {
+            attrs.push(("gen_ai.request.model", json!(m)));
+            Some(format!("{op} {m}"))
+        }
+        None => Some(format!("{op} {system}")),
+    };
+    Some(SemanticEnrichment { span_name, kind_override: None, attrs })
+}
+
+fn classify_gcp(method: &str, path: &str, meta: &HttpMeta) -> Option<SemanticEnrichment> {
+    let host = meta
+        .host
+        .as_deref()?
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let prefix = host.strip_suffix(".googleapis.com")?;
+    let service = match prefix {
+        "storage" => "GCS",
+        "pubsub" => "PubSub",
+        "firestore" => "Firestore",
+        "bigquery" => "BigQuery",
+        "spanner" => "Spanner",
+        "secretmanager" => "SecretManager",
+        _ => return None,
+    };
+    let mut attrs = vec![
+        ("cloud.provider", json!("gcp")),
+        ("rpc.system", json!("gcp-api")),
+        ("rpc.service", json!(service)),
+    ];
+    let mut kind_override = None;
+    let op = if service == "PubSub" {
+        attrs.push(("messaging.system", json!("gcp_pubsub")));
+        if path.ends_with(":publish") {
+            attrs.push(("messaging.operation.name", json!("publish")));
+            kind_override = Some("PRODUCER");
+            "publish"
+        } else if path.ends_with(":pull") {
+            attrs.push(("messaging.operation.name", json!("receive")));
+            kind_override = Some("CONSUMER");
+            "pull"
+        } else {
+            method
+        }
+    } else {
+        method
+    };
+    attrs.push(("rpc.method", json!(op)));
+    Some(SemanticEnrichment {
+        span_name: Some(format!("{service}.{op}")),
+        kind_override,
+        attrs,
+    })
+}
+
+fn classify_azure(method: &str, meta: &HttpMeta) -> Option<SemanticEnrichment> {
+    let host = meta
+        .host
+        .as_deref()?
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (service, msg_sys) = if host.ends_with(".blob.core.windows.net") {
+        ("AzureBlob", None)
+    } else if host.ends_with(".servicebus.windows.net") {
+        ("AzureServiceBus", Some("servicebus"))
+    } else if host.ends_with(".documents.azure.com") {
+        ("CosmosDB", None)
+    } else if host.ends_with(".vault.azure.net") {
+        ("KeyVault", None)
+    } else {
+        return None;
+    };
+    let mut attrs = vec![
+        ("cloud.provider", json!("azure")),
+        ("rpc.system", json!("azure-api")),
+        ("rpc.service", json!(service)),
+        ("rpc.method", json!(method)),
+    ];
+    if let Some(ms) = msg_sys {
+        attrs.push(("messaging.system", json!(ms)));
+    }
+    Some(SemanticEnrichment {
+        span_name: Some(format!("{service}.{method}")),
+        kind_override: None,
+        attrs,
+    })
+}
+
+fn classify_graphql(method: &str, path: &str, meta: &HttpMeta) -> Option<SemanticEnrichment> {
+    if method != "POST" || !path.to_ascii_lowercase().ends_with("/graphql") {
+        return None;
+    }
+    let body = meta.body_preview.as_deref()?;
+    if !body.contains("\"query\"") {
+        return None;
+    }
+    let op_name = json_str_field(body, "operationName");
+    let op_type = if body.contains("mutation") {
+        "mutation"
+    } else if body.contains("subscription") {
+        "subscription"
+    } else {
+        "query"
+    };
+    let mut attrs = vec![("graphql.operation.type", json!(op_type))];
+    let span_name = match op_name {
+        Some(n) => {
+            attrs.push(("graphql.operation.name", json!(n)));
+            Some(format!("graphql {op_type} {n}"))
+        }
+        None => Some(format!("graphql {op_type}")),
+    };
+    Some(SemanticEnrichment { span_name, kind_override: None, attrs })
+}
+
+/// Classifies an outgoing HTTP/1.1, HTTP/2, or HTTP/3 `CLIENT` span into a higher-level
+/// cloud, GenAI, GraphQL, or database semantic convention when recognized.
 pub(crate) fn enrich_http_client(method: &str, path: &str, meta: &HttpMeta) -> Option<SemanticEnrichment> {
+    if let Some(e) = classify_genai(method, path, meta) {
+        return Some(e);
+    }
     if let Some(e) = classify_aws(method, path, meta) {
+        return Some(e);
+    }
+    if let Some(e) = classify_gcp(method, path, meta) {
+        return Some(e);
+    }
+    if let Some(e) = classify_azure(method, meta) {
         return Some(e);
     }
     if let Some(e) = classify_clickhouse(meta) {
@@ -437,6 +626,9 @@ pub(crate) fn enrich_http_client(method: &str, path: &str, meta: &HttpMeta) -> O
         return Some(e);
     }
     if let Some(e) = classify_es_opensearch(method, path, meta) {
+        return Some(e);
+    }
+    if let Some(e) = classify_graphql(method, path, meta) {
         return Some(e);
     }
     None
@@ -557,5 +749,51 @@ mod tests {
         assert_eq!(attr(&qg, "db.system"), Some(&json!("qdrant")));
         assert_eq!(attr(&qg, "db.operation.name"), Some(&json!("Search")));
         assert!(enrich_grpc("payments.Billing", "Charge").is_none());
+    }
+
+    #[test]
+    fn genai_openai_anthropic_gemini_without_prompt_leak() {
+        let openai = HttpMeta {
+            host: Some("api.openai.com".into()),
+            body_preview: Some(r#"{"model":"gpt-4o","messages":[{"role":"user","content":"SECRET_PROMPT"}]}"#.into()),
+            ..Default::default()
+        };
+        let e1 = enrich_http_client("POST", "/v1/chat/completions", &openai).expect("openai");
+        assert_eq!(e1.span_name.as_deref(), Some("chat gpt-4o"));
+        assert_eq!(attr(&e1, "gen_ai.system"), Some(&json!("openai")));
+        assert_eq!(attr(&e1, "gen_ai.request.model"), Some(&json!("gpt-4o")));
+        assert!(!format!("{:?}", e1.attrs).contains("SECRET_PROMPT"));
+
+        let gemini = HttpMeta {
+            host: Some("generativelanguage.googleapis.com".into()),
+            ..Default::default()
+        };
+        let e2 = enrich_http_client("POST", "/v1beta/models/gemini-2.5-pro:generateContent", &gemini).expect("gemini");
+        assert_eq!(e2.span_name.as_deref(), Some("chat gemini-2.5-pro"));
+        assert_eq!(attr(&e2, "gen_ai.system"), Some(&json!("gcp.gemini")));
+    }
+
+    #[test]
+    fn gcp_azure_and_graphql_client_enrichment() {
+        let gcp = HttpMeta { host: Some("pubsub.googleapis.com".into()), ..Default::default() };
+        let eg = enrich_http_client("POST", "/v1/projects/p/topics/t:publish", &gcp).expect("gcp pubsub");
+        assert_eq!(eg.span_name.as_deref(), Some("PubSub.publish"));
+        assert_eq!(eg.kind_override, Some("PRODUCER"));
+        assert_eq!(attr(&eg, "cloud.provider"), Some(&json!("gcp")));
+
+        let az = HttpMeta { host: Some("acct.blob.core.windows.net".into()), ..Default::default() };
+        let ea = enrich_http_client("PUT", "/container/file.bin", &az).expect("azure blob");
+        assert_eq!(ea.span_name.as_deref(), Some("AzureBlob.PUT"));
+        assert_eq!(attr(&ea, "cloud.provider"), Some(&json!("azure")));
+
+        let gql = HttpMeta {
+            body_preview: Some(r#"{"operationName":"CreateOrder","query":"mutation CreateOrder { id }","variables":{"card":"SECRET"}}"#.into()),
+            ..Default::default()
+        };
+        let eq = enrich_http_client("POST", "/graphql", &gql).expect("graphql");
+        assert_eq!(eq.span_name.as_deref(), Some("graphql mutation CreateOrder"));
+        assert_eq!(attr(&eq, "graphql.operation.type"), Some(&json!("mutation")));
+        assert_eq!(attr(&eq, "graphql.operation.name"), Some(&json!("CreateOrder")));
+        assert!(!format!("{:?}", eq.attrs).contains("SECRET"));
     }
 }
