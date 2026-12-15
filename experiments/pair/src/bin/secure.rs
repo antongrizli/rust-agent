@@ -1,5 +1,5 @@
 //! TLS 1.3 over TCP and QUIC. The HTTP/3 fixture uses static QPACK.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "quic-observer"))]
 #[path = "../../../../sensors/rustls-quic/observer.rs"]
 mod observer;
 use quinn::{
@@ -63,7 +63,7 @@ async fn main() {
     if std::env::var("PAIR_AES_GCM").as_deref() == Ok("1") {
         provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "quic-observer"))]
     if !https {
         observer::observe_aes128(&mut provider);
     }
