@@ -426,7 +426,7 @@ int pthread_mutex_lock(pthread_mutex_t *mutex) {
     in_lock_hook = 0;
     return EINVAL;
   }
-  if (!active_mask || !lock_wait_threshold_ns || !real_pthread_mutex_trylock) {
+  if (!lock_wait_threshold_ns || !real_pthread_mutex_trylock) {
     int rc = real_pthread_mutex_lock(mutex);
     in_lock_hook = 0;
     return rc;
