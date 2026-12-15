@@ -29,7 +29,11 @@ static void *worker_fn(void *p)
     struct worker_arg *a = (struct worker_arg *)p;
     const char *tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const char *sid = "1111111111111111";
-    assert(tls_claim_lane() != NULL);
+    struct tls_lane *lane = tls_claim_lane();
+    assert(lane != NULL);
+    /* Force the first header across the boundary and the second into the prefix. */
+    atomic_store(&lane->tail, TLS_RING_BYTES - 7);
+    atomic_store(&lane->head, TLS_RING_BYTES - 7);
     pthread_barrier_wait(&both_claimed);
     assert(tls_enqueue_binary('R', a->ts1, (const void *)0x100000004ULL,
                               (const uint8_t *)a->msg1, strlen(a->msg1), 1, tid, sid, 1) == 1);
@@ -59,6 +63,34 @@ static void test_peer_identity(void)
     close(pair[1]);
 }
 
+/* Short events can burst beyond 256 entries without a concurrent reader.
+ * Repeated passes cross the end in both the payload and the header. */
+static void test_short_bursts(struct tls_lane *lane)
+{
+    uint8_t bytes[128];
+    for (unsigned round = 0; round < 8; round++) {
+        unsigned start = atomic_load(&lane->tail);
+        for (unsigned i = 0; i < 4096; i++) {
+            memset(bytes, i, sizeof(bytes));
+            assert(tls_enqueue_binary('R', i, NULL, bytes, 1 + i % sizeof(bytes),
+                                      0, NULL, NULL, 0));
+        }
+        assert(!atomic_load(&tls_ring_dropped));
+        for (unsigned i = 0; i < 4096; i++) {
+            unsigned len = 1 + i % sizeof(bytes);
+            const uint8_t *frame = tls_frame_at(0, start);
+            assert(tls_frame_ts(0, start) == i);
+            memset(bytes, i, sizeof(bytes));
+            assert(!memcmp(frame + 32, bytes, len));
+            start = tls_advance(start, 32 + len);
+        }
+        assert(start == atomic_load(&lane->head));
+        atomic_store(&lane->tail, start);
+    }
+    atomic_store(&lane->head, 0);
+    atomic_store(&lane->tail, 0);
+}
+
 int main(void)
 {
     test_peer_identity();
@@ -74,11 +106,32 @@ int main(void)
     /* Leave lane 0 allocated & empty (regression check: inactive lane must not replay). */
     struct tls_lane *lane = tls_claim_lane();
     assert(lane != NULL);
+    test_short_bursts(lane);
     /* Simulate a full lane. No stale payload may be replayed. */
-    atomic_store(&lane->head, TLS_RING_CAP);
+    uint8_t payload[CAP + 1];
+    memset(payload, 0xab, sizeof(payload));
+    const char *tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *sid = "1111111111111111";
+    for (unsigned i = 0; i < 256; i++)
+        assert(tls_enqueue_binary('W', i, NULL, payload, sizeof(payload), 1, tid, sid, 1));
+    assert(atomic_load(&lane->head) == TLS_RING_BYTES - 1);
+    assert(atomic_load(&tls_ring_dropped) == 0);
+    uint16_t captured;
+    uint32_t original;
+    memcpy(&captured, lane->items + 28, 2);
+    memcpy(&original, lane->items + 24, 4);
+    assert(captured == CAP && original == CAP + 1);
+    assert(!memcmp(lane->items + 80, payload, CAP));
     assert(tls_enqueue_binary('R', 1, NULL, (const uint8_t *)"x", 1, 0, NULL, NULL, 0) == 1);
     assert(atomic_load(&tls_ring_dropped) == 1);
-    atomic_store(&lane->head, 0);
+    assert(atomic_load(&lane->head) == TLS_RING_BYTES - 1);
+    /* Release one frame. A wrapped write must leave frame 2 intact. */
+    atomic_store(&lane->tail, TLS_FRAME_MAX);
+    assert(tls_enqueue_binary('W', 257, NULL, payload, CAP, 1, tid, sid, 1));
+    assert(atomic_load(&lane->head) == TLS_FRAME_MAX - 1);
+    assert(tls_frame_ts(0, TLS_FRAME_MAX) == 1);
+    assert(tls_frame_ts(0, TLS_RING_BYTES - 1) == 257);
+    atomic_store(&lane->tail, TLS_FRAME_MAX - 1);
     assert(setenv("RUST_AGENT_RING_STATS", "1", 1) == 0);
 
     assert(pthread_barrier_init(&both_claimed, NULL, 2) == 0);
@@ -121,6 +174,13 @@ int main(void)
         memcpy(&cap_len, buf + pos + 28, 2);
         size_t flen = 32 + (has_ctx ? 48 : 0) + cap_len;
         assert(pos + flen <= total);
+        assert(cap_len == 4 && has_ctx == (ts <= 2000));
+        if (has_ctx) {
+            assert(!memcmp(buf + pos + 32, tid, 32));
+            assert(!memcmp(buf + pos + 64, sid, 16));
+        }
+        assert(!memcmp(buf + pos + flen - 4, "msg", 3));
+        assert(buf[pos + flen - 1] == '0' + ts / 1000);
         assert(count < 8);
         seen_ts[count++] = ts;
         pos += flen;

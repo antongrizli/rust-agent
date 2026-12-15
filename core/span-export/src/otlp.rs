@@ -232,20 +232,32 @@ impl HttpTransport {
         stream.write_all(wire).map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
         let mut resp = [0u8; 256];
-        let n = stream.read(&mut resp).map_err(|e| e.to_string())?;
-        let status_line = std::str::from_utf8(&resp[..n])
-            .ok()
-            .and_then(|s| s.lines().next())
-            .unwrap_or("");
-        let code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0);
+        // A signal can interrupt a socket with SO_RCVTIMEO after the collector
+        // accepted the POST. Resume this response before considering a retry.
+        // Consume through the delimiter after "HTTP/1.x NNN", even on short reads.
+        let mut n = 0;
+        while n < 13 {
+            match stream.read(&mut resp[n..]) {
+                Ok(0) => return Err("truncated HTTP status".into()),
+                Ok(size) => n += size,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if !matches!(&resp[..9], b"HTTP/1.1 " | b"HTTP/1.0 ")
+            || !resp[9..12].iter().all(u8::is_ascii_digit)
+            || !matches!(resp[12], b' ' | b'\r' | b'\n')
+        {
+            return Err("invalid HTTP status".into());
+        }
+        let code = u16::from(resp[9] - b'0') * 100
+            + u16::from(resp[10] - b'0') * 10
+            + u16::from(resp[11] - b'0');
         if (200..300).contains(&code) {
             Ok(code)
         } else {
-            Err(format!("status {code} ({status_line})"))
+            let line = resp[..n].split(|&b| b == b'\n').next().unwrap_or_default();
+            Err(format!("status {code} ({})", String::from_utf8_lossy(line).trim_end()))
         }
     }
 
@@ -377,6 +389,48 @@ impl OtlpHttpExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_and_split_status_does_not_resend_the_batch() {
+        struct SplitResponse {
+            reads: usize,
+            written: Vec<u8>,
+            status: &'static [u8],
+        }
+
+        impl Write for SplitResponse {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Read for SplitResponse {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.status.read(&mut dst[..1])
+            }
+        }
+
+        let transport = HttpTransport::parse("http://localhost:4318", "/v1/traces", Duration::from_secs(1)).unwrap();
+        for (status, expected) in [
+            ("HTTP/1.1 200 OK\r\n", Some(200)),
+            ("HTTP/1.0 204\r\n", Some(204)),
+            ("HTTP/1.1 503 Busy\r\n", None),
+            ("HTTP/1.1 20", None),
+            ("HTTP/1.1 2000 Bad\r\n", None),
+        ] {
+            let mut stream = SplitResponse { reads: 0, written: vec![], status: status.as_bytes() };
+            assert_eq!(transport.exchange(&mut stream, b"post").ok(), expected);
+            assert_eq!(stream.written, b"post");
+        }
+    }
 
     #[test]
     fn reusing_http_buffer_replaces_body_and_length() {

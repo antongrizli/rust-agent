@@ -20,27 +20,28 @@
 #include <unistd.h>
 
 #define TLS_LANES 32
-#define TLS_RING_CAP 256
+#define TLS_FRAME_MAX (80u + CAP)
+#define TLS_RING_BYTES (256u * TLS_FRAME_MAX + 1u)
 #define TLS_BATCH_SIZE 65536
 
-struct tls_ring_item {
-    uint64_t ts;
-    uint64_t key;
-    uint32_t total_len;
-    uint16_t cap_len;
-    uint8_t dir;
-    uint8_t has_ctx;
-    uint8_t flags;
-    char trace_id[32];
-    char span_id[16];
-    uint8_t payload[CAP];
-};
+/* Keep one byte free to distinguish full from empty. A frame
+ * crossing the physical end stays contiguous in a single-frame extension.
+ * Its full length counts against capacity, so the next start skips the
+ * corresponding prefix and unread frames are never overwritten. */
+static inline unsigned tls_advance(unsigned pos, unsigned need)
+{
+    pos += need;
+    return pos >= TLS_RING_BYTES ? pos - TLS_RING_BYTES : pos;
+}
+
+_Static_assert(TLS_FRAME_MAX <= TLS_RING_BYTES && TLS_FRAME_MAX <= TLS_BATCH_SIZE,
+               "frame must fit both buffers");
 
 struct tls_lane {
     _Alignas(128) _Atomic unsigned head;
     _Atomic int claimed;
     _Alignas(128) _Atomic unsigned tail;
-    struct tls_ring_item *items; /* lazily mmap'd on first claim */
+    uint8_t *items; /* lazily mmap'd on first claim */
 };
 
 static struct tls_lane tls_lanes[TLS_LANES];
@@ -67,14 +68,14 @@ static struct tls_lane *tls_claim_lane(void)
         if (!atomic_compare_exchange_strong(&q->claimed, &free_slot, 1))
             continue;
         if (!q->items) {
-            size_t bytes = sizeof(struct tls_ring_item) * TLS_RING_CAP;
+            size_t bytes = TLS_RING_BYTES + TLS_FRAME_MAX;
             void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (mem == MAP_FAILED) {
                 atomic_store_explicit(&q->claimed, 0, memory_order_release);
                 return NULL;
             }
-            q->items = (struct tls_ring_item *)mem;
+            q->items = mem;
         }
         if (pthread_setspecific(tls_lane_key, q)) {
             tls_release_lane(q);
@@ -101,54 +102,48 @@ static int tls_enqueue_binary(char dir, uint64_t ts, const void *key,
     }
     unsigned pos = atomic_load_explicit(&q->head, memory_order_relaxed);
     unsigned tail = atomic_load_explicit(&q->tail, memory_order_acquire);
-    if (pos - tail >= TLS_RING_CAP) {
+    uint16_t cap = total_len > CAP ? CAP : (uint16_t)total_len;
+    unsigned off = has_ctx ? 80u : 32u;
+    unsigned need = off + cap;
+    unsigned available = (tail > pos ? tail : tail + TLS_RING_BYTES) - pos;
+    if (need >= available) {
         atomic_fetch_add_explicit(&tls_ring_dropped, 1, memory_order_relaxed);
         return 1;
     }
-    struct tls_ring_item *r = &q->items[pos & (TLS_RING_CAP - 1)];
-    size_t cap = total_len > CAP ? CAP : total_len;
-    r->ts = ts;
-    r->key = (uint64_t)(uintptr_t)key;
-    r->total_len = (uint32_t)total_len;
-    r->cap_len = (uint16_t)cap;
-    r->dir = (uint8_t)dir;
-    r->has_ctx = (uint8_t)(has_ctx ? 1 : 0);
-    r->flags = flags;
+    /* Store the final TLS1 wire image once. No alignment requirement. */
+    uint8_t *dst = q->items + pos;
+    uint64_t id = (uintptr_t)key;
+    uint32_t len = (uint32_t)total_len;
+    memcpy(dst, "\036TL1", 4);
+    dst[4] = (uint8_t)dir;
+    dst[5] = has_ctx != 0;
+    dst[6] = flags;
+    dst[7] = 0;
+    memcpy(dst + 8, &ts, 8);
+    memcpy(dst + 16, &id, 8);
+    memcpy(dst + 24, &len, 4);
+    memcpy(dst + 28, &cap, 2);
+    dst[30] = dst[31] = 0;
     if (has_ctx) {
-        memcpy(r->trace_id, tid, 32);
-        memcpy(r->span_id, sid, 16);
+        memcpy(dst + 32, tid, 32);
+        memcpy(dst + 64, sid, 16);
     }
-    memcpy(r->payload, buf, cap);
-    atomic_store_explicit(&q->head, pos + 1, memory_order_release);
+    if (cap)
+        memcpy(dst + off, buf, cap);
+    atomic_store_explicit(&q->head, tls_advance(pos, need), memory_order_release);
     return 1;
 }
 
-static size_t tls_encode_frame(uint8_t *dst, const struct tls_ring_item *r)
+static inline const uint8_t *tls_frame_at(unsigned lane, unsigned tail)
 {
-    /* TLS1 header: 32 bytes LE + optional 48 bytes ctx + cap_len raw bytes. */
-    dst[0] = 0x1e;
-    dst[1] = 'T';
-    dst[2] = 'L';
-    dst[3] = '1';
-    dst[4] = r->dir;
-    dst[5] = r->has_ctx;
-    dst[6] = r->flags;
-    dst[7] = 0;
-    memcpy(dst + 8, &r->ts, 8);
-    memcpy(dst + 16, &r->key, 8);
-    memcpy(dst + 24, &r->total_len, 4);
-    memcpy(dst + 28, &r->cap_len, 2);
-    dst[30] = 0;
-    dst[31] = 0;
-    size_t off = 32;
-    if (r->has_ctx) {
-        memcpy(dst + off, r->trace_id, 32);
-        off += 32;
-        memcpy(dst + off, r->span_id, 16);
-        off += 16;
-    }
-    memcpy(dst + off, r->payload, r->cap_len);
-    return off + r->cap_len;
+    return tls_lanes[lane].items + tail;
+}
+
+static inline uint64_t tls_frame_ts(unsigned lane, unsigned tail)
+{
+    uint64_t ts;
+    memcpy(&ts, tls_frame_at(lane, tail) + 8, sizeof(ts));
+    return ts;
 }
 
 static int tls_write_batch(const uint8_t *buf, size_t len)
@@ -202,8 +197,7 @@ static void *tls_flush_loop(void *unused)
         unsigned active_n = 0;
         for (unsigned i = 0; i < TLS_LANES; i++) {
             struct tls_lane *q = &tls_lanes[i];
-            if (!q->items)
-                continue;
+            /* Acquire head before observing the lazily published items pointer. */
             unsigned t = atomic_load_explicit(&q->tail, memory_order_relaxed);
             unsigned h = atomic_load_explicit(&q->head, memory_order_acquire);
             if (h != t) {
@@ -228,26 +222,28 @@ static void *tls_flush_loop(void *unused)
         while (total < 256 && active_n > 0) {
             unsigned best_pos = 0;
             unsigned best_lane = active_idx[0];
-            uint64_t best_ts = tls_lanes[best_lane].items[tails[best_lane] & (TLS_RING_CAP - 1)].ts;
+            uint64_t best_ts = tls_frame_ts(best_lane, tails[best_lane]);
             for (unsigned k = 1; k < active_n; k++) {
                 unsigned ln = active_idx[k];
-                uint64_t ts = tls_lanes[ln].items[tails[ln] & (TLS_RING_CAP - 1)].ts;
+                uint64_t ts = tls_frame_ts(ln, tails[ln]);
                 if (ts < best_ts) {
                     best_ts = ts;
                     best_lane = ln;
                     best_pos = k;
                 }
             }
-            const struct tls_ring_item *it =
-                &tls_lanes[best_lane].items[tails[best_lane] & (TLS_RING_CAP - 1)];
-            size_t need = 32 + (it->has_ctx ? 48 : 0) + it->cap_len;
+            const uint8_t *frame = tls_frame_at(best_lane, tails[best_lane]);
+            uint16_t cap;
+            memcpy(&cap, frame + 28, sizeof(cap));
+            unsigned need = (frame[5] ? 80u : 32u) + cap;
             if (TLS_BATCH_SIZE - used < need) {
                 if (!tls_write_batch(batch, used))
                     goto failed;
                 used = 0;
             }
-            used += tls_encode_frame(batch + used, it);
-            tails[best_lane]++;
+            memcpy(batch + used, frame, need);
+            used += need;
+            tails[best_lane] = tls_advance(tails[best_lane], need);
             total++;
             if (tails[best_lane] == heads[best_lane]) {
                 active_idx[best_pos] = active_idx[--active_n];
