@@ -74,6 +74,9 @@ static inline uint32_t hint_idx(word p) {
 }
 
 static __thread struct task_ctx rayon_ctx;
+static __thread struct task_ctx thread_ctx;
+__attribute__((unused)) static _Atomic uint64_t metric_os_threads_created;
+__attribute__((unused)) static _Atomic uint64_t metric_os_threads_active;
 
 __attribute__((unused)) static void record_spawn_hint(word p, const struct task_ctx *ctx) {
   uint32_t idx = hint_idx(p);
@@ -148,6 +151,57 @@ static inline void apply_tls_ctx(const struct task_ctx *c) {
     if (tls_clear_ctx)
       tls_clear_ctx();
   }
+}
+
+static int capture_active_ctx(struct task_ctx *out) {
+  if (current.task && current.ctx.valid == 1) {
+    *out = current.ctx;
+    return 1;
+  }
+  if (rayon_ctx.valid == 1) {
+    *out = rayon_ctx;
+    return 1;
+  }
+  if (thread_ctx.valid == 1) {
+    *out = thread_ctx;
+    return 1;
+  }
+  pthread_once(&bridge_once, resolve_bridge);
+  if (tls_get_ctx) {
+    struct task_ctx c = {.valid = 0};
+    if (tls_get_ctx(c.trace_id, c.span_id, &c.flags)) {
+      c.valid = 1;
+      *out = c;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+struct thread_tramp_arg {
+  void *(*start_routine)(void *);
+  void *arg;
+  struct task_ctx inherited;
+};
+
+static void *thread_trampoline(void *raw) {
+  struct thread_tramp_arg *ta = (struct thread_tramp_arg *)raw;
+  void *(*fn)(void *) = ta->start_routine;
+  void *arg = ta->arg;
+  struct task_ctx inh = ta->inherited;
+  free(ta);
+
+  __atomic_fetch_add(&metric_os_threads_active, 1, __ATOMIC_RELAXED);
+  struct task_ctx prev = thread_ctx;
+  if (inh.valid == 1) {
+    thread_ctx = inh;
+    apply_tls_ctx(&thread_ctx);
+  }
+  void *ret = fn(arg);
+  thread_ctx = prev;
+  apply_tls_ctx(prev.valid == 1 ? &prev : NULL);
+  __atomic_fetch_sub(&metric_os_threads_active, 1, __ATOMIC_RELAXED);
+  return ret;
 }
 
 #include "waker.h"
@@ -292,6 +346,39 @@ void free(void *p) {
   if (real_free)
     real_free(p);
 }
+
+typedef int (*pthread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static pthread_create_fn real_pthread_create;
+static pthread_once_t pthread_once_resolve = PTHREAD_ONCE_INIT;
+
+static void resolve_pthread(void) {
+  real_pthread_create = (pthread_create_fn)dlsym(RTLD_NEXT, "pthread_create");
+}
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                   void *(*start_routine)(void *), void *arg) {
+  pthread_once(&pthread_once_resolve, resolve_pthread);
+  if (!real_pthread_create)
+    return EAGAIN;
+  __atomic_fetch_add(&metric_os_threads_created, 1, __ATOMIC_RELAXED);
+  struct task_ctx inh = {.valid = 0};
+  if (active_mask && capture_active_ctx(&inh)) {
+    pthread_once(&alloc_once, resolve_alloc);
+    struct thread_tramp_arg *ta = real_malloc
+        ? (struct thread_tramp_arg *)real_malloc(sizeof(*ta))
+        : NULL;
+    if (ta) {
+      ta->start_routine = start_routine;
+      ta->arg = arg;
+      ta->inherited = inh;
+      int rc = real_pthread_create(thread, attr, thread_trampoline, ta);
+      if (rc != 0 && real_free)
+        real_free(ta);
+      return rc;
+    }
+  }
+  return real_pthread_create(thread, attr, start_routine, arg);
+}
 #endif
 
 /* ---------- Exported C ABI for libtls_preload.so ---------- */
@@ -356,6 +443,8 @@ rust_agent_resolve_outgoing_context(char *trace_id_out, char *span_id_out,
     current.dispatched.valid = 0;
   } else if (rayon_ctx.valid == 1) {
     picked = rayon_ctx;
+  } else if (thread_ctx.valid == 1) {
+    picked = thread_ctx;
   } else {
     if (current.task)
       current.dispatched.valid = 0;

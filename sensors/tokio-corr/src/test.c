@@ -78,6 +78,31 @@ static void driver_poll(word *task) {
   assert(rust_agent_resolve_outgoing_context(t, s, &f) == 0);
 }
 
+static void *thread_child_b(void *arg) {
+  int *ok = (int *)arg;
+  char t[33], s[17];
+  uint8_t f = 0;
+  if (stub_active == 1 &&
+      rust_agent_resolve_outgoing_context(t, s, &f) == 1 &&
+      strcmp(t, "22222222222222222222222222222222") == 0 &&
+      strcmp(s, "bbbbbbbbbbbbbbbb") == 0 && f == 1) {
+    *ok = 1;
+  }
+  return NULL;
+}
+
+static void *thread_child_a(void *arg) {
+  int *ok = (int *)arg;
+  struct task_ctx inh = {.valid = 0};
+  assert(capture_active_ctx(&inh) == 1);
+  struct thread_tramp_arg *tb = malloc(sizeof(*tb));
+  tb->start_routine = thread_child_b;
+  tb->arg = ok;
+  tb->inherited = inh;
+  thread_trampoline(tb);
+  return NULL;
+}
+
 int main(void) {
   active_mask = 3;
   fake_task_a[2] = (word)fake_vtable;
@@ -188,6 +213,20 @@ int main(void) {
   rust_agent_rayon_exit_job();
   assert(stub_active == 0);
   assert(rust_agent_resolve_outgoing_context(NULL, NULL, NULL) == 0);
+
+  /* 9. OS thread propagation (pthread_create trampoline: Tokio -> thread A -> thread B) */
+  {
+    int nested_ok = 0;
+    struct thread_tramp_arg *ta = malloc(sizeof(*ta));
+    ta->start_routine = thread_child_a;
+    ta->arg = &nested_ok;
+    ta->inherited = parent;
+    thread_trampoline(ta);
+    assert(nested_ok == 1);
+    assert(stub_active == 0);
+    assert(thread_ctx.valid == 0);
+    assert(__atomic_load_n(&metric_os_threads_active, __ATOMIC_RELAXED) == 0);
+  }
 
   printf("tokio_corr unit tests: ok\n");
   return 0;
