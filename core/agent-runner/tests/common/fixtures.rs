@@ -725,7 +725,7 @@ pub fn scenario_kafka(base_wall_ns: u128, service: &str) -> SensorScenario {
         base_wall_ns,
         "fd:42",
         kafka_fetch_res_v4(8, "orders.events", &batch),
-        None,
+        srv_ctx.clone(),
     )));
 
     // Each fetch must recover the producer context from the encoded record alone.
@@ -763,7 +763,7 @@ pub fn scenario_kafka(base_wall_ns: u128, service: &str) -> SensorScenario {
             base_wall_ns,
             "fd:42",
             kafka_fetch_res_v4(id, "orders.events", &encoded),
-            None,
+            srv_ctx.clone(),
         )));
     }
 
@@ -851,7 +851,7 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
         base_wall_ns,
         "fd:52",
         hmsg.into_bytes(),
-        None,
+        srv_ctx.clone(),
     )));
 
     // AMQP Basic.Publish -> Basic.Deliver
@@ -879,8 +879,8 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
     del_wire.extend(amqp_header_frame(1, 4, &amqp_tp));
     del_wire.extend(amqp_frame(3, 1, b"data"));
 
-    spans.extend(dec.push_parsed_line(line('W', 30_000, base_wall_ns, "fd:53", pub_wire, srv_ctx)));
-    spans.extend(dec.push_parsed_line(line('R', 35_000, base_wall_ns, "fd:54", del_wire, None)));
+    spans.extend(dec.push_parsed_line(line('W', 30_000, base_wall_ns, "fd:53", pub_wire, srv_ctx.clone())));
+    spans.extend(dec.push_parsed_line(line('R', 35_000, base_wall_ns, "fd:54", del_wire, srv_ctx.clone())));
 
     spans.extend(dec.push_parsed_line(line(
         'W',

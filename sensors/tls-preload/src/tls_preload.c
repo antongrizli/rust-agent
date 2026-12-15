@@ -347,6 +347,8 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
                 fast_rand_hex(sid, 8);
                 if (tokio_bind(tid, sid, fl)) {
                     rust_agent_set_context(tid, sid, fl);
+                    /* Only this read owns the new consumer ID. Later reads inherit it. */
+                    dir = 'B';
                 }
             }
         }

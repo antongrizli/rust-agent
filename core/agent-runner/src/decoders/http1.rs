@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone)]
 pub struct Line {
+    /// B is a read with a newly bound broker consumer ID, normalized at dispatch.
     pub dir: char,
     pub ts: u64,
     pub conn: String,
@@ -69,7 +70,7 @@ pub fn is_request_prefix(b: &[u8]) -> bool {
 
 pub fn parse_line(l: &str, wall_ns: u128) -> Option<Line> {
     let mut p = l.splitn(6, ' ');
-    let dir = p.next()?.chars().next().filter(|c| *c == 'R' || *c == 'W')?;
+    let dir = p.next()?.chars().next().filter(|c| matches!(*c, 'R' | 'W' | 'B'))?;
     let ts = p.next()?.parse().ok()?;
     let tid_field = p.next()?; // thread id or tid@trace_id-span_id-flags
     let parent_ctx = parse_tid_ctx(tid_field);

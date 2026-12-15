@@ -115,10 +115,11 @@ static int tls_enqueue_binary(char dir, uint64_t ts, const void *key,
     uint64_t id = (uintptr_t)key;
     uint32_t len = (uint32_t)total_len;
     memcpy(dst, "\036TL1", 4);
-    dst[4] = (uint8_t)dir;
+    /* Preserve R for older readers. Byte 7 marks a fresh broker binding. */
+    dst[4] = (uint8_t)(dir == 'B' ? 'R' : dir);
     dst[5] = has_ctx != 0;
     dst[6] = flags;
-    dst[7] = 0;
+    dst[7] = dir == 'B';
     memcpy(dst + 8, &ts, 8);
     memcpy(dst + 16, &id, 8);
     memcpy(dst + 24, &len, 4);

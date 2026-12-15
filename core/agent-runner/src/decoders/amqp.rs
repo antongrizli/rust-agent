@@ -40,6 +40,16 @@ impl AmqpDecoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
+        self.process_with_binding(l, out, next_id, &mut false);
+    }
+
+    pub(crate) fn process_with_binding(
+        &mut self,
+        l: &Line,
+        out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+        bound: &mut bool,
+    ) {
         let buf = &l.payload;
         let mut pos = 0;
         if buf.len() >= 8 && &buf[..8] == b"AMQP\x00\x00\x09\x01" {
@@ -60,7 +70,7 @@ impl AmqpDecoder {
             let frame = &buf[payload_start..payload_end];
             match ftype {
                 1 => self.handle_method(l, channel, frame),
-                2 => self.handle_header(l, channel, frame, out, next_id),
+                2 => self.handle_header(l, channel, frame, out, next_id, bound),
                 _ => {} // Never inspect frame type 3 (Content-Body) or heartbeats.
             }
             pos = payload_end + 1;
@@ -135,6 +145,7 @@ impl AmqpDecoder {
         frame: &[u8],
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
+        bound: &mut bool,
     ) {
         if frame.len() < 14 {
             return;
@@ -158,12 +169,7 @@ impl AmqpDecoder {
                 (None, None) => (next_id(16), next_id(8), None, 1),
             }
         } else {
-            match (wire_ctx, &p.parent_ctx) {
-                (Some((t, s, f)), Some((in_t, in_s, _))) if in_t == &t => (t, in_s.clone(), Some(s), f),
-                (Some((t, s, f)), _) => (t, next_id(8), Some(s), f),
-                (None, Some((in_t, in_s, in_f))) => (in_t.clone(), in_s.clone(), None, *in_f),
-                (None, None) => (next_id(16), next_id(8), None, 1),
-            }
+            super::consumer_context(wire_ctx, l.parent_ctx.as_ref(), bound, next_id)
         };
 
         let destination = if !p.exchange.is_empty() {

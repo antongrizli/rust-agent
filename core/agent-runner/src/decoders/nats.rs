@@ -23,6 +23,16 @@ impl NatsDecoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
+        self.process_with_binding(l, out, next_id, &mut false);
+    }
+
+    pub(crate) fn process_with_binding(
+        &self,
+        l: &Line,
+        out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+        bound: &mut bool,
+    ) {
         let buf = &l.payload;
         let mut pos = 0;
         while pos < buf.len() {
@@ -74,12 +84,7 @@ impl NatsDecoder {
                     (None, None) => (next_id(16), next_id(8), None, 1),
                 }
             } else {
-                match (wire_ctx, &l.parent_ctx) {
-                    (Some((t, s, f)), Some((in_t, in_s, _))) if in_t == &t => (t, in_s.clone(), Some(s), f),
-                    (Some((t, s, f)), _) => (t, next_id(8), Some(s), f),
-                    (None, Some((in_t, in_s, in_f))) => (in_t.clone(), in_s.clone(), None, *in_f),
-                    (None, None) => (next_id(16), next_id(8), None, 1),
-                }
+                super::consumer_context(wire_ctx, l.parent_ctx.as_ref(), bound, next_id)
             };
 
             let op = if is_producer { "publish" } else { "receive" };
@@ -206,19 +211,22 @@ mod tests {
         hmsg.extend_from_slice(body);
         hmsg.extend_from_slice(b"\r\n");
 
-        dec.process(
+        dec.process_with_binding(
             &Line {
                 dir: 'R',
                 ts: 100,
                 conn: "fd:5".into(),
-                payload: hmsg,
+                payload: hmsg.repeat(2),
                 wall_ns: 100,
                 parent_ctx: Some((tid.into(), bound_sid.into(), 1)),
             },
             &mut spans,
             &mut next_id,
+            &mut true,
         );
-        assert_eq!(spans.len(), 1);
+        assert_eq!(spans.len(), 2);
+        assert_ne!(spans[1].span_id, bound_sid);
+        assert_eq!(spans[1].parent_span_id.as_deref(), Some(pub_sid));
         assert_eq!(spans[0].kind, "CONSUMER");
         assert_eq!(spans[0].trace_id, tid);
         assert_eq!(spans[0].span_id, bound_sid);

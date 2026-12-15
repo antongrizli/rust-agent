@@ -8,7 +8,7 @@ mkdir -p target
 out=$(mktemp -d "$PWD/target/all-sensors.XXXXXX")
 echo "Results $out"
 docker run --rm --platform "$platform" --network none \
-    -v "$PWD:/src:ro" -v "$bundle:/agent:ro" -v "$out:/out" -v "$target_volume:/target" \
+    -e CHECKOUT_INLINE="${CHECKOUT_INLINE:-1}" -v "$PWD:/src:ro" -v "$bundle:/agent:ro" -v "$out:/out" -v "$target_volume:/target" \
     -v rust-agent-registry:/usr/local/cargo/registry -w /tmp "$image" timeout 300 sh -ec '
     CARGO_TARGET_DIR=/target/http-events cargo build --manifest-path /src/core/agent-runner/Cargo.toml --locked --offline --release --example sensor_cost
     bench=/target/http-events/release/examples/sensor_cost

@@ -75,8 +75,9 @@ async fn checkout(
         if dir == b'W' {
             stream.as_ref().write_all(&bytes).unwrap();
         } else {
-            // Broker delivery runs outside the publishing task.
-            if matches!(id, 42 | 52 | 54) {
+            // Exercise both inline delivery and an independent consumer thread.
+            if matches!(id, 42 | 52 | 54) && std::env::var("CHECKOUT_INLINE").as_deref() == Ok("0")
+            {
                 delivery.send((stream.clone(), bytes)).unwrap();
                 continue;
             }

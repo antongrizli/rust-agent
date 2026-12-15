@@ -123,11 +123,14 @@ fn kafka_producer_consumer_and_codecs_hierarchy() {
             .iter()
             .any(|s| s.kind == "PRODUCER" && s.name == "orders.events publish")
     );
-    assert!(
-        sc.spans
-            .iter()
-            .any(|s| s.kind == "CONSUMER" && s.name == "orders.events receive")
-    );
+    // Plain, gzip, Snappy and LZ4 fetches all inherit the same HTTP task.
+    let deliveries: BTreeSet<_> = sc.spans.iter()
+        .filter(|s| s.kind == "CONSUMER" && s.name == "orders.events receive")
+        .map(|s| &s.span_id)
+        .collect();
+    assert_eq!(deliveries.len(), 4);
+    let server = sc.spans.iter().find(|s| s.kind == "SERVER").unwrap();
+    assert!(!deliveries.contains(&server.span_id));
     assert_scenario(sc);
 }
 

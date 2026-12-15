@@ -35,7 +35,7 @@ static void *worker_fn(void *p)
     atomic_store(&lane->tail, TLS_RING_BYTES - 7);
     atomic_store(&lane->head, TLS_RING_BYTES - 7);
     pthread_barrier_wait(&both_claimed);
-    assert(tls_enqueue_binary('R', a->ts1, (const void *)0x100000004ULL,
+    assert(tls_enqueue_binary(a->ts1 == 1000 ? 'B' : 'R', a->ts1, (const void *)0x100000004ULL,
                               (const uint8_t *)a->msg1, strlen(a->msg1), 1, tid, sid, 1) == 1);
     assert(tls_enqueue_binary('W', a->ts2, (const void *)0x100000004ULL,
                               (const uint8_t *)a->msg2, strlen(a->msg2), 0, NULL, NULL, 0) == 1);
@@ -174,6 +174,8 @@ int main(void)
         memcpy(&cap_len, buf + pos + 28, 2);
         size_t flen = 32 + (has_ctx ? 48 : 0) + cap_len;
         assert(pos + flen <= total);
+        assert(buf[pos + 4] == (has_ctx ? 'R' : 'W'));
+        assert(buf[pos + 7] == (ts == 1000));
         assert(cap_len == 4 && has_ctx == (ts <= 2000));
         if (has_ctx) {
             assert(!memcmp(buf + pos + 32, tid, 32));

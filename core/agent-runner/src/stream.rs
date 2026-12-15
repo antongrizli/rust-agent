@@ -801,7 +801,11 @@ impl LiveDecoder {
         }
     }
 
-    fn dispatch(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+    fn dispatch(&mut self, mut line: http1::Line, out: &mut Vec<SpanRecord>) {
+        let mut bound = line.dir == 'B';
+        if bound {
+            line.dir = 'R';
+        }
         self.last_ts = self.last_ts.max(line.ts);
         if line.dir == 'W'
             && let Some(rest) = line.payload.strip_prefix(b"PEER ")
@@ -845,13 +849,13 @@ impl LiveDecoder {
                 self.mysql.process(&line, out, &mut next_id);
             }
             if self.nats_enabled {
-                self.nats.process(&line, out, &mut next_id);
+                self.nats.process_with_binding(&line, out, &mut next_id, &mut bound);
             }
             if self.kafka_enabled {
-                self.kafka.process(&line, out, &mut next_id);
+                self.kafka.process_with_binding(&line, out, &mut next_id, &mut bound);
             }
             if self.rabbitmq_enabled {
-                self.amqp.process(&line, out, &mut next_id);
+                self.amqp.process_with_binding(&line, out, &mut next_id, &mut bound);
             }
             if self.mongodb_enabled {
                 self.mongo.process(&line, out, &mut next_id);
@@ -919,7 +923,7 @@ impl LiveDecoder {
 
     /// Append completed spans to a caller-owned buffer for reuse between events.
     pub fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
-        if line.dir == 'R' {
+        if matches!(line.dir, 'R' | 'B') {
             let body = line.payload.len().saturating_sub(15);
             if let Some(prev) = self.pending_r.remove(&line.conn) {
                 let is_dup = prev.payload.len() == line.payload.len()
@@ -1013,6 +1017,7 @@ pub fn read_tls1_frame(r: &mut impl std::io::Read, wall_ns: u128) -> std::io::Re
     if (dir != 'R' && dir != 'W') || cap_len > 4096 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TLS1 header"));
     }
+    let dir = if dir == 'R' && has_ctx && hdr[7] == 1 { 'B' } else { dir };
     let parent_ctx = if has_ctx {
         let mut cbuf = [0u8; 48];
         r.read_exact(&mut cbuf)?;
@@ -1392,6 +1397,12 @@ mod tests {
         }
         let tid = "cccccccccccccccccccccccccccccccc";
         let sid = "4444444444444444";
+        let mut broker = enc_tls1(b'R', 90, 4, Some((tid, sid, 1)), b"MSG a 1 0\r\n\r\n");
+        broker[7] = 1;
+        let bound = read_tls1_frame(&mut broker.as_slice(), 0).unwrap().unwrap();
+        assert_eq!(bound.dir, 'B');
+        assert_eq!(bound.parent_ctx, Some((tid.into(), sid.into(), 1)));
+        assert_eq!(http1::parse_line("B 90 1 0x4 0 ", 0).unwrap().dir, 'B');
         let wire = [
             enc_tls1(b'R', 100, 0x100000004, Some((tid, sid, 1)), b"GET /bin HTTP/1.1\r\n\r\n"),
             enc_tls1(b'W', 110, 0x100000005, Some((tid, sid, 1)), b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"),
