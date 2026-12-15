@@ -492,57 +492,63 @@ fn extract_traceparent_from_record_batch(batch: &[u8]) -> Option<(String, String
     if batch.len() < 62 || batch[16] != 2 {
         return None;
     }
-    // Compression bits (bits 0..2 of attributes at offset 21..23): 0 = uncompressed.
+    // Compression bits (bits 0..2 of attributes at offset 21..23):
+    // 0 = uncompressed, 1 = GZIP, 2 = Snappy, 3 = LZ4, 4 = ZSTD.
     let attrs = i16::from_be_bytes([batch[21], batch[22]]);
-    if attrs & 0x07 != 0 {
-        return None;
-    }
+    let codec = attrs & 0x07;
     let rec_count = i32::from_be_bytes([batch[57], batch[58], batch[59], batch[60]]);
     if rec_count <= 0 {
         return None;
     }
-    let mut i = 61;
+    let decompressed;
+    let records: &[u8] = if codec == 0 {
+        &batch[61..]
+    } else {
+        decompressed = crate::decoders::kafka_codec::decompress_kafka_records(codec, &batch[61..])?;
+        &decompressed
+    };
+    let mut i = 0;
     // Record: length(varint), attributes(1), timestampDelta(varint), offsetDelta(varint),
     // keyLength(varint), key, valueLength(varint), value, headersCount(varint), headers...
-    let _rec_len = read_varint(batch, &mut i)?;
-    if i >= batch.len() {
+    let _rec_len = read_varint(records, &mut i)?;
+    if i >= records.len() {
         return None;
     }
     i += 1; // record attributes
-    let _ts_delta = read_varint(batch, &mut i)?;
-    let _off_delta = read_varint(batch, &mut i)?;
-    let key_len = read_varint(batch, &mut i)?;
+    let _ts_delta = read_varint(records, &mut i)?;
+    let _off_delta = read_varint(records, &mut i)?;
+    let key_len = read_varint(records, &mut i)?;
     if key_len > 0 {
         i = i.checked_add(key_len as usize)?;
     }
-    if i > batch.len() {
+    if i > records.len() {
         return None;
     }
-    let val_len = read_varint(batch, &mut i)?;
+    let val_len = read_varint(records, &mut i)?;
     if val_len > 0 {
         i = i.checked_add(val_len as usize)?;
     }
-    if i > batch.len() {
+    if i > records.len() {
         return None;
     }
-    let hdr_count = read_varint(batch, &mut i)?;
+    let hdr_count = read_varint(records, &mut i)?;
     for _ in 0..hdr_count.clamp(0, 64) {
-        let klen = read_varint(batch, &mut i)?;
-        if klen < 0 || i + (klen as usize) > batch.len() {
+        let klen = read_varint(records, &mut i)?;
+        if klen < 0 || i + (klen as usize) > records.len() {
             return None;
         }
-        let k = std::str::from_utf8(&batch[i..i + klen as usize]).ok()?;
+        let k = std::str::from_utf8(&records[i..i + klen as usize]).ok()?;
         i += klen as usize;
-        let vlen = read_varint(batch, &mut i)?;
+        let vlen = read_varint(records, &mut i)?;
         if vlen < 0 {
             continue;
         }
         let vlen = vlen as usize;
-        if i + vlen > batch.len() {
+        if i + vlen > records.len() {
             return None;
         }
         if k.eq_ignore_ascii_case("traceparent")
-            && let Ok(v) = std::str::from_utf8(&batch[i..i + vlen])
+            && let Ok(v) = std::str::from_utf8(&records[i..i + vlen])
             && let Some(ctx) = parse_traceparent(v)
         {
             return Some(ctx);
@@ -847,5 +853,42 @@ mod tests {
         assert_eq!(spans[1].kind, "CONSUMER");
         assert_eq!(spans[1].name, "payments.events receive");
         assert_eq!(spans[1].attributes["messaging.kafka.message.offset"], 9042);
+    }
+
+    #[test]
+    fn extracts_traceparent_from_gzip_and_lz4_compressed_record_batches() {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "2222222222222222";
+        let tp = format!("00-{tid}-{sid}-01");
+        let plain = record_batch_v2(b"k", b"v", &tp);
+        let records = &plain[61..];
+
+        // GZIP-compressed batch (codec = 1)
+        let mut gz = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff, 0x01];
+        let rlen = records.len() as u16;
+        gz.extend_from_slice(&rlen.to_le_bytes());
+        gz.extend_from_slice(&(!rlen).to_le_bytes());
+        gz.extend_from_slice(records);
+        gz.extend_from_slice(&[0u8; 8]);
+        let mut gz_batch = plain[..61].to_vec();
+        gz_batch[21..23].copy_from_slice(&1i16.to_be_bytes());
+        gz_batch.extend_from_slice(&gz);
+        assert_eq!(
+            extract_traceparent_from_record_batch(&gz_batch),
+            Some((tid.into(), sid.into(), 1))
+        );
+
+        // LZ4-compressed batch (codec = 3)
+        let mut lz4 = vec![0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82];
+        lz4.extend_from_slice(&((records.len() as u32) | 0x8000_0000).to_le_bytes());
+        lz4.extend_from_slice(records);
+        lz4.extend_from_slice(&0u32.to_le_bytes());
+        let mut lz4_batch = plain[..61].to_vec();
+        lz4_batch[21..23].copy_from_slice(&3i16.to_be_bytes());
+        lz4_batch.extend_from_slice(&lz4);
+        assert_eq!(
+            extract_traceparent_from_record_batch(&lz4_batch),
+            Some((tid.into(), sid.into(), 1))
+        );
     }
 }

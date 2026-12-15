@@ -6,6 +6,7 @@ pub mod http1;
 pub mod http2;
 pub mod http3;
 pub mod kafka;
+pub mod kafka_codec;
 pub mod mongodb;
 pub mod mysql;
 pub mod nats;
