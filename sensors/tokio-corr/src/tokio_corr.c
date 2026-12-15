@@ -91,6 +91,10 @@ __attribute__((unused)) static _Atomic uint64_t metric_mutex_contentions_total;
 static uint64_t long_poll_threshold_ns = 50ULL * 1000ULL * 1000ULL;
 /* Default 10ms threshold for OS mutex contention detection (RUST_AGENT_LOCK_WAIT_MS=0 disables). */
 static uint64_t lock_wait_threshold_ns = 10ULL * 1000ULL * 1000ULL;
+/* Default 5ms threshold for blocking fsync/fdatasync inside Tokio poll (RUST_AGENT_FSYNC_MS=0 disables). */
+static uint64_t fsync_threshold_ns = 5ULL * 1000ULL * 1000ULL;
+/* Default 16 MiB threshold for large single-allocation anomaly spans (RUST_AGENT_LARGE_ALLOC_MB=0 disables). */
+static size_t large_alloc_threshold_bytes = 16ULL * 1024ULL * 1024ULL;
 
 static inline uint64_t tc_now_mono_ns(void) {
   struct timespec ts;
@@ -177,6 +181,25 @@ static void record_lock_contention(void *mutex, uint64_t dur_ns) {
     char rec[96];
     int n = snprintf(rec, sizeof(rec), "LOCK %llu %p",
                      (unsigned long long)dur_ns, mutex);
+    if (n > 0)
+      emit_runtime_event(rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1);
+  }
+}
+
+static void record_blocking_fsync(int fd, uint64_t dur_ns) {
+  if (fsync_threshold_ns && dur_ns >= fsync_threshold_ns) {
+    char rec[96];
+    int n = snprintf(rec, sizeof(rec), "FSYN %llu %d",
+                     (unsigned long long)dur_ns, fd);
+    if (n > 0)
+      emit_runtime_event(rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1);
+  }
+}
+
+static void record_large_alloc(size_t size) {
+  if (large_alloc_threshold_bytes && size >= large_alloc_threshold_bytes) {
+    char rec[64];
+    int n = snprintf(rec, sizeof(rec), "ALOC %zu", size);
     if (n > 0)
       emit_runtime_event(rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1);
   }
@@ -389,6 +412,9 @@ void *malloc(size_t size) {
   if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
                        size >= 16 && size <= 16384, 0)) {
     record_spawn_hint((word)p, &current.ctx);
+  } else if (__builtin_expect(p && large_alloc_threshold_bytes &&
+                              size >= large_alloc_threshold_bytes, 0)) {
+    record_large_alloc(size);
   }
   return p;
 }
@@ -495,6 +521,36 @@ int pthread_mutex_lock(pthread_mutex_t *mutex) {
   if (rc == 0)
     record_lock_contention((void *)mutex, dur);
   in_lock_hook = 0;
+  return rc;
+}
+
+typedef int (*fsync_fn)(int);
+static fsync_fn real_fsync;
+static fsync_fn real_fdatasync;
+
+int fsync(int fd) {
+  if (!real_fsync)
+    real_fsync = (fsync_fn)dlsym(RTLD_NEXT, "fsync");
+  if (!real_fsync)
+    return -1;
+  if (__builtin_expect(!current.task || !fsync_threshold_ns, 1))
+    return real_fsync(fd);
+  uint64_t t0 = tc_now_mono_ns();
+  int rc = real_fsync(fd);
+  record_blocking_fsync(fd, tc_now_mono_ns() - t0);
+  return rc;
+}
+
+int fdatasync(int fd) {
+  if (!real_fdatasync)
+    real_fdatasync = (fsync_fn)dlsym(RTLD_NEXT, "fdatasync");
+  if (!real_fdatasync)
+    return -1;
+  if (__builtin_expect(!current.task || !fsync_threshold_ns, 1))
+    return real_fdatasync(fd);
+  uint64_t t0 = tc_now_mono_ns();
+  int rc = real_fdatasync(fd);
+  record_blocking_fsync(fd, tc_now_mono_ns() - t0);
   return rc;
 }
 
@@ -767,6 +823,16 @@ __attribute__((constructor)) static void tokio_corr_init(void) {
   if (lw && lw[0]) {
     unsigned long long ms = strtoull(lw, NULL, 10);
     lock_wait_threshold_ns = ms * 1000000ULL;
+  }
+  const char *fs = getenv("RUST_AGENT_FSYNC_MS");
+  if (fs && fs[0]) {
+    unsigned long long ms = strtoull(fs, NULL, 10);
+    fsync_threshold_ns = ms * 1000000ULL;
+  }
+  const char *la = getenv("RUST_AGENT_LARGE_ALLOC_MB");
+  if (la && la[0]) {
+    unsigned long long mb = strtoull(la, NULL, 10);
+    large_alloc_threshold_bytes = (size_t)(mb * 1024ULL * 1024ULL);
   }
   const char *disable = getenv("RUST_AGENT_DISABLE_TOKIO_CORR");
   if (disable && disable[0] == '1')

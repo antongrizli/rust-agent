@@ -27,6 +27,62 @@ impl RuntimeDecoder {
         if l.dir != 'W' {
             return;
         }
+        if let Some(r) = l.payload.strip_prefix(b"FSYN ") {
+            let text = String::from_utf8_lossy(r);
+            let mut parts = text.split_whitespace();
+            let Some(dur_ns) = parts.next().and_then(|s| s.parse::<u64>().ok()) else { return };
+            let fd = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            let (trace_id, span_id, parent_span_id, trace_flags) = match &l.parent_ctx {
+                Some((t, parent, f)) => (t.clone(), next_id(8), Some(parent.clone()), *f),
+                None => (next_id(16), next_id(8), None, 1),
+            };
+            let mut attributes = BTreeMap::new();
+            attributes.insert("agent.runtime.source".into(), json!(self.source));
+            attributes.insert("error.type".into(), json!("blocking_async_io"));
+            attributes.insert("io.fsync.duration_ms".into(), json!((dur_ns as f64) / 1_000_000.0));
+            attributes.insert("io.fd".into(), json!(fd));
+            out.push(SpanRecord {
+                service_name: self.service.clone(),
+                trace_id,
+                span_id,
+                parent_span_id,
+                trace_flags,
+                kind: "INTERNAL".into(),
+                name: "tokio.blocking_fsync".into(),
+                start_unix_ns: (l.wall_ns as u64).saturating_sub(dur_ns),
+                duration_ns: dur_ns,
+                status: "ERROR".into(),
+                outcome: Some("blocking_async_io".into()),
+                attributes,
+            });
+            return;
+        }
+        if let Some(r) = l.payload.strip_prefix(b"ALOC ") {
+            let Some(bytes) = String::from_utf8_lossy(r).trim().parse::<u64>().ok() else { return };
+            let (trace_id, span_id, parent_span_id, trace_flags) = match &l.parent_ctx {
+                Some((t, parent, f)) => (t.clone(), next_id(8), Some(parent.clone()), *f),
+                None => (next_id(16), next_id(8), None, 1),
+            };
+            let mut attributes = BTreeMap::new();
+            attributes.insert("agent.runtime.source".into(), json!(self.source));
+            attributes.insert("memory.alloc.bytes".into(), json!(bytes));
+            attributes.insert("memory.alloc.mb".into(), json!((bytes as f64) / (1024.0 * 1024.0)));
+            out.push(SpanRecord {
+                service_name: self.service.clone(),
+                trace_id,
+                span_id,
+                parent_span_id,
+                trace_flags,
+                kind: "INTERNAL".into(),
+                name: "memory.large_alloc".into(),
+                start_unix_ns: l.wall_ns as u64,
+                duration_ns: 0,
+                status: "UNSET".into(),
+                outcome: Some("large_alloc".into()),
+                attributes,
+            });
+            return;
+        }
         if let Some(r) = l.payload.strip_prefix(b"PANC ") {
             let addr = String::from_utf8_lossy(r).trim().to_owned();
             let (trace_id, span_id, parent_span_id, trace_flags) = match &l.parent_ctx {
@@ -182,5 +238,38 @@ mod tests {
         assert_eq!(p_out[0].parent_span_id.as_deref(), Some("abcdef1234567890"));
         assert_eq!(p_out[0].attributes["exception.type"], "panic");
         assert_eq!(p_out[0].attributes["rust.panic.exception_address"], "0x7f009999");
+
+        // Blocking fsync & large allocation
+        let mut r_out = vec![];
+        dec.process(
+            &Line {
+                dir: 'W',
+                ts: 400_000_000,
+                conn: "0x2".into(),
+                payload: b"FSYN 9000000 17".to_vec(),
+                wall_ns: 400_000_000,
+                parent_ctx: Some(("1234567890abcdef1234567890abcdef".into(), "abcdef1234567890".into(), 1)),
+            },
+            &mut r_out,
+            &mut next_id,
+        );
+        dec.process(
+            &Line {
+                dir: 'W',
+                ts: 500_000_000,
+                conn: "0x2".into(),
+                payload: b"ALOC 33554432".to_vec(),
+                wall_ns: 500_000_000,
+                parent_ctx: Some(("1234567890abcdef1234567890abcdef".into(), "abcdef1234567890".into(), 1)),
+            },
+            &mut r_out,
+            &mut next_id,
+        );
+        assert_eq!(r_out.len(), 2);
+        assert_eq!(r_out[0].name, "tokio.blocking_fsync");
+        assert_eq!(r_out[0].status, "ERROR");
+        assert_eq!(r_out[0].attributes["io.fsync.duration_ms"], 9.0);
+        assert_eq!(r_out[1].name, "memory.large_alloc");
+        assert_eq!(r_out[1].attributes["memory.alloc.mb"], 32.0);
     }
 }

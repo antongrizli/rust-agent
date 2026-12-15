@@ -298,6 +298,17 @@ int main(void) {
     assert(strstr(json_buf, "\"contentions_total\":") != NULL);
   }
 
+  /* 13. Blocking fsync on async executor & large allocation anomaly */
+  {
+    int before_ev = stub_rt_events;
+    record_blocking_fsync(17, 8ULL * 1000ULL * 1000ULL);
+    assert(stub_rt_events == before_ev + 1);
+    assert(strncmp(stub_last_rt, "FSYN 8000000 17", 15) == 0);
+    record_large_alloc(32ULL * 1024ULL * 1024ULL);
+    assert(stub_rt_events == before_ev + 2);
+    assert(strncmp(stub_last_rt, "ALOC 33554432", 13) == 0);
+  }
+
   printf("tokio_corr unit tests: ok\n");
   return 0;
 }
