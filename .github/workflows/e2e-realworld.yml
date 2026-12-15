@@ -70,6 +70,7 @@ jobs:
           docker rm -f vw-test
           python3 scripts/e2e/verify_jaeger_v2.py \
             --service vaultwarden-ci \
+            --forbid-orphans --allow-root-kind SERVER,CLIENT \
             --expect-op "GET /alive=2" \
             --expect-op "POST /identity/accounts/prelogin=3"
 
@@ -114,6 +115,7 @@ jobs:
           '
           python3 scripts/e2e/verify_jaeger_v2.py \
             --service axum-web-ci \
+            --forbid-orphans --allow-root-kind SERVER,CLIENT \
             --expect-op "GET /v1/health=1" \
             --expect-op "POST /v1/auth/login=2" \
             --expect-op "GET /v1/users=5" \
@@ -163,6 +165,7 @@ jobs:
           '
           python3 scripts/e2e/verify_jaeger_v2.py \
             --service ecommerce-ci \
+            --forbid-orphans --allow-root-kind SERVER,CLIENT,CONSUMER \
             --expect-op "GET /health/db=2" \
             --expect-op "POST /auth/login=2" \
             --expect-op "POST /products=5" \

@@ -21,10 +21,14 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /tmp/test_rings
           /tmp/test_rings
 
-      - name: Run Rust unit tests (span-export & agent-runner)
+      - name: Run Rust unit & 18-sensor hierarchy tests (span-export & agent-runner)
         run: |
           cargo test --manifest-path core/span-export/Cargo.toml --lib
           cargo test --manifest-path core/agent-runner/Cargo.toml --release
+
+      - name: Run Jaeger v2 verifier unit tests
+        run: |
+          python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py -v
 
       - name: Build native sensors & agent-runner (x86_64)
         run: |
