@@ -563,6 +563,21 @@ rust_agent_get_runtime_metrics(uint64_t out[7]) {
   out[6] = __atomic_load_n(&metric_mutex_contentions_total, __ATOMIC_RELAXED);
 }
 
+static int format_runtime_metrics_json(char *buf, size_t cap) {
+  uint64_t m[7] = {0};
+  rust_agent_get_runtime_metrics(m);
+  return snprintf(
+      buf, cap,
+      "{\"tokio\":{\"polls_total\":%llu,\"long_polls_total\":%llu,"
+      "\"tasks_created\":%llu,\"tasks_dropped\":%llu},"
+      "\"os_threads\":{\"created\":%llu,\"active\":%llu},"
+      "\"mutex\":{\"contentions_total\":%llu}}\n",
+      (unsigned long long)m[0], (unsigned long long)m[1],
+      (unsigned long long)m[2], (unsigned long long)m[3],
+      (unsigned long long)m[4], (unsigned long long)m[5],
+      (unsigned long long)m[6]);
+}
+
 #ifndef TOKIO_CORR_UNIT_TEST
 /* ---------- ELF PT_GNU_RELRO 2-stage validator & patcher ---------- */
 
@@ -670,6 +685,26 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   return 1;
 }
 
+static unsigned long long runtime_metrics_interval_ms;
+
+static void *runtime_metrics_loop(void *arg) {
+  (void)arg;
+  struct timespec ts = {
+      .tv_sec = (time_t)(runtime_metrics_interval_ms / 1000ULL),
+      .tv_nsec = (long)((runtime_metrics_interval_ms % 1000ULL) * 1000000ULL),
+  };
+  for (;;) {
+    nanosleep(&ts, NULL);
+    char line[384];
+    int n = format_runtime_metrics_json(line, sizeof(line));
+    if (n > 0) {
+      ssize_t _ = write(STDERR_FILENO, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+      (void)_;
+    }
+  }
+  return NULL;
+}
+
 __attribute__((constructor)) static void tokio_corr_init(void) {
   const char *lp = getenv("RUST_AGENT_LONG_POLL_MS");
   if (lp && lp[0]) {
@@ -685,5 +720,18 @@ __attribute__((constructor)) static void tokio_corr_init(void) {
   if (disable && disable[0] == '1')
     return;
   dl_iterate_phdr(scan, NULL);
+  const char *rm = getenv("RUST_AGENT_RUNTIME_METRICS_MS");
+  if (rm && rm[0]) {
+    unsigned long long ms = strtoull(rm, NULL, 10);
+    if (ms >= 200) {
+      runtime_metrics_interval_ms = ms;
+      pthread_once(&pthread_once_resolve, resolve_pthread);
+      if (real_pthread_create) {
+        pthread_t th;
+        if (real_pthread_create(&th, NULL, runtime_metrics_loop, NULL) == 0)
+          pthread_detach(th);
+      }
+    }
+  }
 }
 #endif

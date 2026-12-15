@@ -285,6 +285,12 @@ int main(void) {
     uint64_t m[7] = {0};
     rust_agent_get_runtime_metrics(m);
     assert(m[6] >= 1); /* mutex_contentions_total */
+    char json_buf[384];
+    int jn = format_runtime_metrics_json(json_buf, sizeof(json_buf));
+    assert(jn > 0);
+    assert(strstr(json_buf, "\"polls_total\":") != NULL);
+    assert(strstr(json_buf, "\"long_polls_total\":") != NULL);
+    assert(strstr(json_buf, "\"contentions_total\":") != NULL);
   }
 
   printf("tokio_corr unit tests: ok\n");

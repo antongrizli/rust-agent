@@ -601,6 +601,9 @@ fn main() -> ExitCode {
     if use_tokio_corr {
         preload_libs.push(tokio_corr_lib.display().to_string());
         cmd.env("RUST_AGENT_CAPTURE_PLAIN_HTTP", "1");
+        if sensors.metrics && o.cfg.otlp.metrics_endpoint.is_some() {
+            cmd.env("RUST_AGENT_RUNTIME_METRICS_MS", "5000");
+        }
     }
         if has(Strategy::Preload) {
             let cfg_file = tmp.join("agent.json");
