@@ -48,6 +48,11 @@ static word fake_task_a[4];
 static word fake_task_b[4];
 static int inner_poll_saw_ctx;
 
+static void slow_poll(word *task) {
+  (void)task;
+  usleep(200);
+}
+
 static void inner_poll(word *task) {
   (void)task;
   /* During nested poll of unlinked task B, tls_ctx must be cleared (no leak from A!). */
@@ -264,7 +269,7 @@ int main(void) {
     hooks[0].poll = second_poll;
     /* Re-bind task A with ctx first */
     put_task((word)fake_task_a, &parent);
-    hooks[0].poll = inner_poll;
+    hooks[0].poll = slow_poll;
     observed_poll(fake_task_a);
     assert(stub_rt_events > before_ev);
     assert(strncmp(stub_last_rt, "TPOL ", 5) == 0);

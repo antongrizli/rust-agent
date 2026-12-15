@@ -12,12 +12,15 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <link.h>
+#include <linux/futex.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -402,9 +405,11 @@ void free(void *p) {
 
 typedef int (*pthread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 typedef int (*pthread_mutex_lock_fn)(pthread_mutex_t *);
+typedef long (*syscall_fn)(long, ...);
 static pthread_create_fn real_pthread_create;
 static pthread_mutex_lock_fn real_pthread_mutex_lock;
 static pthread_mutex_lock_fn real_pthread_mutex_trylock;
+static syscall_fn real_syscall;
 static pthread_once_t pthread_once_resolve = PTHREAD_ONCE_INIT;
 static __thread int in_lock_hook;
 
@@ -412,6 +417,53 @@ static void resolve_pthread(void) {
   real_pthread_create = (pthread_create_fn)dlsym(RTLD_NEXT, "pthread_create");
   real_pthread_mutex_lock = (pthread_mutex_lock_fn)dlsym(RTLD_NEXT, "pthread_mutex_lock");
   real_pthread_mutex_trylock = (pthread_mutex_lock_fn)dlsym(RTLD_NEXT, "pthread_mutex_trylock");
+  real_syscall = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
+}
+
+/* Intercepts contended futex waits used by modern Rust std::sync::Mutex (1.62+) and parking_lot.
+ * Uncontended locks stay in userspace CAS and never invoke SYS_futex (0% fast-path overhead).
+ * Filters timeout == NULL to ignore timed condvar/park sleeps and capture genuine lock waits. */
+long syscall(long number, ...) {
+  va_list ap;
+  va_start(ap, number);
+  long a1 = va_arg(ap, long);
+  long a2 = va_arg(ap, long);
+  long a3 = va_arg(ap, long);
+  long a4 = va_arg(ap, long);
+  long a5 = va_arg(ap, long);
+  long a6 = va_arg(ap, long);
+  va_end(ap);
+
+  if (__builtin_expect(in_lock_hook, 0)) {
+    if (!real_syscall)
+      real_syscall = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
+    return real_syscall ? real_syscall(number, a1, a2, a3, a4, a5, a6) : -1;
+  }
+  in_lock_hook = 1;
+  pthread_once(&pthread_once_resolve, resolve_pthread);
+  if (!real_syscall) {
+    in_lock_hook = 0;
+    errno = ENOSYS;
+    return -1;
+  }
+  int is_futex_lock_wait = 0;
+  if (number == SYS_futex && lock_wait_threshold_ns && a4 == 0 /* timeout == NULL */) {
+    int op = (int)(a2 & 0x7f);
+    if (op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET)
+      is_futex_lock_wait = 1;
+  }
+  if (!is_futex_lock_wait) {
+    long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
+    in_lock_hook = 0;
+    return rc;
+  }
+  uint64_t t0 = tc_now_mono_ns();
+  long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
+  uint64_t dur = tc_now_mono_ns() - t0;
+  if (dur >= lock_wait_threshold_ns)
+    record_lock_contention((void *)(uintptr_t)a1, dur);
+  in_lock_hook = 0;
+  return rc;
 }
 
 int pthread_mutex_lock(pthread_mutex_t *mutex) {
