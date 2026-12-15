@@ -1,5 +1,7 @@
 mod config;
 mod decoders;
+#[allow(dead_code)]
+mod memfd_inject;
 mod sampler;
 mod strategy;
 mod stream;
@@ -14,8 +16,9 @@ use span_export::{
 };
 use std::{
     env, fs,
+    ffi::CString,
     io::{BufRead, BufReader, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
@@ -367,6 +370,11 @@ fn main() -> ExitCode {
     let openssl_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_OPENSSL_LIB", "libagent_openssl.so", is_musl);
     let tls_preload_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_TLS_PRELOAD_LIB", "libtls_preload.so", is_musl);
     let tokio_corr_lib = resolve_sensor_lib(&bin_dir, "RUST_AGENT_TOKIO_CORR_LIB", "libtokio_corr.so", is_musl);
+    let static_sensor_bin = env::var_os("RUST_AGENT_STATIC_SENSOR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tool("static-sensor.bin"));
+    let allow_static_memfd = env::var("RUST_AGENT_NO_STATIC_MEMFD").ok().as_deref() != Some("1");
     let needed = elf["dt_needed"].as_array().cloned().unwrap_or_default();
     let libssl_name = needed.iter().filter_map(Value::as_str).find(|n| n.starts_with("libssl")).map(str::to_owned);
     let marker = |m: &str| elf["markers"][m].as_bool().unwrap_or(false);
@@ -404,6 +412,7 @@ fn main() -> ExitCode {
         bpf_ok: host["bpf_fs_accessible"].as_bool().unwrap_or(false) && host["tracefs_accessible"].as_bool().unwrap_or(false),
         preload_lib: preload_lib.exists(),
         tls_preload_lib: tls_preload_lib.exists(),
+        static_sensor_blob: allow_static_memfd && static_sensor_bin.exists(),
         tower_bin: tool("tower-events").exists(),
         bpftrace: in_path("bpftrace"),
         ring_uprobe: ring_bin.exists() && ring_obj.exists(),
@@ -430,7 +439,8 @@ fn main() -> ExitCode {
     let ebpf = has(Strategy::EbpfOpenssl) || has(Strategy::EbpfRustls) || has(Strategy::EbpfTcp);
     let mut notes: Vec<String> = vec![];
 
-    let mut tls_fifo: Option<(fs::File, thread::JoinHandle<(usize, LiveDecoder)>)> = None;
+    let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(usize, LiveDecoder)>)> = None;
+    let mut memfd_parent_fds: Vec<i32> = vec![];
 
     let mut cmd = if ebpf {
         let mut c = Command::new("sh");
@@ -605,9 +615,115 @@ fn main() -> ExitCode {
                 }
                 (count, dec)
             });
-            tls_fifo = Some((rw_wake, handle));
+            tls_fifo = Some((Some(rw_wake), handle));
         } else {
             notes.push("tls_fifo_setup_failed".into());
+        }
+    }
+    if has(Strategy::StaticMemfd) {
+        let hv = &elf["hook_vaddrs"];
+        let vaddr = |k: &str| hv[k].as_u64().unwrap_or(0);
+        let enc_v = vaddr("aes_gcm_enc_kernel").max(vaddr("aesni_gcm_encrypt"));
+        let dec_v = vaddr("aes_gcm_dec_kernel").max(vaddr("aesni_gcm_decrypt"));
+        let gmult_v = vaddr("gcm_gmult_clmul");
+        let cc_seal_v = vaddr("chacha20_poly1305_seal").max(vaddr("chacha20_poly1305_seal_sse41"));
+        let cc_open_v = vaddr("chacha20_poly1305_open").max(vaddr("chacha20_poly1305_open_sse41"));
+        let mut sflags = memfd_inject::FLAG_SECCOMP_TRAP;
+        if sensors.tls_rustls && ((enc_v != 0 && dec_v != 0) || (cc_seal_v != 0 && cc_open_v != 0)) {
+            sflags |= memfd_inject::FLAG_RUSTLS;
+        }
+        if sensors.traceparent_inject {
+            sflags |= memfd_inject::FLAG_INJECT_W3C;
+        }
+        if sensors.http_plain || sensors.postgres || sensors.redis || sensors.mysql || sensors.nats
+            || sensors.kafka || sensors.rabbitmq || sensors.mongodb || sensors.cql || sensors.websocket || sensors.grpc
+        {
+            sflags |= memfd_inject::FLAG_PLAIN_HTTP;
+        }
+        if sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && marker("/src/runtime/task/harness.rs")) {
+            sflags |= memfd_inject::FLAG_TOKIO_CORR;
+        }
+        match (fs::read(&target), fs::read(&static_sensor_bin), memfd_inject::create_pipe()) {
+            (Ok(elf_bytes), Ok(payload), Ok((pipe_read, pipe_write))) => {
+                let scfg = memfd_inject::StaticSensorConfig {
+                    out_fd: pipe_write as u64,
+                    flags: sflags,
+                    enc_vaddr: enc_v,
+                    dec_vaddr: dec_v,
+                    gmult_vaddr: gmult_v,
+                    cc_seal_vaddr: cc_seal_v,
+                    cc_open_vaddr: cc_open_v,
+                    cc_seal_avx2: vaddr("chacha20_poly1305_seal_avx2"),
+                    cc_open_avx2: vaddr("chacha20_poly1305_open_avx2"),
+                    ..Default::default()
+                };
+                match memfd_inject::inject_static_elf(&elf_bytes, &payload, scfg)
+                    .and_then(|patched| memfd_inject::write_memfd(&patched))
+                {
+                    Ok(memfd) => {
+                        memfd_parent_fds.push(pipe_write);
+                        memfd_parent_fds.push(memfd);
+                        let argv: Vec<CString> = o.cmd.iter()
+                            .map(|s| CString::new(s.as_bytes()).unwrap_or_else(|_| CString::new("").unwrap()))
+                            .collect();
+                        let envp: Vec<CString> = env::vars()
+                            .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap_or_else(|_| CString::new("").unwrap()))
+                            .collect();
+                        unsafe {
+                            cmd.pre_exec(move || {
+                                memfd_inject::exec_memfd(memfd, &argv, &envp)
+                                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                            });
+                        }
+                        let b_tls = batcher.clone();
+                        let so_tls = sampled_out.clone();
+                        let (svc, is_rustls) = (svc_name.clone(), facts.rustls_ring);
+                        let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_cql, s_ws, s_sq, s_q) = (
+                            sensors.http_server, sensors.http_client, sensors.traceparent_extract,
+                            sensors.postgres, sensors.redis, sensors.mysql, sensors.nats,
+                            sensors.kafka, sensors.rabbitmq, sensors.mongodb, sensors.cql,
+                            sensors.websocket, sensors.sqlite, sensors.quic,
+                        );
+                        let handle = thread::spawn(move || {
+                            let mut dec = LiveDecoder::new_auto(
+                                svc,
+                                if is_rustls { "static_memfd_rustls" } else { "static_memfd_seccomp" }.into(),
+                                is_rustls,
+                            )
+                            .with_sensors(s_srv, s_cli, s_tp)
+                            .with_postgres(s_pg).with_redis(s_rd).with_mysql(s_my)
+                            .with_nats(s_na).with_kafka(s_kf).with_rabbitmq(s_rmq)
+                            .with_mongodb(s_mongo).with_cql(s_cql).with_websocket(s_ws)
+                            .with_sqlite(s_sq).with_http3(s_q);
+                            let mut count = 0usize;
+                            let mut r = BufReader::with_capacity(65536, pipe_read);
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                match r.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                if trimmed.is_empty() { continue; }
+                                count += 1;
+                                for span in dec.push_line(now_ns(), trimmed) {
+                                    if sampler.should_sample(&span) { b_tls.enqueue(span); }
+                                    else { so_tls.fetch_add(1, Ordering::Relaxed); }
+                                }
+                            }
+                            (count, dec)
+                        });
+                        tls_fifo = Some((None, handle));
+                        notes.push("static_memfd=active".into());
+                    }
+                    Err(e) => {
+                        memfd_inject::close_fd(pipe_write);
+                        notes.push(format!("static_memfd_failed={e}"));
+                    }
+                }
+            }
+            _ => notes.push("static_memfd_setup_failed".into()),
         }
     }
     let has_tokio = marker("/src/runtime/task/harness.rs");
@@ -650,8 +766,19 @@ fn main() -> ExitCode {
         }
         cmd.stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => { eprintln!("rust-agent-run: {target}: {e}"); return ExitCode::from(127); }
+            Ok(c) => {
+                for fd in memfd_parent_fds.drain(..) {
+                    memfd_inject::close_fd(fd);
+                }
+                c
+            }
+            Err(e) => {
+                for fd in memfd_parent_fds.drain(..) {
+                    memfd_inject::close_fd(fd);
+                }
+                eprintln!("rust-agent-run: {target}: {e}");
+                return ExitCode::from(127);
+            }
         };
         let pid = child.id();
 
@@ -781,9 +908,11 @@ fn main() -> ExitCode {
     };
     let _ = tee.join();
     let mut crash_spans = 0usize;
-    if let Some((mut wake, h)) = tls_fifo {
-        let _ = writeln!(wake, "__RUST_AGENT_EOF__");
-        let _ = wake.flush();
+    if let Some((wake_opt, h)) = tls_fifo {
+        if let Some(mut wake) = wake_opt {
+            let _ = writeln!(wake, "__RUST_AGENT_EOF__");
+            let _ = wake.flush();
+        }
         if let Ok((n, mut dec)) = h.join() {
             let fatal_sig = exit_sig.or_else(|| dec.crash_signal()).filter(|s| *s != 15 && *s != 2);
             let tail_spans = if let Some(sig) = fatal_sig {

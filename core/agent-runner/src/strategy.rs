@@ -3,6 +3,7 @@
 pub enum Strategy {
     Preload,
     PreloadTls,
+    StaticMemfd,
     Tower,
     EbpfOpenssl,
     EbpfRustls,
@@ -14,6 +15,7 @@ impl Strategy {
         match self {
             Strategy::Preload => "ld_preload",
             Strategy::PreloadTls => "ld_preload_tls",
+            Strategy::StaticMemfd => "static_memfd",
             Strategy::Tower => "tower_events",
             Strategy::EbpfOpenssl => "ebpf_openssl",
             Strategy::EbpfRustls => "ebpf_rustls_ring",
@@ -51,6 +53,7 @@ pub struct Facts {
     pub bpf_ok: bool,
     pub preload_lib: bool,
     pub tls_preload_lib: bool,
+    pub static_sensor_blob: bool,
     pub tower_bin: bool,
     pub bpftrace: bool,
     pub ring_uprobe: bool,
@@ -74,9 +77,15 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     if tls_capture {
         out.push(Strategy::PreloadTls);
     }
+    let static_memfd = !f.pt_interp
+        && f.static_sensor_blob
+        && (mode == Mode::Preload || (mode == Mode::Auto && !openssl_ok && !rustls_ok));
+    if static_memfd {
+        out.push(Strategy::StaticMemfd);
+    }
     let ebpf_tls = matches!(mode, Mode::Auto | Mode::Ebpf) && (openssl_ok || rustls_ok);
     // Avoid duplicate spans in Auto mode when TLS plaintext capture is already active.
-    if (mode == Mode::Tower || (mode == Mode::Auto && !tls_capture && !ebpf_tls)) && tower {
+    if (mode == Mode::Tower || (mode == Mode::Auto && !tls_capture && !static_memfd && !ebpf_tls)) && tower {
         out.push(Strategy::Tower);
     }
     match mode {
@@ -175,5 +184,12 @@ mod tests {
     fn boringssl_auto_selects_preload_tls() {
         let f = Facts { boringssl: true, tls_preload_lib: true, bpf_ok: false, ..dynamic() };
         assert_eq!(select(&f, Mode::Auto), [Strategy::Preload, Strategy::PreloadTls]);
+    }
+
+    #[test]
+    fn static_binary_uses_static_memfd_without_bpf() {
+        let f = Facts { pt_interp: false, rustls_ring: true, static_sensor_blob: true, bpf_ok: false, ..Default::default() };
+        assert_eq!(select(&f, Mode::Auto), [Strategy::StaticMemfd]);
+        assert_eq!(select(&f, Mode::Preload), [Strategy::StaticMemfd]);
     }
 }
