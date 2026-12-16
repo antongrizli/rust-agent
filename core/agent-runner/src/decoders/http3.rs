@@ -127,6 +127,9 @@ fn decode_qpack(block: &[u8], allow_truncated: bool) -> Option<Vec<(String, Stri
         let step = if (b & 0x80) != 0 {
             // Indexed Field Line: 1 T Index(6+)
             let is_static = (b & 0x40) != 0;
+            if allow_truncated && !is_static {
+                return None;
+            }
             read_prefixed_int_checked(block, &mut i, 6).map(|idx| {
                 if is_static && let Some((k, v)) = qpack_static(idx) {
                     out.push((k.to_owned(), v.to_owned()));
@@ -135,6 +138,9 @@ fn decode_qpack(block: &[u8], allow_truncated: bool) -> Option<Vec<(String, Stri
         } else if (b & 0x40) != 0 {
             // Literal Field Line With Name Reference: 01 N T NameIdx(4+) H ValueLen(7+)
             let is_static = (b & 0x10) != 0;
+            if allow_truncated && !is_static {
+                return None;
+            }
             read_prefixed_int_checked(block, &mut i, 4).and_then(|idx| {
                 let val = read_qpack_str_checked(block, &mut i, 7)?;
                 if is_static && let Some((k, _)) = qpack_static(idx) {
@@ -145,8 +151,15 @@ fn decode_qpack(block: &[u8], allow_truncated: bool) -> Option<Vec<(String, Stri
         } else if (b & 0x20) != 0 {
             // Literal Field Line With Literal Name: 001 N H NameLen(3+) H ValueLen(7+)
             read_qpack_str_checked(block, &mut i, 3).and_then(|name| {
+                let name = name.to_ascii_lowercase();
+                // A second identity field is ambiguous even if its value is cut.
+                if allow_truncated && matches!(name.as_str(), "traceparent" | ":method" | ":path")
+                    && out.iter().any(|(key, _)| key == &name)
+                {
+                    return Err(QpackErr::Invalid);
+                }
                 let val = read_qpack_str_checked(block, &mut i, 7)?;
-                out.push((name.to_ascii_lowercase(), val));
+                out.push((name, val));
                 Ok(())
             })
         } else if allow_truncated {
@@ -171,7 +184,20 @@ pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> 
 /// Decodes only complete field lines from a truncated static-QPACK request prefix.
 /// Malformed encodings (e.g., invalid Huffman padding) still reject the entire block.
 fn decode_qpack_prefix(block: &[u8]) -> Option<Vec<(String, String)>> {
-    decode_qpack(block, true)
+    let fields = decode_qpack(block, true)?;
+    let (mut method, mut path, mut context) = (false, false, false);
+    for (name, value) in &fields {
+        match name.as_str() {
+            ":method" if !method && !value.is_empty() => method = true,
+            ":path" if !path && !value.is_empty() => path = true,
+            "traceparent" if !context && value.len() == 55 && parse_traceparent(value).is_some() => {
+                context = true;
+            }
+            ":method" | ":path" | ":status" | "traceparent" => return None,
+            _ => {}
+        }
+    }
+    (method && path && context).then_some(fields)
 }
 
 type StreamKey = (u64, char, u64);
@@ -420,6 +446,7 @@ fn h3_headers(stream_data: &[u8]) -> Vec<&[u8]> {
 }
 
 struct PendingH3 {
+    partial_headers: bool,
     is_server: bool,
     wall_ns: u128,
     ts: u64,
@@ -740,9 +767,6 @@ impl Http3Decoder {
                 _ => {}
             }
         }
-        if truncated && ctx.is_none() {
-            return;
-        }
         if let (Some(method), Some(path)) = (method, path) {
             let is_server = l.dir == 'R';
             let mut key = (conn.to_owned(), is_server, stream_id);
@@ -787,6 +811,7 @@ impl Http3Decoder {
             self.pending.insert(
                 key,
                 PendingH3 {
+                    partial_headers: truncated,
                     is_server,
                     wall_ns: start.wall_ns,
                     ts: start.ts,
@@ -861,6 +886,9 @@ impl Http3Decoder {
             (None, _, _) => (next_id(16), next_id(8), None, 1),
         };
         let mut attributes = BTreeMap::new();
+        if p.partial_headers {
+            attributes.insert("agent.http3.partial_headers".into(), json!(true));
+        }
         attributes.insert("agent.https.source".into(), json!(self.source));
         attributes.insert("network.protocol.version".into(), json!("3"));
         attributes.insert("network.transport".into(), json!("udp"));
@@ -1327,6 +1355,36 @@ mod tests {
                     assert!(!serde_json::to_string(s).unwrap().contains("TEST_SECRET"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn partial_headers_reject_ambiguous_request_identity() {
+        let tp = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+        let base = [0, 0, 0xd1, 0xd7, 0xc1];
+        for extra in [":method", ":path", ":status", "traceparent"] {
+            let mut fields = base.to_vec();
+            qpack_lit(&mut fields, "traceparent", tp);
+            qpack_lit(&mut fields, extra, tp);
+            assert!(decode_qpack_prefix(&fields).is_none(), "{extra}");
+            if extra == "traceparent" {
+                fields.pop();
+                assert!(decode_qpack_prefix(&fields).is_none());
+            }
+        }
+        let mut fields = base.to_vec();
+        qpack_lit(&mut fields, "traceparent", &format!("{tp}ff"));
+        assert!(decode_qpack_prefix(&fields).is_none());
+        let mut fields = base.to_vec();
+        qpack_lit(&mut fields, "traceparent", tp);
+        for n in 0..fields.len() {
+            assert!(decode_qpack_prefix(&fields[..n]).is_none());
+        }
+        assert!(decode_qpack_prefix(&fields).is_some());
+        for dynamic in [0x80, 0x40, 0x10, 0x00] {
+            fields.push(dynamic);
+            assert!(decode_qpack_prefix(&fields).is_none());
+            fields.pop();
         }
     }
 
