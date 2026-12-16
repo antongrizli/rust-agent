@@ -254,6 +254,7 @@ fn main() -> ExitCode {
     let _ = &o.config_path;
     let svc_name = o.cfg.resolved_service_name();
     let sensors = &o.cfg.sensors;
+    let h3_wait = sensors.http3_fallback_wait_ms;
     let bin_dir = env::var_os("RUST_AGENT_BIN_DIR").map(PathBuf::from)
         .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf)).unwrap_or_default();
     let tool = |n: &str| bin_dir.join(n);
@@ -445,7 +446,8 @@ fn main() -> ExitCode {
                 .with_cql(s_cql)
                 .with_websocket(s_ws)
                 .with_sqlite(s_sq)
-                .with_http3(s_q);
+                .with_http3(s_q)
+                .with_http3_fallback_wait_ms(h3_wait);
                 let mut capture = CaptureStats::default();
                 let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();

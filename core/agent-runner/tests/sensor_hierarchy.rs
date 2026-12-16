@@ -258,6 +258,7 @@ fn http3_unobserved_responses_preserve_parent_and_do_not_invent_status() {
         let span = sc.spans.iter().find(|s| s.span_id == format!("{id:016x}")).unwrap();
         assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
         assert_eq!(span.outcome.as_deref(), Some("response_unobserved"));
+        assert_eq!(span.duration_ns, 0);
         assert!(!span.attributes.contains_key("http.response.status_code"));
     }
     assert_scenario(sc);

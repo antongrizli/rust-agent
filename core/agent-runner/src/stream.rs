@@ -263,6 +263,11 @@ impl LiveDecoder {
         self.http3_enabled.then(|| self.h3.stats())
     }
 
+    pub fn with_http3_fallback_wait_ms(mut self, ms: u64) -> Self {
+        self.h3.set_fallback_wait_ms(ms);
+        self
+    }
+
     pub fn with_http3(mut self, enabled: bool) -> Self {
         self.http3_enabled = enabled;
         self

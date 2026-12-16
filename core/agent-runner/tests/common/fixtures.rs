@@ -1486,7 +1486,10 @@ pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario 
     }
     dec.push_parsed_into(line('W', 30, base, "fd:55",
         b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);
-    spans.extend(dec.finish());
+    // Advance the capture clock without closing the process.
+    dec.push_parsed_into(line('W', 30_000_000_010, base, "fd:99",
+        vec![0], None), &mut spans);
+    assert_eq!(dec.http3_stats().unwrap()["expired"], 4);
     assert!(dec.finish().is_empty());
     SensorScenario {
         name: "http3_request_only",

@@ -37,6 +37,7 @@ pub struct SensorsConfig {
     pub websocket: bool,
     pub sqlite: bool,
     pub quic: bool,
+    pub http3_fallback_wait_ms: u64,
     pub grpc: bool,
     pub tokio_corr: String,
     pub static_memfd: bool,
@@ -68,6 +69,7 @@ impl Default for SensorsConfig {
             websocket: true,
             sqlite: true,
             quic: true,
+            http3_fallback_wait_ms: crate::http3::DEFAULT_FALLBACK_WAIT_MS,
             grpc: true,
             tokio_corr: "auto".into(),
             static_memfd: true,
@@ -281,6 +283,9 @@ impl AgentConfig {
             if let Some(v) = s.get("cql").and_then(Value::as_bool) { self.sensors.cql = v; }
             if let Some(v) = s.get("websocket").and_then(Value::as_bool) { self.sensors.websocket = v; }
             if let Some(v) = s.get("sqlite").and_then(Value::as_bool) { self.sensors.sqlite = v; }
+            if let Some(ms) = s.get("http3_fallback_wait_ms").and_then(Value::as_u64) {
+                self.sensors.http3_fallback_wait_ms = ms;
+            }
             if let Some(v) = s.get("quic").and_then(Value::as_bool) { self.sensors.quic = v; }
             if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
             if let Some(v) = s.get("tokio_corr").and_then(Value::as_str)
@@ -513,6 +518,7 @@ mod tests {
                 },
                 "sensors": {
                     "http_server": true,
+                    "http3_fallback_wait_ms": 1250,
                     "http_client": false,
                     "traceparent_extract": false,
                     "traceparent_inject": true,
@@ -528,6 +534,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cfg.service_name.as_deref(), Some("from-file"));
+        assert_eq!(cfg.sensors.http3_fallback_wait_ms, 1250);
         assert_eq!(cfg.otlp.traces_endpoint, "https://otel.local:4318/v1/traces");
         assert_eq!(cfg.otlp.metrics_endpoint.as_deref(), Some("https://otel.local:4318/v1/metrics"));
         assert!(!cfg.sensors.http_client);

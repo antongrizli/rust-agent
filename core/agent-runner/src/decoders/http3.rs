@@ -8,9 +8,11 @@ use crate::http2::parse_traceparent;
 use crate::semantic;
 use serde_json::json;
 use span_export::SpanRecord;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 const MAX_PENDING: usize = 4096;
+type PendingKey = (String, bool, u64);
+pub(crate) const DEFAULT_FALLBACK_WAIT_MS: u64 = 30_000;
 
 /// Subset of RFC 9204 Appendix A QPACK static table covering HTTP/3 pseudo-headers and common headers.
 fn qpack_static(idx: usize) -> Option<(&'static str, &'static str)> {
@@ -420,6 +422,7 @@ struct Http3Stats {
     responses: u64,
     completed: u64,
     incomplete: u64,
+    expired: u64,
     duplicate_observations: u64,
     unconfirmed_candidates: u64,
 }
@@ -432,7 +435,11 @@ pub struct Http3Decoder {
     prefixes: HeaderPrefixes,
     service: String,
     source: String,
-    pending: HashMap<(String, bool, u64), PendingH3>,
+    pending: HashMap<PendingKey, PendingH3>,
+    fallback_age: BTreeSet<(u64, PendingKey)>,
+    fallback_wait_ns: u64,
+    late_until: HashMap<(bool, u64), u64>,
+    late_overflow_until: u64,
 }
 
 impl Http3Decoder {
@@ -441,6 +448,10 @@ impl Http3Decoder {
             service,
             source,
             pending: HashMap::new(),
+            fallback_age: BTreeSet::new(),
+            fallback_wait_ns: DEFAULT_FALLBACK_WAIT_MS * 1_000_000,
+            late_until: HashMap::new(),
+            late_overflow_until: 0,
             stats: Http3Stats::default(),
             routed_contexts: Default::default(),
             context_order: Default::default(),
@@ -466,10 +477,50 @@ impl Http3Decoder {
             "responses": s.responses,
             "completed": s.completed,
             "incomplete": s.incomplete,
+            "expired": s.expired,
             "duplicate_observations": s.duplicate_observations,
             "unconfirmed_candidates": s.unconfirmed_candidates,
             "pending": self.pending.len(),
         })
+    }
+
+    pub(crate) fn set_fallback_wait_ms(&mut self, ms: u64) {
+        self.fallback_wait_ns = ms.saturating_mul(1_000_000);
+    }
+
+    fn remove_pending(&mut self, key: &PendingKey) -> Option<PendingH3> {
+        let p = self.pending.remove(key)?;
+        if !self.fallback_age.is_empty() && key.0.starts_with("0x") {
+            self.fallback_age.remove(&(p.ts, key.clone()));
+        }
+        Some(p)
+    }
+
+    // Only the unrouteable fallback uses a capture-time deadline. A routed
+    // stream can legitimately remain open for much longer than this window.
+    fn expire_fallback(
+        &mut self, now: u64, out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        while let Some((ts, _)) = self.fallback_age.first() {
+            if self.fallback_wait_ns == 0 || now.saturating_sub(*ts) < self.fallback_wait_ns {
+                break;
+            }
+            let (_, key) = self.fallback_age.pop_first().unwrap();
+            let Some(p) = self.pending.remove(&key) else { continue };
+            self.stats.expired += 1;
+            // A late unrouteable reply must not immediately be assigned to
+            // another connection that happens to use the same stream number.
+            let until = now.saturating_add(self.fallback_wait_ns);
+            if self.late_until.len() >= MAX_PENDING {
+                // Bound memory and avoid rescanning the entire map per expiry.
+                // Preserve the longest outstanding guard if keys must be discarded.
+                self.late_overflow_until = self.late_until.values().copied()
+                    .max().unwrap_or(0).max(self.late_overflow_until);
+                self.late_until.clear();
+            }
+            self.late_until.insert((key.1, key.2), until);
+            self.emit_unfinished(&key.0, p, None, now, out, next_id);
+        }
     }
 
     pub fn process(
@@ -478,6 +529,9 @@ impl Http3Decoder {
         out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
+        if !self.fallback_age.is_empty() {
+            self.expire_fallback(l.ts, out, next_id);
+        }
         let reverse = if l.dir == 'R' { 'W' } else { 'R' };
         let mut connection = None;
         let mut payload = l.payload.as_slice();
@@ -602,7 +656,7 @@ impl Http3Decoder {
             {
                 let fallback = (format!("0x-w3c-{trace}-{span}"), is_server, stream_id);
                 if routed {
-                    if self.pending.remove(&fallback).is_some() {
+                    if self.remove_pending(&fallback).is_some() {
                         self.stats.duplicate_observations += 1;
                     }
                     if self.routed_contexts.insert(fallback.clone()) {
@@ -620,11 +674,18 @@ impl Http3Decoder {
                 }
             }
             self.stats.requests += 1;
-            if self.pending.len() >= MAX_PENDING
-                && let Some(oldest) = self.pending.iter().min_by_key(|(_, p)| p.ts).map(|(k, _)| k.clone())
-                && let Some(old) = self.pending.remove(&oldest)
-            {
-                self.emit_unfinished(&oldest.0, old, None, l.ts, out, next_id);
+            if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&key) {
+                let victim = self.fallback_age.first().map(|(_, key)| key.clone())
+                    .or_else(|| self.pending.iter().min_by_key(|(_, p)| p.ts).map(|(k, _)| k.clone()));
+                if let Some(oldest) = victim
+                    && let Some(old) = self.remove_pending(&oldest)
+                {
+                    self.emit_unfinished(&oldest.0, old, None, l.ts, out, next_id);
+                }
+            }
+            if !routed && conn.starts_with("0x") && self.source.ends_with("rustls_trampoline") {
+                self.remove_pending(&key);
+                self.fallback_age.insert((start.ts, key.clone()));
             }
             self.pending.insert(
                 key,
@@ -646,6 +707,11 @@ impl Http3Decoder {
             // Ring's encrypt/decrypt hooks report different scratch addresses.
             // Match only a unique outstanding stream for this direction.
             if self.source.ends_with("rustls_trampoline") && conn.starts_with("0x") {
+                if self.late_overflow_until > l.ts
+                    || self.late_until.get(&(is_server, stream_id)).is_some_and(|&until| until > l.ts)
+                {
+                    return;
+                }
                 let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
                     conn.starts_with("0x") && *server == is_server && *stream == stream_id
                 });
@@ -653,7 +719,7 @@ impl Http3Decoder {
                 if matches.next().is_some() { return; }
                 key = candidate.clone();
             }
-            let Some(p) = self.pending.remove(&key) else { return };
+            let Some(p) = self.remove_pending(&key) else { return };
             self.emit(p, Some(code), None, l.ts, out, next_id);
         }
     }
@@ -662,6 +728,9 @@ impl Http3Decoder {
         &mut self, signal: Option<&str>, end: u64, out: &mut Vec<SpanRecord>,
         next_id: &mut dyn FnMut(usize) -> String,
     ) {
+        self.fallback_age.clear();
+        self.late_until.clear();
+        self.late_overflow_until = 0;
         for ((conn, _, _), pending) in std::mem::take(&mut self.pending) {
             self.emit_unfinished(&conn, pending, signal, end, out, next_id);
         }
@@ -856,6 +925,41 @@ mod tests {
         put_varint(&mut pkt, h3.len() as u64);
         pkt.extend_from_slice(&h3);
         pkt
+    }
+
+    #[test]
+    fn fallback_expiry_does_not_assign_a_late_reply_to_the_next_request() {
+        let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+        dec.set_fallback_wait_ms(1);
+        let mut out = vec![];
+        let mut ids = |n| "2".repeat(2*n);
+        let request = |ts, id| {
+            let mut headers = vec![0, 0, 0xd1, 0xd7, 0xc1];
+            qpack_lit(&mut headers, "traceparent",
+                &format!("00-11111111111111111111111111111111-{id:016x}-01"));
+            Line { dir: 'W', conn: "0x100".into(), payload: quic_stream_h3_headers(0, &headers),
+                wall_ns: ts as u128, ts, parent_ctx: None }
+        };
+        dec.process(&request(1, 1), &mut out, &mut ids);
+        dec.process(&request(999_999, 2), &mut out, &mut ids);
+        assert!(out.is_empty());
+        let reply = Line { dir: 'R', conn: "0x200".into(), ts: 1_000_001, wall_ns: 1_000_001,
+            payload: quic_stream_h3_headers(0, &[0, 0, 0xdc]), parent_ctx: None };
+        dec.process(&reply, &mut out, &mut ids);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].span_id, "0000000000000001");
+        assert_eq!(out[0].outcome.as_deref(), Some("response_unobserved"));
+        assert_eq!(dec.pending.len(), 1);
+        dec.drain(Some("SIGABRT"), 1_000_002, &mut out, &mut ids);
+        assert_eq!(out[1].outcome.as_deref(), Some("crash"));
+        assert!(dec.fallback_age.is_empty());
+
+        dec.set_fallback_wait_ms(0);
+        dec.process(&request(1, 3), &mut out, &mut ids);
+        dec.process(&reply, &mut out, &mut ids);
+        assert_eq!(out[2].attributes["http.response.status_code"], 503);
+        assert!(dec.fallback_age.is_empty());
+        assert_eq!(dec.stats.expired, 1);
     }
 
     #[test]
