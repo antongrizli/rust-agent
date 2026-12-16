@@ -1486,15 +1486,25 @@ pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario 
         let mut headers = vec![0, 0, 0xd1, 0xd7];
         qpack_lit_name_ref(&mut headers, 1, &format!("/lane/{id}"));
         qpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
+        if id == 4 {
+            // Trailing field cut off after complete traceparent (ARM64 16-byte block truncation).
+            qpack_lit_name_ref(&mut headers, 0, "localhost");
+        }
+        let mut frame = quic_stream_h3_headers(0, &headers);
+        if id == 4 {
+            frame.truncate(frame.len() - 4);
+        }
         dec.push_parsed_into(line('W', 10, base, "0x1234",
-            quic_stream_h3_headers(0, &headers), root.clone()), &mut spans);
+            frame, root.clone()), &mut spans);
     }
     dec.push_parsed_into(line('W', 30, base, "fd:55",
         b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);
     // Advance the capture clock without closing the process.
     dec.push_parsed_into(line('W', 30_000_000_010, base, "fd:99",
         vec![0], None), &mut spans);
-    assert_eq!(dec.http3_stats().unwrap()["expired"], 4);
+    let stats = dec.http3_stats().unwrap();
+    assert_eq!(stats["expired"], 4);
+    assert_eq!(stats["fallback_partial_headers"], 1);
     assert!(dec.finish().is_empty());
     SensorScenario {
         name: "http3_request_only",

@@ -64,52 +64,59 @@ pub(crate) fn read_quic_varint(b: &[u8], i: &mut usize) -> Option<u64> {
     Some(v)
 }
 
-/// RFC 7541 / RFC 9204 prefix integer.
-fn read_prefixed_int(b: &[u8], i: &mut usize, prefix_bits: u8) -> Option<usize> {
-    let first = *b.get(*i)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QpackErr {
+    Truncated,
+    Invalid,
+}
+
+/// RFC 7541 / RFC 9204 prefix integer, distinguishing EOF truncation from invalid encoding.
+fn read_prefixed_int_checked(b: &[u8], i: &mut usize, prefix_bits: u8) -> Result<usize, QpackErr> {
+    let first = *b.get(*i).ok_or(QpackErr::Truncated)?;
     *i += 1;
     let mask = ((1u16 << prefix_bits) - 1) as u8;
     let mut val = usize::from(first & mask);
     if val < usize::from(mask) {
-        return Some(val);
+        return Ok(val);
     }
     let mut shift = 0u32;
     loop {
-        let byte = *b.get(*i)?;
+        let byte = *b.get(*i).ok_or(QpackErr::Truncated)?;
         *i += 1;
-        val = val.checked_add(usize::from(byte & 0x7f).checked_shl(shift)?)?;
+        val = val
+            .checked_add(usize::from(byte & 0x7f).checked_shl(shift).ok_or(QpackErr::Invalid)?)
+            .ok_or(QpackErr::Invalid)?;
         if (byte & 0x80) == 0 {
-            return Some(val);
+            return Ok(val);
         }
         shift += 7;
         if shift > 28 {
-            return None;
+            return Err(QpackErr::Invalid);
         }
     }
 }
 
-fn read_qpack_str(b: &[u8], i: &mut usize, prefix_bits: u8) -> Option<String> {
-    let first = *b.get(*i)?;
+fn read_qpack_str_checked(b: &[u8], i: &mut usize, prefix_bits: u8) -> Result<String, QpackErr> {
+    let first = *b.get(*i).ok_or(QpackErr::Truncated)?;
     let huff_bit = 1u8 << prefix_bits;
     let is_huff = (first & huff_bit) != 0;
-    let len = read_prefixed_int(b, i, prefix_bits)?;
-    if *i + len > b.len() {
-        return None;
+    let len = read_prefixed_int_checked(b, i, prefix_bits)?;
+    if len > b.len() - *i {
+        return Err(QpackErr::Truncated);
     }
     let raw = &b[*i..*i + len];
     *i += len;
     if is_huff {
-        let bytes = crate::http2::decode_huffman(raw)?;
-        return Some(String::from_utf8_lossy(&bytes).into_owned());
+        let bytes = crate::http2::decode_huffman(raw).ok_or(QpackErr::Invalid)?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
-    Some(String::from_utf8_lossy(raw).into_owned())
+    Ok(String::from_utf8_lossy(raw).into_owned())
 }
 
-/// Decodes a QPACK field section (RFC 9204 §4.5) into `(name, value)` pairs.
-pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> {
+fn decode_qpack(block: &[u8], allow_truncated: bool) -> Option<Vec<(String, String)>> {
     let mut i = 0usize;
-    let req_insert_count = read_prefixed_int(block, &mut i, 8)?;
-    let _delta_base = read_prefixed_int(block, &mut i, 7)?;
+    let req_insert_count = read_prefixed_int_checked(block, &mut i, 8).ok()?;
+    let _delta_base = read_prefixed_int_checked(block, &mut i, 7).ok()?;
     // Static-only fast path (also handles literal headers when req_insert_count == 0).
     if req_insert_count != 0 {
         return None;
@@ -117,33 +124,54 @@ pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> 
     let mut out = vec![];
     while i < block.len() {
         let b = block[i];
-        if (b & 0x80) != 0 {
+        let step = if (b & 0x80) != 0 {
             // Indexed Field Line: 1 T Index(6+)
             let is_static = (b & 0x40) != 0;
-            let idx = read_prefixed_int(block, &mut i, 6)?;
-            if is_static && let Some((k, v)) = qpack_static(idx) {
-                out.push((k.to_owned(), v.to_owned()));
-            }
+            read_prefixed_int_checked(block, &mut i, 6).map(|idx| {
+                if is_static && let Some((k, v)) = qpack_static(idx) {
+                    out.push((k.to_owned(), v.to_owned()));
+                }
+            })
         } else if (b & 0x40) != 0 {
             // Literal Field Line With Name Reference: 01 N T NameIdx(4+) H ValueLen(7+)
             let is_static = (b & 0x10) != 0;
-            let idx = read_prefixed_int(block, &mut i, 4)?;
-            let val = read_qpack_str(block, &mut i, 7)?;
-            if is_static
-                && let Some((k, _)) = qpack_static(idx)
-            {
-                out.push((k.to_owned(), val));
-            }
+            read_prefixed_int_checked(block, &mut i, 4).and_then(|idx| {
+                let val = read_qpack_str_checked(block, &mut i, 7)?;
+                if is_static && let Some((k, _)) = qpack_static(idx) {
+                    out.push((k.to_owned(), val));
+                }
+                Ok(())
+            })
         } else if (b & 0x20) != 0 {
             // Literal Field Line With Literal Name: 001 N H NameLen(3+) H ValueLen(7+)
-            let name = read_qpack_str(block, &mut i, 3)?;
-            let val = read_qpack_str(block, &mut i, 7)?;
-            out.push((name.to_ascii_lowercase(), val));
+            read_qpack_str_checked(block, &mut i, 3).and_then(|name| {
+                let val = read_qpack_str_checked(block, &mut i, 7)?;
+                out.push((name.to_ascii_lowercase(), val));
+                Ok(())
+            })
+        } else if allow_truncated {
+            return None;
         } else {
             break;
+        };
+        match step {
+            Ok(()) => {}
+            Err(QpackErr::Truncated) if allow_truncated => break,
+            Err(_) => return None,
         }
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+/// Decodes a QPACK field section (RFC 9204 §4.5) into `(name, value)` pairs.
+pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> {
+    decode_qpack(block, false)
+}
+
+/// Decodes only complete field lines from a truncated static-QPACK request prefix.
+/// Malformed encodings (e.g., invalid Huffman padding) still reject the entire block.
+fn decode_qpack_prefix(block: &[u8]) -> Option<Vec<(String, String)>> {
+    decode_qpack(block, true)
 }
 
 type StreamKey = (u64, char, u64);
@@ -258,19 +286,21 @@ impl HeaderPrefixes {
     }
 }
 
-// Diagnostic only. A partial static QPACK request is not a traceable request.
-// Count observations, without retaining any bytes or interpreting a partial ID.
-fn truncated_request_prefix(data: &[u8]) -> bool {
+// Extract the truncated static-QPACK request prefix when the declared HEADERS
+// length exceeds the available bytes. Callers only accept it if :method, :path
+// and a complete W3C traceparent are all present before the truncation point.
+fn truncated_request_block(data: &[u8]) -> Option<&[u8]> {
     let mut pos = 0;
     if read_quic_varint(data, &mut pos) != Some(1) {
-        return false;
+        return None;
     }
-    let Some(len) = read_quic_varint(data, &mut pos) else { return false };
-    len > (data.len() - pos) as u64 && matches!(&data[pos..], [0, 0, 0xcf..=0xd5, ..])
+    let len = read_quic_varint(data, &mut pos)?;
+    let rest = &data[pos..];
+    (len > rest.len() as u64 && matches!(rest, [0, 0, 0xcf..=0xd5, ..])).then_some(rest)
 }
 
 fn quic_streams<'a>(
-    b: &'a [u8], mut issued: impl FnMut(&'a [u8]), mut truncated: impl FnMut(),
+    b: &'a [u8], mut issued: impl FnMut(&'a [u8]), mut truncated: impl FnMut(u64, &'a [u8]),
 ) -> Vec<(u64, u64, &'a [u8])> {
     let mut out = vec![];
     let mut i = 0usize;
@@ -342,8 +372,10 @@ fn quic_streams<'a>(
             let Some(slen) = read_quic_varint(b, &mut i) else { break };
             let slen = slen as usize;
             if slen > b.len() - i {
-                if stream_id % 4 == 0 && offset == 0 && truncated_request_prefix(&b[i..]) {
-                    truncated();
+                if stream_id % 4 == 0 && offset == 0
+                    && let Some(block) = truncated_request_block(&b[i..])
+                {
+                    truncated(stream_id, block);
                 }
                 break;
             }
@@ -359,8 +391,10 @@ fn quic_streams<'a>(
         if stream_id % 4 != 0 {
             continue;
         }
-        if offset == 0 && truncated_request_prefix(stream_data) {
-            truncated();
+        if offset == 0
+            && let Some(block) = truncated_request_block(stream_data)
+        {
+            truncated(stream_id, block);
         }
         out.push((stream_id, offset, stream_data));
     }
@@ -599,15 +633,22 @@ impl Http3Decoder {
             connection = Some(id);
             payload = &rest[d..];
         }
+        let mut partial_requests = Vec::new();
         let blocks = quic_streams(payload, |issued| {
             if let Some(id) = connection {
                 self.connections.remember(cid(reverse, issued), id);
             }
-        }, || {
+        }, |stream_id, block| {
             if connection.is_none() {
                 self.stats.fallback_partial_headers += 1;
+                if l.conn.starts_with("0x") && self.source.ends_with("rustls_trampoline") {
+                    partial_requests.push((stream_id, block));
+                }
             }
         });
+        for (stream_id, block) in partial_requests {
+            self.process_headers(l, l, &l.conn, stream_id, block, true, out, next_id);
+        }
         if blocks.is_empty() {
             return;
         }
@@ -641,19 +682,27 @@ impl Http3Decoder {
                 None => continue,
             };
             for block in h3_headers(&bytes) {
-                self.process_headers(l, first.as_ref().unwrap_or(l), conn, stream_id, block, out, next_id);
+                self.process_headers(l, first.as_ref().unwrap_or(l), conn, stream_id, block, false, out, next_id);
             }
         }
     }
 
     fn process_headers(
         &mut self, l: &Line, start: &Line, conn: &str, stream_id: u64, block: &[u8],
-        out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+        truncated: bool, out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
     ) {
         let routed = l.conn == "0x7";
-        self.stats.routed_header_blocks += u64::from(routed);
-        let Some(hdrs) = decode_qpack_block(block) else {
-            self.stats.routed_qpack_failed += u64::from(routed);
+        if !truncated {
+            self.stats.routed_header_blocks += u64::from(routed);
+        }
+        let Some(hdrs) = (if truncated {
+            decode_qpack_prefix(block)
+        } else {
+            decode_qpack_block(block)
+        }) else {
+            if !truncated {
+                self.stats.routed_qpack_failed += u64::from(routed);
+            }
             return;
         };
         let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
@@ -690,6 +739,9 @@ impl Http3Decoder {
                 "traceparent" => ctx = parse_traceparent(&v),
                 _ => {}
             }
+        }
+        if truncated && ctx.is_none() {
+            return;
         }
         if let (Some(method), Some(path)) = (method, path) {
             let is_server = l.dir == 'R';
@@ -745,7 +797,7 @@ impl Http3Decoder {
                     meta,
                 },
             );
-        } else if let Some(code @ 200..=599) = status_code {
+        } else if !truncated && let Some(code @ 200..=599) = status_code {
             self.stats.responses += 1;
             let is_server = l.dir == 'W';
             let mut key = (conn.to_owned(), is_server, stream_id);
@@ -1188,6 +1240,147 @@ mod tests {
     }
 
     #[test]
+    fn truncated_request_preserves_complete_traceparent_when_later_field_is_cut() {
+        let trace = "11111111111111111111111111111111";
+        let span_id = "aaaaaaaaaaaaaaaa";
+        let tp = format!("00-{trace}-{span_id}-01");
+
+        let mut trace_last = vec![0, 0, 0xd1, 0xd7];
+        qpack_lit_name_ref(&mut trace_last, 1, "/lane/0?token=TEST_SECRET");
+        qpack_lit_name_ref(&mut trace_last, 0, "localhost");
+        qpack_lit(&mut trace_last, "traceparent", &tp);
+
+        let mut trace_before_authority = vec![0, 0, 0xd1, 0xd7];
+        qpack_lit_name_ref(&mut trace_before_authority, 1, "/lane/0?token=TEST_SECRET");
+        qpack_lit(&mut trace_before_authority, "traceparent", &tp);
+        qpack_lit_name_ref(&mut trace_before_authority, 0, "localhost");
+
+        assert_eq!(trace_last.len(), trace_before_authority.len());
+
+        let wrap = |with_len: bool, qpack: &[u8]| -> Vec<u8> {
+            if with_len {
+                quic_stream_h3_headers(0, qpack)
+            } else {
+                let mut pkt = vec![0x09, 0x00, 0x01];
+                put_varint(&mut pkt, qpack.len() as u64);
+                pkt.extend_from_slice(qpack);
+                pkt
+            }
+        };
+
+        for with_len in [true, false] {
+            for cut in [1usize, 4, 10, 11] {
+                for dir in ['W', 'R'] {
+                    let pkt_last = wrap(with_len, &trace_last);
+                    let pkt_early = wrap(with_len, &trace_before_authority);
+                    assert_eq!(pkt_last.len(), pkt_early.len());
+
+                    let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+                    let mut spans = Vec::new();
+                    let mut ids = |n| "2".repeat(2 * n);
+
+                    // Same-length request with traceparent last: cut inside traceparent -> dropped.
+                    let line_last = Line {
+                        dir,
+                        conn: "0x100".into(),
+                        payload: pkt_last[..pkt_last.len() - cut].to_vec(),
+                        wall_ns: 10,
+                        ts: 1,
+                        parent_ctx: None,
+                    };
+                    dec.process(&line_last, &mut spans, &mut ids);
+                    assert!(dec.pending.is_empty(), "cut={cut} with_len={with_len}");
+                    assert_eq!(dec.stats.fallback_partial_headers, 1);
+
+                    // Same-length request with traceparent before authority: cut inside authority -> preserved.
+                    let line_early = Line {
+                        dir,
+                        conn: "0x200".into(),
+                        payload: pkt_early[..pkt_early.len() - cut].to_vec(),
+                        wall_ns: 20,
+                        ts: 2,
+                        parent_ctx: None,
+                    };
+                    dec.process(&line_early, &mut spans, &mut ids);
+                    // Duplicate observation of the same truncated request must not create a second pending entry.
+                    dec.process(&line_early, &mut spans, &mut ids);
+                    assert_eq!(dec.pending.len(), 1, "cut={cut} with_len={with_len} dir={dir}");
+                    assert_eq!(dec.stats.duplicate_observations, 1);
+                    assert_eq!(dec.stats.fallback_partial_headers, 3);
+
+                    dec.drain(None, 30, &mut spans, &mut ids);
+                    assert_eq!(spans.len(), 1);
+                    let s = &spans[0];
+                    assert_eq!(s.trace_id, trace);
+                    if dir == 'W' {
+                        assert_eq!(s.kind, "CLIENT");
+                        assert_eq!(s.span_id, span_id);
+                        assert_eq!(s.parent_span_id, None);
+                    } else {
+                        assert_eq!(s.kind, "SERVER");
+                        assert_eq!(s.parent_span_id.as_deref(), Some(span_id));
+                    }
+                    assert_eq!(s.attributes["url.path"], "/lane/0");
+                    assert_eq!(s.attributes["agent.response_observed"], false);
+                    assert_eq!(s.outcome.as_deref(), Some("response_unobserved"));
+                    assert_eq!(s.duration_ns, 0);
+                    assert!(!serde_json::to_string(s).unwrap().contains("TEST_SECRET"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_request_rejects_missing_traceparent_and_corrupt_huffman() {
+        let mut no_tp = vec![0, 0, 0xd1, 0xd7];
+        qpack_lit_name_ref(&mut no_tp, 1, "/lane/0");
+        qpack_lit_name_ref(&mut no_tp, 0, "localhost");
+        let pkt_no_tp = quic_stream_h3_headers(0, &no_tp);
+
+        let mut bad_huff = vec![0, 0, 0xd1, 0xd7];
+        qpack_lit_name_ref(&mut bad_huff, 1, "/lane/0");
+        qpack_lit(&mut bad_huff, "traceparent", "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01");
+        bad_huff.extend_from_slice(&[0x50, 0x81, 0x00]); // complete :authority with bad Huffman padding
+        qpack_lit_name_ref(&mut bad_huff, 0, "localhost");
+        let pkt_bad_huff = quic_stream_h3_headers(0, &bad_huff);
+
+        let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+        let mut spans = Vec::new();
+        let mut ids = |n| "2".repeat(2 * n);
+
+        // Even with parent_ctx, truncated fallback without complete traceparent must be rejected.
+        let parent = Some(("22222222222222222222222222222222".into(), "bbbbbbbbbbbbbbbb".into(), 1));
+        dec.process(
+            &Line {
+                dir: 'W',
+                conn: "0x100".into(),
+                payload: pkt_no_tp[..pkt_no_tp.len() - 4].to_vec(),
+                wall_ns: 1,
+                ts: 1,
+                parent_ctx: parent,
+            },
+            &mut spans,
+            &mut ids,
+        );
+        // Corrupt Huffman in a complete field before the cut must invalidate the block.
+        dec.process(
+            &Line {
+                dir: 'W',
+                conn: "0x101".into(),
+                payload: pkt_bad_huff[..pkt_bad_huff.len() - 4].to_vec(),
+                wall_ns: 2,
+                ts: 2,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut ids,
+        );
+        dec.drain(None, 10, &mut spans, &mut ids);
+        assert!(spans.is_empty() && dec.pending.is_empty());
+        assert_eq!(dec.stats.fallback_partial_headers, 2);
+    }
+
+    #[test]
     fn control_frames_before_headers_preserve_boundaries() {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         for kind in (0x10..=0x17).chain([0x1a, 0x1b]) {
@@ -1203,15 +1396,15 @@ mod tests {
                 packet.extend([0x80, 0x10, 0x00, 0x00]);
             }
             for n in 0..=packet.len() {
-                assert!(quic_streams(&packet[..n], |_| {}, || {}).is_empty());
+                assert!(quic_streams(&packet[..n], |_| {}, |_, _| {}).is_empty());
             }
             packet.extend_from_slice(&reply);
-            let frames = quic_streams(&packet, |_| {}, || {});
+            let frames = quic_streams(&packet, |_| {}, |_, _| {});
             assert_eq!(frames, [(0, 0, &reply[3..])]);
         }
         let mut unknown = vec![0x1f];
         unknown.extend(reply);
-        assert!(quic_streams(&unknown, |_| {}, || {}).is_empty());
+        assert!(quic_streams(&unknown, |_| {}, |_, _| {}).is_empty());
     }
 
     #[test]
@@ -1219,13 +1412,13 @@ mod tests {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         let ack = [3, 9, 10, 0, 3, 10, 0, 0];
         for n in 0..ack.len() {
-            assert!(quic_streams(&ack[..n], |_| {}, || {}).is_empty());
+            assert!(quic_streams(&ack[..n], |_| {}, |_, _| {}).is_empty());
         }
         let mut bytes = vec![0x18, 1, 0, 8];
         bytes.extend([0; 24]);
         bytes.extend([0x19, 0]);
         for n in 0..bytes.len() {
-            assert!(quic_streams(&bytes[..n], |_| {}, || {}).is_empty());
+            assert!(quic_streams(&bytes[..n], |_| {}, |_, _| {}).is_empty());
         }
         bytes.extend(ack);
         bytes.extend(reply);

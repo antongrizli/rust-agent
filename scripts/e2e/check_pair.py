@@ -253,6 +253,7 @@ def check_h3_duration(url, duration_ns, *, partial, otlp):
 
 def h3_requests(group):
     expected = {}
+    traceparent_first = os.environ.get("PAIR_H3_HEADER_ORDER") == "traceparent_first"
     for i, status in enumerate((200, 404, 503, 304)):
         trace = f"{100+i+group*10:032x}"
         url = f"/lane/{i}"
@@ -263,9 +264,10 @@ def h3_requests(group):
         if i == 1:
             path_field = bytes.fromhex("85 62 81 d4 56 03")
             trace_name = bytes.fromhex("2f 01 4d 83 21 6b 1d 85 a9 3f")
-        block = (b"\x00\x00\xd1\xd7\x51" + path_field
-                 + b"\x50\x09localhost" + trace_name + b"\x37"
-                 + f"00-{trace}-{200+i:016x}-01".encode())
+        authority = b"\x50\x09localhost"
+        trace_field = trace_name + b"\x37" + f"00-{trace}-{200+i:016x}-01".encode()
+        tail = (trace_field + authority) if traceparent_first else (authority + trace_field)
+        block = b"\x00\x00\xd1\xd7\x51" + path_field + tail
         Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
     return expected
 
