@@ -61,7 +61,11 @@ fn main() -> ExitCode {
             }
         }
     }
-    let ext_sigs = if let Some(sp) = sigs_path
+    let brokers = std::env::var("RUST_AGENT_BROKER_W3C").as_deref() == Ok("1");
+    let symbols_only = brokers && std::env::var("RUST_AGENT_BROKER_SYMBOLS_ONLY").as_deref() == Ok("1");
+    let ext_sigs = if symbols_only {
+        vec![]
+    } else if let Some(sp) = sigs_path
         .or_else(|| std::env::var("RUST_AGENT_SIGNATURES").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::path::Path::new("/etc/rust-agent/signatures.json").is_file().then(|| "/etc/rust-agent/signatures.json".into()))
     {
@@ -77,13 +81,17 @@ fn main() -> ExitCode {
     } else {
         vec![]
     };
-    let elf = match elf::parse_with_signatures(&data, &ext_sigs) {
+    let mut elf = match elf::parse_with_signatures(&data, &ext_sigs, !symbols_only) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{path}: {e}");
             return ExitCode::from(1);
         }
     };
+    if brokers && let Err(e) = elf::brokers::discover(&mut elf, &data) {
+        eprintln!("{path}: {e}");
+        return ExitCode::FAILURE;
+    }
     let host = env_probe::host();
     let proc = pid.map(env_probe::process);
     let sample = match log.as_deref().map(env_probe::sniff_file) {

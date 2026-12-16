@@ -132,6 +132,7 @@ static void install_kafka_profile(const uint32_t *code, size_t words, uint8_t *s
 #if defined(__x86_64__)
 #include "broker_x86.h"
 #endif
+#include "broker_symbols.h"
 static int native_brokers(struct dl_phdr_info *info, size_t size, void *unused) {
     (void)size;
     (void)unused;
@@ -154,10 +155,21 @@ static int native_brokers(struct dl_phdr_info *info, size_t size, void *unused) 
         mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (slot == MAP_FAILED)
         return 1;
-    if (enable_kafka)
-        install_kafka_profile(code, words, slot);
-    if (enable_nats && enable_rustls)
-        install_nats_profile(code, words, slot + 128);
+    const char *env = getenv("RUST_AGENT_HOOK_OFFSETS");
+    const char *only = getenv("RUST_AGENT_BROKER_SYMBOLS_ONLY");
+    int strict = only && !strcmp(only, "1");
+    if (enable_kafka) {
+        kafka_symbols(info, env, slot);
+        if (!strict && !original_partition && !parse_hook_vaddr(env, "bk_new"))
+            install_kafka_profile(code, words, slot);
+    }
+    if (enable_nats && enable_rustls) {
+        nats_symbols(info, env, slot + 128);
+        if (!strict && !sink_write && !parse_hook_vaddr(env, "bn_write"))
+            install_nats_profile(code, words, slot + 128);
+    }
+    if (strict)
+        fprintf(stderr, "broker symbols: kafka=%d nats=%d\n", !!original_msg, named_nats);
     if (original_partition || sink_write)
         mprotect(slot, 4096, PROT_READ | PROT_EXEC);
     else

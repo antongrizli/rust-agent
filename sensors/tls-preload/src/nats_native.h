@@ -138,13 +138,25 @@ static struct sink_result agent_sink(void *conn, const void *data, size_t len, i
         goto skip;
     /* Require established traffic and enough free sendable_tls capacity
      * for the whole expanded command. Never translate a partial header. */
-    size_t state[6];
-    memcpy(state, conn, sizeof state);
-    if (!((uint8_t *)conn)[814] || (state[0] && (state[5] || state[1] < CAP)))
-        goto skip;
+    if (!named_nats) {
+        size_t state[6];
+        memcpy(state, conn, sizeof state);
+        if (!((uint8_t *)conn)[814] || (state[0] && (state[5] || state[1] < CAP)))
+            goto skip;
+    }
     size_t written = native_nats(p, n, iov, len, expanded);
-    if (written)
-        return write_publications(conn, expanded, written, n);
+    if (written) {
+        struct sink_result result = write_publications(conn, expanded, written, n);
+        if (named_nats && !result.error && result.value == n)
+            emit_event('W', expanded, written, conn);
+        return result;
+    }
+    if (named_nats && n >= 5 && !memcmp(p, "HPUB ", 5)) {
+        struct sink_result result = original(conn, data, len);
+        if (!result.error && result.value == n)
+            emit_event('W', p, n, conn);
+        return result;
+    }
 skip:
     return original(conn, data, len);
 }

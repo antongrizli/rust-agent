@@ -118,8 +118,9 @@ tiberius 0.12.3 не предоставляет MARS. Проверка треб�
 на обоих SQL-спанах, разных номеров сессий и ожидаемых статусов.
 
 Для async-nats с rustls и сжатых Kafka RecordBatch агент добавляет контекст
-при запуске готового приложения на Linux ARM64 и x86_64 с glibc. Поддержка зависит
-от [сигнатур библиотек](broker-app/README.md#static-rustls-and-nats).
+при запуске готового приложения на Linux ARM64 и x86_64 с glibc. Агент использует символы ELF из приложения или файла с тем же GNU Build ID.
+[Матрица версий](broker-app/README.md#reproduce-the-symbol-only-matrix)
+проверяет запуск с отключёнными сигнатурами.
 `BROKER_BINARY=/абсолютный/путь/broker-app` пропускает сборку тестового клиента.
 Для отдельной проверки gzip, Snappy, LZ4 и Zstandard запустите
 `sh experiments/runtime-matrix/run-compressed.sh`. Укажите `OFFLINE=1`

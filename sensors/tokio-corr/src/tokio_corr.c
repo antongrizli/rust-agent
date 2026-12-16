@@ -904,6 +904,21 @@ static unsigned pool_markers(const void *p, size_t n) {
   return found;
 }
 
+/* sensor-probe supplies ELF virtual addresses. Only
+ * accept poll methods referenced by an independently validated task table. */
+static int named_poll(const char *env, word offset) {
+  while (env && *env) {
+    if (!strncmp(env,"bt_poll",7)) {
+      const char *eq=env+7;
+      while (*eq>='0' && *eq<='9') ++eq;
+      if (*eq=='=' && strtoull(eq+1,NULL,16)==offset) return 1;
+    }
+    const char *sep=strchr(env,',');
+    env=sep ? sep+1 : NULL;
+  }
+  return 0;
+}
+
 static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   (void)size;
   (void)arg;
@@ -911,6 +926,10 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
 #if (!defined(__aarch64__) && !defined(__x86_64__)) || !defined(__linux__)
   return 1;
 #endif
+  const char *symbols=getenv("RUST_AGENT_HOOK_OFFSETS");
+  const char *only=getenv("RUST_AGENT_BROKER_SYMBOLS_ONLY");
+  int strict=only && !strcmp(only,"1");
+  int by_name=strict || (symbols && strstr(symbols,"bt_poll0="));
   int has_tokio = 0;
   unsigned profile_bits = 0;
   word start = 0, end = 0, lo = 0, hi = 0;
@@ -945,14 +964,14 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
       n++;
     if (n != 7)
       continue;
-    enum tokio_shape candidate = poll_shape(v[0], lo, hi);
+    int candidate = by_name ? named_poll(symbols, v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
     if (!candidate || hook_count == MAX_HOOKS) {
       hook_count = 0;
       return 1;
     }
     hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[2], 2};
   }
-  /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), strictly gated by poll_shape. */
+  /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), validated by symbol or poll_shape. */
   if (hook_count == 0) {
     for (word *v = (word *)start; (word)(v + 6) <= end; v++) {
       int n = 0;
@@ -960,7 +979,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
         n++;
       if (n != 6)
         continue;
-      enum tokio_shape candidate = poll_shape(v[0], lo, hi);
+      int candidate = by_name ? named_poll(symbols, v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
       if (!candidate)
         continue;
       if (hook_count == MAX_HOOKS) {
@@ -984,7 +1003,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   }
 
   /* Stage 2 (optional): Tokio RawWakerVTable (covers tokio-postgres, Hyper pool, etc.). */
-  word *waker = find_waker(relro_lo, relro_hi, lo, hi);
+  word *waker = strict ? NULL : find_waker(relro_lo, relro_hi, lo, hi);
   if (waker && (word)(waker + 4) > end)
     waker = NULL;
 

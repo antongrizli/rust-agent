@@ -1,6 +1,6 @@
 # Broker delivery matrix
 
-Build the Linux runner and the tls-preload and tokio-corr sensors first.
+Build sensor-probe, the Linux runner and the tls-preload and tokio-corr sensors first.
 Run from the repository root. Set `RUST_AGENT_ARCH=amd64` for Linux x86_64
 or `RUST_AGENT_ARCH=arm64` for AArch64 during both agent build and test.
 `BROKER_PLATFORM` optionally selects an independent Docker platform for the
@@ -86,13 +86,50 @@ sh experiments/runtime-matrix/run-compressed.sh
 
 For a supported Linux AArch64 or x86_64 glibc application, launch with
 `RUST_AGENT_BROKER_W3C=1 rust-agent-run --inject-w3c -- ./application`.
-The preload sensor looks for unique instruction sequences in the executable
-at startup. The tested profiles cover rustls 0.23.49 and statically linked
-librdkafka 2.16.0. The profiles tolerate changes in selected branch distances.
-They require the expected calling convention and rustls buffer layout.
-Compiler, feature and optimization changes can alter the
-signatures even within a release. Missing or ambiguous matches disable the
-corresponding native injection. No SDK, Cargo override or debug file is needed.
+With broker propagation enabled, sensor-probe resolves the client rustls
+PlaintextSink methods, CommonState receive method, Tokio poll methods and
+librdkafka functions by ELF symbol name. The agent checks the method table
+and verifies that the entry instructions it needs to move are relocatable.
+No SDK or Cargo wrapper is required.
+
+For stripped binaries, install the matching debug file under the standard
+`/usr/lib/debug/.build-id/xx/yyyy.debug` path or point
+`RUST_AGENT_BROKER_SYMBOLS` to a trusted separate debug file or unstripped
+copy from the same link. The probe checks architecture and GNU Build ID.
+An explicit mismatch rejects the probe. A build ID identifies the build
+and does not authenticate a symbol file.
+
+Without usable symbols, the older release-specific profiles remain a fallback.
+Inlining, missing functions, incompatible Rust ABI or unsupported function
+entries can prevent instrumentation. The symbol path does not guarantee
+compatibility with arbitrary future ABIs.
+
+### Reproduce the symbol-only matrix
+
+```sh
+export BROKER_BINARY=/absolute/path/to/broker-app
+export RUST_AGENT_BROKER_SYMBOLS=/absolute/path/to/broker-app.debug
+sh experiments/runtime-matrix/run-broker-symbols.sh
+```
+
+Omit the second variable if the executable retains its function symbols.
+The script requires a prebuilt fixture and sets `RUST_AGENT_BROKER_SYMBOLS_ONLY=1`
+for validation. This diagnostic mode skips the probe's signature scan,
+legacy broker profiles, Tokio instruction matching, optional waker hooks
+and low-level rustls crypto capture. Leave it unset for normal applications.
+The symbol path captures NATS plaintext at the writer and receiver.
+
+| Linux client | Rust | rustls | librdkafka | Symbols | TLS results |
+| --- | --- | --- | --- | --- | --- |
+| ARM64 | 1.99.0 | 0.23.43 | 2.12.1 | separate debug file | NATS and four Kafka codecs |
+| ARM64 | 1.100.1 | 0.23.49 | 2.16.0 | unstripped copy | NATS and four Kafka codecs |
+| x86_64 emulated | 1.100.1 | 0.23.49 | 2.16.0 | unstripped copy | NATS and four Kafka codecs |
+
+All three runs used stripped clients and ARM64 brokers. The second version
+set used a separate fixture with the same source and dependencies pinned by
+`cargo update -p rustls --precise 0.23.43` and
+`cargo update -p rdkafka-sys --precise 4.10.0` before the ordinary release
+build. The matrix runs the frozen executables unchanged.
 
 Two tasks use ordinary `publish` and `publish_with_headers` calls through a shared client.
 Both publish identical three-byte bodies in the TLS fixture.

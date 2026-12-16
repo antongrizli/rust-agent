@@ -74,6 +74,10 @@ static void test_native_brokers(void) {
 #if defined(__aarch64__)
     assert(arm_instruction(0x540004c4, 0x540003c4));
     assert(!arm_instruction(0x540004c4, 0x540003c5));
+    uint32_t prefix[] = {0xa9bb7bfd, 0x910003fd, 0xa90153f3, 0xaa0003f3};
+    assert(movable_prefix((const uint8_t *)prefix) == 16);
+    prefix[2] = 0x94000001;
+    assert(!movable_prefix((const uint8_t *)prefix));
     uint32_t words[] = {42, 0x94000001, 42, 0x94000002}, pat[] = {42, 0};
     assert(!unique_code(words, 1, pat, 2));
     assert(unique_code(words, 2, pat, 2) == words);
@@ -82,6 +86,11 @@ static void test_native_brokers(void) {
     assert(!unique_code(words, 2, pat, 2));
 
 #elif defined(__x86_64__)
+    uint8_t prefix[32];
+    memset(prefix, 0x53, sizeof prefix);
+    assert(movable_prefix(prefix) == 14);
+    prefix[13] = 0xe8;
+    assert(!movable_prefix(prefix));
     uint8_t code[] = {1, 2, 3, 1, 2, 3};
     uint8_t branch[] = {1, 9, 3};
     assert(!x86_branch(code, 6, branch, 3, 1, 1));

@@ -488,11 +488,34 @@ void rust_agent_quic_v1(char dir, const uint8_t *ad, size_t ad_len,
         emit_quic(dir, buf, len, ad, ad_len);
 }
 
+/* AES-NI may return only the complete block prefix. When rustls exposes
+ * the complete authenticated NATS delivery, emit it there exactly once. */
+struct rustls_payload {
+    size_t capacity;
+    const uint8_t *data;
+    size_t length;
+};
+static void (*original_plaintext)(void *, struct rustls_payload *);
+static int nats_delivery(const uint8_t *p, size_t n) {
+    return n >= 5 && !memcmp(p, "HMSG ", 5);
+}
+static void agent_plaintext(void *state, struct rustls_payload *payload) {
+    if (payload->length <= 16384 && payload->length <= payload->capacity &&
+        payload->data && nats_delivery(payload->data, payload->length))
+        emit_event('R', payload->data, payload->length, state);
+    original_plaintext(state, payload);
+}
+static int named_nats;
+static void emit_crypto(char dir,const uint8_t *buf,size_t len,const void *key) {
+    if (original_plaintext && dir=='R' && nats_delivery(buf,len)) return;
+    if (named_nats && dir=='W' && len>=5 && !memcmp(buf,"HPUB ",5)) return;
+    emit_event(dir,buf,len,key);
+}
 static void emit_chacha(char dir, const uint8_t *buf, size_t len,
                         const uint8_t *ad, size_t ad_len, const void *fallback)
 {
     if (!emit_quic(dir, buf, len, ad, ad_len))
-        emit_event(dir, buf, len, fallback);
+        emit_crypto(dir, buf, len, fallback);
 }
 
 /* ---------- Active W3C traceparent injection for outgoing HTTP/1.1 ---------- */
@@ -2182,7 +2205,9 @@ static chacha_fn orig_chacha_open;
 
 #define GCM_COPY(d, s, n) memcpy(d, s, n)
 #define GCM_CMP(a, b, n) memcmp(a, b, n)
+#define emit_event emit_crypto
 #include "../../static-sensor/src/arm64_gcm.h"
+#undef emit_event
 
 static arm64_ctr32_fn orig_ctr32;
 static arm64_gmult_fn orig_gmult;
@@ -2206,7 +2231,7 @@ static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
             }
         }
         /* Only the declared whole blocks belong to this call. */
-        emit_event('W', in, len, key);
+        emit_crypto('W', in, len, key);
     }
     return orig_enc(in, in_bits, out, xi, ivec, key, htable);
 }
@@ -2228,7 +2253,7 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                 return r;
             }
         }
-        emit_event('R', out, len, key);
+        emit_crypto('R', out, len, key);
     }
     return r;
 }
@@ -2384,22 +2409,6 @@ typedef void (*x86_ctr32_fn)(const uint8_t *in, uint8_t *out, size_t blocks,
 typedef void (*x86_chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
                               const uint8_t *ad, size_t ad_len, void *data);
 
-/* AES-NI may return only the complete block prefix. When rustls exposes
- * the complete authenticated NATS delivery, emit it there exactly once. */
-struct rustls_payload {
-    size_t capacity;
-    const uint8_t *data;
-    size_t length;
-};
-static void (*original_plaintext)(void *, struct rustls_payload *);
-static int nats_delivery(const uint8_t *p, size_t n) {
-    return n >= 5 && !memcmp(p, "HMSG ", 5);
-}
-static void agent_plaintext(void *state, struct rustls_payload *payload) {
-    if (nats_delivery(payload->data, payload->length))
-        emit_event('R', payload->data, payload->length, state);
-    original_plaintext(state, payload);
-}
 static x86_aesni_fn orig_x86_enc;
 static x86_aesni_fn orig_x86_dec;
 static x86_ctr32_fn orig_x86_ctr32_1;
@@ -2420,7 +2429,7 @@ static void hook_x86_ctr32(const uint8_t *in, uint8_t *out, size_t blocks,
     size_t len = blocks * 16;
     /* Capture decrypted short (<96B) HTTP/1.1 messages skipped by aesni_gcm_decrypt. */
     if (len >= 16 && (memcmp(out, "HTTP/1.", 7) == 0 || is_http1_request(out, len)))
-        emit_event('R', out, len, key);
+        emit_crypto('R', out, len, key);
 }
 
 static size_t hook_x86_enc(const uint8_t *in, uint8_t *out, size_t len,
@@ -2429,7 +2438,7 @@ static size_t hook_x86_enc(const uint8_t *in, uint8_t *out, size_t len,
     if (len > 0) {
         if (inject_w3c && in == out)
             maybe_patch_rustls_traceparent((uint8_t *)in, len);
-        emit_event('W', in, len, key);
+        emit_crypto('W', in, len, key);
     }
     if (len < 0x120)
         return 0;
@@ -2537,9 +2546,6 @@ static int scan_main_exe_x86(struct dl_phdr_info *info, size_t size, void *data)
 }
 #endif
 
-#if defined(__aarch64__) || defined(__x86_64__)
-#include "broker_native.h"
-#endif
 
 /* Async-signal-safe crash marker: writes one line and re-raises the original signal
  * so core dumps and exit status (128 + sig) are preserved untouched. */
@@ -2658,6 +2664,10 @@ static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *dat
     return 1;
 }
 
+#if defined(__aarch64__) || defined(__x86_64__)
+#include "broker_native.h"
+#endif
+
 __attribute__((constructor))
 static void agent_tls_preload_init(void)
 {
@@ -2743,7 +2753,8 @@ static void agent_tls_preload_init(void)
     if (broker_w3c && (enable_kafka || (enable_nats && enable_rustls)))
         dl_iterate_phdr(native_brokers, NULL);
 #endif
-    if (!enable_rustls)
+    const char *only = getenv("RUST_AGENT_BROKER_SYMBOLS_ONLY");
+    if (!enable_rustls || (broker_w3c && only && !strcmp(only,"1")))
         return;
     const char *hook_env = getenv("RUST_AGENT_HOOK_OFFSETS");
 #if defined(__aarch64__)

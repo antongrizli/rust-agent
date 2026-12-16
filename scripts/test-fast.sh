@@ -42,6 +42,7 @@ echo "==> [3/5] Rust unit tests: core/span-export"
 cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --quiet
 
 echo "==> [4/5] Rust unit & 18-sensor hierarchy tests: core/agent-runner"
+cargo test --manifest-path /src/tools/sensor-probe/Cargo.toml --locked --offline --release --quiet
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet --example sensor_cost
 '

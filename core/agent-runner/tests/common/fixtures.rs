@@ -2114,8 +2114,12 @@ fn multiplexed(base: u128, service: &str, encrypted: bool) -> SensorScenario {
     push('R', "fd:410", kafka_produce_res_v3(1, "jobs", 0), None);
     push('W', "fd:411", kafka_fetch_req_v4(2, "sub"), None);
     push('R', "fd:411", kafka_fetch_res_v4(2, "jobs", &records), None);
-    push('W', "fd:412", writes, None);
-    push('R', "fd:412", reads, None);
+    // PlaintextSink and CommonState can expose distinct connection keys.
+    // The W3C IDs must correlate these deliveries independently of that key.
+    let sink = if encrypted { "0x711000" } else { "fd:412" };
+    let reader = if encrypted { "0x712000" } else { "fd:412" };
+    push('W', sink, writes, None);
+    push('R', reader, reads, None);
     for id in [2, 1] {
         push(
             'R',

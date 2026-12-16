@@ -9,6 +9,8 @@ case "${KAFKA_CODEC:-none}" in
     *) exit 2 ;;
 esac
 binary=${BROKER_BINARY:-}
+symbols=${RUST_AGENT_BROKER_SYMBOLS:-}
+if [ -n "$symbols" ]; then test -f "$symbols"; fi
 if [ -n "$binary" ]; then
     test -f "$binary"
 else
@@ -62,6 +64,8 @@ for mode in "$@"; do
     fi
     docker run --rm --platform "$platform" --network "container:$db" \
         -e NATS_OPENSSL="${NATS_OPENSSL:-0}" -e KAFKA_CODEC="${KAFKA_CODEC:-none}" -e KAFKA_BATCH="${KAFKA_BATCH:-0}" -e BROKER_CONCURRENT="${BROKER_CONCURRENT:-0}" -e BROKER_TLS="${BROKER_TLS:-0}" -e BROKER_AUTO="${BROKER_AUTO:-0}" \
+        -v "${symbols:-$PWD/experiments/runtime-matrix/broker-app}":/symbols:ro \
+        -e RUST_AGENT_BROKER_SYMBOLS_ONLY="${RUST_AGENT_BROKER_SYMBOLS_ONLY:-0}" \
         -v "${binary:-$PWD/experiments/runtime-matrix/broker-app}":/fixture:ro -e MODE="$mode" -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/broker-app \
         -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
         "$image" sh -ec '
@@ -72,6 +76,7 @@ for mode in "$@"; do
             cp /target/runtime-matrix/release/broker-app /tmp/broker-app
             strip /tmp/broker-app
         fi
+        if [ -f /symbols ]; then export RUST_AGENT_BROKER_SYMBOLS=/symbols; fi
         sha256sum /tmp/broker-app > /tmp/sha
         if [ "$BROKER_TLS" = 1 ]; then
             test "$BROKER_CONCURRENT" = 1

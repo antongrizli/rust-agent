@@ -324,6 +324,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+pub mod brokers;
+
 struct Section<'a> {
     name: &'a str,
     kind: u32,
@@ -465,10 +467,10 @@ fn symtab_crypto_vaddrs<'a>(d: &'a [u8], secs: &[Section<'a>]) -> BTreeMap<&'sta
 
 #[cfg(test)]
 pub fn parse(d: &[u8]) -> Result<ElfInfo, String> {
-    parse_with_signatures(d, &[])
+    parse_with_signatures(d, &[], true)
 }
 
-pub fn parse_with_signatures(d: &[u8], external: &[ExternalSig]) -> Result<ElfInfo, String> {
+pub fn parse_with_signatures(d: &[u8], external: &[ExternalSig], scan_code: bool) -> Result<ElfInfo, String> {
     if d.get(..4) != Some(b"\x7fELF") || d.get(4) != Some(&2) || d.get(5) != Some(&1) {
         return Err("not an ELF64 little-endian file".into());
     }
@@ -529,6 +531,8 @@ pub fn parse_with_signatures(d: &[u8], external: &[ExternalSig]) -> Result<ElfIn
     for m in MARKERS {
         info.markers.insert(m.into(), contains(scan, m.as_bytes()));
     }
+
+    if !scan_code { return Ok(info); }
 
     // Level 1: .symtab / .dynsym canonical suffix resolution (version-independent!).
     for (kind, va) in symtab_crypto_vaddrs(d, &secs) {
