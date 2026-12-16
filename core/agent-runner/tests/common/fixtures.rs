@@ -1541,9 +1541,20 @@ pub fn scenario_quinn_status(base: u128, service: &str) -> SensorScenario {
             let mut headers = vec![0, 0, 0xd1, 0xd7];
             qpack_lit_name_ref(&mut headers, 1, &format!("/async/{id}?token=TEST_SECRET"));
             qpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
-            dec.push_parsed_into(line(if server { 'R' } else { 'W' }, 10 + id, base,
-                &format!("0x1{id}"), quic_stream_h3_headers(0, &headers),
+            let dir = if server { 'R' } else { 'W' };
+            let frame = quic_stream_h3_headers(0, &headers);
+            dec.push_parsed_into(line(dir, 10 + id, base, &format!("0x1{id}"), frame.clone(),
                 if server { None } else { root.clone() }), &mut spans);
+            // Two requests also have a connection-scoped observation.
+            // Their final status still refers to the original traceparent.
+            if id % 2 == 0 {
+                let cid = id as u8;
+                dec.push_parsed_into(line(dir, 10 + id, base, "0x7",
+                    vec![1, 1, cid, cid + 10], None), &mut spans);
+                let mut packet = vec![1, 0, cid];
+                packet.extend(frame);
+                dec.push_parsed_into(line(dir, 10 + id, base, "0x7", packet, None), &mut spans);
+            }
         }
         for (id, status) in [(3, 503u16), (1, 200), (4, 304), (2, 404)] {
             let mut event = b"QHS1".to_vec();
@@ -1558,7 +1569,11 @@ pub fn scenario_quinn_status(base: u128, service: &str) -> SensorScenario {
                 b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);
         }
         spans.extend(dec.finish());
-        assert_eq!(dec.http3_stats().unwrap()["completed"], 4);
+        let stats = dec.http3_stats().unwrap();
+        assert_eq!(stats["requests"], 4);
+        assert_eq!(stats["duplicate_observations"], 2);
+        assert_eq!(stats["quinn_statuses"], 4);
+        assert_eq!(stats["completed"], 4);
     }
     SensorScenario {
         name: "quinn_status",

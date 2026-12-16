@@ -700,9 +700,21 @@ impl Http3Decoder {
         let Some((trace, span, _)) = std::str::from_utf8(&b[14..]).ok().and_then(parse_traceparent) else {
             return;
         };
-        let key = (format!("0x-w3c-{trace}-{span}"), l.dir == 'W', stream);
+        let fallback = (format!("0x-w3c-{trace}-{span}"), l.dir == 'W', stream);
         self.stats.responses += 1;
-        if !self.pending.get(&key).is_some_and(|p| p.ts <= l.ts) {
+        // A routed observation moves the request out of the fallback map key.
+        // The bounded alias cache may outlive that request, so verify its owner.
+        let key = match self.routed_contexts.get(&fallback) {
+            Some(Some(route)) => route.clone(),
+            Some(None) => {
+                self.stats.ambiguous_responses += 1;
+                return;
+            }
+            None => fallback,
+        };
+        if !self.pending.get(&key).is_some_and(|p| {
+            p.ts <= l.ts && p.ctx.as_ref().is_some_and(|(t, s, _)| t == &trace && s == &span)
+        }) {
             self.stats.unmatched_responses += 1;
             return;
         }
@@ -956,8 +968,11 @@ impl Http3Decoder {
                     self.stats.guarded_responses += 1;
                     return;
                 }
+                // A CID-scoped request may also produce an anonymous copy of
+                // its reply. It competes for the stream but needs an exact ID.
                 let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
-                    conn.starts_with("0x") && *server == is_server && *stream == stream_id
+                    *server == is_server && *stream == stream_id
+                        && (conn.starts_with("0x") || conn.starts_with("cid:"))
                 });
                 let Some(candidate) = matches.next() else {
                     self.stats.unmatched_responses += 1;
@@ -965,6 +980,10 @@ impl Http3Decoder {
                 };
                 if matches.next().is_some() {
                     self.stats.ambiguous_responses += 1;
+                    return;
+                }
+                if !candidate.0.starts_with("0x") || self.pending[candidate].ts > l.ts {
+                    self.stats.unmatched_responses += 1;
                     return;
                 }
                 key = candidate.clone();
@@ -1412,6 +1431,52 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].attributes["http.response.status_code"], 503);
         assert!(!serde_json::to_string(&out).unwrap().contains("TEST_SECRET"));
+    }
+
+    #[test]
+    fn short_response_rejects_mixed_routes_and_non_unique_traceparents() {
+        let tp = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+        let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+        let mut out = vec![];
+        let mut ids = |n| "2".repeat(2*n);
+        let request = |tp: &str| {
+            let mut headers = vec![0, 0, 0xd1, 0xd7, 0xc1];
+            qpack_lit(&mut headers, "traceparent", tp);
+            Line { dir: 'W', conn: "0x100".into(), payload: quic_stream_h3_headers(0, &headers),
+                wall_ns: 10, ts: 10, parent_ctx: None }
+        };
+        let routed = |cid| {
+            let mut packet = vec![1, 0, cid];
+            packet.extend(request(tp).payload);
+            [Line { conn: "0x7".into(), payload: vec![1, 1, cid, cid + 10], ..request(tp) },
+             Line { conn: "0x7".into(), payload: packet, ..request(tp) }]
+        };
+        let other = "00-11111111111111111111111111111111-bbbbbbbbbbbbbbbb-01";
+        dec.process(&request(other), &mut out, &mut ids);
+        let mut reply = Line { dir: 'R', conn: "0x200".into(), ts: 9, wall_ns: 9,
+            payload: quic_stream_h3_headers(0, &[0, 0, 0xdc]), parent_ctx: None };
+        dec.process(&reply, &mut out, &mut ids);
+        assert!(out.is_empty(), "a delayed observation predates the request");
+        assert_eq!(dec.stats.unmatched_responses, 1);
+        for line in routed(1) {
+            dec.process(&line, &mut out, &mut ids);
+        }
+        reply.ts = 12;
+        reply.wall_ns = 12;
+        dec.process(&reply, &mut out, &mut ids);
+        assert!(out.is_empty(), "a routed request may own the anonymous response");
+        for line in routed(2) {
+            dec.process(&line, &mut out, &mut ids);
+        }
+        reply.conn = "0x8".into();
+        reply.payload = b"QHS1".to_vec();
+        reply.payload.extend(0u64.to_be_bytes());
+        reply.payload.extend(503u16.to_be_bytes());
+        reply.payload.extend(tp.bytes());
+        dec.process(&reply, &mut out, &mut ids);
+        assert!(out.is_empty());
+        assert_eq!(dec.stats.ambiguous_responses, 2);
+        assert_eq!(dec.pending.len(), 3);
     }
 
     #[test]

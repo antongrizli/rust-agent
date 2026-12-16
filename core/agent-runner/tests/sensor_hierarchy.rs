@@ -292,8 +292,9 @@ fn quinn_active_probe_is_the_client_only() {
 }
 
 #[test]
-fn quinn_final_status_follows_w3c_across_four_stream_zero_pairs() {
+fn http3_quinn_final_status_follows_w3c_after_connection_resolution() {
     let sc = fixtures::scenario_quinn_status(BASE_WALL_NS, "quinn-status");
+    assert!(!serde_json::to_string(&sc.spans).unwrap().contains("TEST_SECRET"));
     for (id, status) in [(1, 200), (2, 404), (3, 503), (4, 304)] {
         let path = format!("/async/{id}");
         let pair: Vec<_> = sc.spans.iter()
