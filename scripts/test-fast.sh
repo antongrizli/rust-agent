@@ -11,6 +11,8 @@ docker run --rm --platform "$platform" --network none \
     -e CARGO_TARGET_DIR=/target/http-events \
     "$image" sh -ec '
 mkdir -p /target/http-events/release
+# The runtime check is host-specific. Docker may deny perf_event_open.
+gcc -O2 -Wall -Wextra -Werror scripts/check-linux-perf.c -o /target/http-events/release/check-linux-perf
 echo "==> [1/5] C unit tests: sensors/tokio-corr"
 gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -pthread -o /target/http-events/release/test_tokio_corr
 /target/http-events/release/test_tokio_corr
