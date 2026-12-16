@@ -1457,6 +1457,8 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
             push('R', 19, "0x7", tail, None);
             reply.extend([0x0a, 0, 2, 1, 3]);
         } else {
+            // MAX_DATA and MAX_STREAM_DATA can precede HEADERS in one packet.
+            reply.extend([0x10, 0x40, 0x80, 0x11, 0, 0x40, 0x80]);
             reply.extend(quic_stream_h3_headers(0, &[0, 0, status]));
         }
         push('R', 20, "0x7", reply, None);

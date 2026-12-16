@@ -367,6 +367,7 @@ def secure(label, sender, receiver, protocol, jaeger=False):
     print(label, "TRANSPORT_OK", cipher, len(expected), "connections")
     partial = REQUEST_ONLY and protocol == "h3"
     if protocol == "h3":
+        mismatches = []
         for name in (sender, receiver):
             meta = json.loads((OUT / (label + name + ".json")).read_text())
             stats = meta["capture_stats"]["http3"]
@@ -375,7 +376,9 @@ def secure(label, sender, receiver, protocol, jaeger=False):
             assert stats["pending"] == 0
             counts = (stats["completed"], stats["incomplete"])
             wanted = (0, len(expected)) if partial else (len(expected), 0)
-            assert counts == wanted, (name, "completed/incomplete", counts, "expected", wanted)
+            if counts != wanted:
+                mismatches.append((name, "completed/incomplete", counts, "expected", wanted))
+        assert not mismatches, mismatches
     if jaeger:
         return expected
     spans = []
@@ -489,7 +492,7 @@ if __name__ == "__main__":
     if failures:
         raise SystemExit("Failed trace checks: " + ", ".join(failures))
 
-    if REQUEST_ONLY:
+    if os.environ.get("PAIR_PEER_CHECK") == "1":
         for role in ("client", "server"):
             peer_check(role)
 

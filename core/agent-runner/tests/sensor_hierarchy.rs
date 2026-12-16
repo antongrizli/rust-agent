@@ -230,7 +230,7 @@ fn http2_parallel_connections_reuse_stream_ids() {
 }
 
 #[test]
-fn http3_parallel_huffman_paths_rotate_ids_and_reassemble_reordered_responses() {
+fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
     let (sc, stats) = fixtures::scenario_http3_parallel(BASE_WALL_NS, "parallel-h3");
     assert_eq!(stats["handshakes"], 8);
     assert_eq!(stats["routed_stream_frames"], 14);

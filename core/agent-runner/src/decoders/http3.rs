@@ -295,6 +295,26 @@ fn quic_streams<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, 
             if (0..fields).any(|_| field().is_none()) { break; }
             continue;
         }
+        // RFC 9000 sections 19.9–19.14. A flow-control update can
+        // precede STREAM in the same packet. Consume only defined fields.
+        if (0x10..=0x17).contains(&ftype) {
+            i += 1;
+            if matches!(ftype, 0x11 | 0x15) && read_quic_varint(b, &mut i).is_none() {
+                break;
+            }
+            if read_quic_varint(b, &mut i).is_none() {
+                break;
+            }
+            continue;
+        }
+        // PATH_CHALLENGE / PATH_RESPONSE each carry exactly eight bytes.
+        if matches!(ftype, 0x1a | 0x1b) {
+            if b.len() - i < 9 {
+                break;
+            }
+            i += 9;
+            continue;
+        }
         // STREAM frame: 0x08..=0x0f
         if (ftype & 0xf8) != 0x08 {
             break;
@@ -1122,6 +1142,33 @@ mod tests {
         if !stable {
             assert!(out.iter().all(|span| span.outcome.as_deref() == Some("response_unobserved")));
         }
+    }
+
+    #[test]
+    fn control_frames_before_headers_preserve_boundaries() {
+        let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
+        for kind in (0x10..=0x17).chain([0x1a, 0x1b]) {
+            let mut packet = vec![kind];
+            if kind >= 0x1a {
+                // Opaque path data may look exactly like a short HTTP/3 reply.
+                assert_eq!(reply.len(), 8);
+                packet.extend_from_slice(&reply);
+            } else {
+                if matches!(kind, 0x11 | 0x15) {
+                    packet.extend([0x40, 0x80]);
+                }
+                packet.extend([0x80, 0x10, 0x00, 0x00]);
+            }
+            for n in 0..=packet.len() {
+                assert!(quic_streams(&packet[..n], |_| {}).is_empty());
+            }
+            packet.extend_from_slice(&reply);
+            let frames = quic_streams(&packet, |_| {});
+            assert_eq!(frames, [(0, 0, &reply[3..])]);
+        }
+        let mut unknown = vec![0x1f];
+        unknown.extend(reply);
+        assert!(quic_streams(&unknown, |_| {}).is_empty());
     }
 
     #[test]

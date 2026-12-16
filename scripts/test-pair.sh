@@ -17,10 +17,13 @@ if [ -n "${PAIR_SECURE_BIN:-}" ]; then
   set -- "$@" -v "$PAIR_SECURE_BIN:/fixture/secure:ro"
   export PAIR_PRELOAD_ONLY=1
 fi
+if [ "${PAIR_PEER_CHECK:-0}" = 1 ]; then
+  export PAIR_REQUEST_ONLY=1
+fi
 if [ "${PAIR_REQUEST_ONLY:-0}" = 1 ]; then
   export PAIR_PRELOAD_ONLY=1 PAIR_AES_GCM=1
 fi
-docker run --rm -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER --platform "$platform" "$@" \
+docker run --rm -e PAIR_PEER_CHECK -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER --platform "$platform" "$@" \
   -v "$PWD:/src:ro" -v "$bundle:/agent:ro" -v "$out:/out" -v "$target_volume:/target" \
   -v rust-agent-registry:/usr/local/cargo/registry -w /tmp "$image" timeout 300 sh -ec '
   CARGO_TARGET_DIR=/target/http-events cargo build --manifest-path /src/core/agent-runner/Cargo.toml --locked --offline --release --example sensor_cost
@@ -56,7 +59,7 @@ docker run --rm -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAI
   if [ ! -f /fixture/secure ]; then
     PAIR_CERT_DIR=/tmp cargo test --manifest-path "$manifest" --locked --offline --release --no-default-features --test quinn_lifecycle -- --ignored --nocapture
   fi
-  if [ "${PAIR_REQUEST_ONLY:-0}" = 1 ]; then
+  if [ "${PAIR_PEER_CHECK:-0}" = 1 ]; then
     cargo build --manifest-path "$manifest" --locked --offline --release --no-default-features --example quinn_peer
     cp "$CARGO_TARGET_DIR/release/examples/quinn_peer" /tmp/
     export PAIR_CERT_DIR=/tmp
