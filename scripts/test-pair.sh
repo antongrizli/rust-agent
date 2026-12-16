@@ -6,6 +6,9 @@ bundle=${RUST_AGENT_TEST_BUNDLE:-"$PWD/target/dist/rust-agent-linux-$arch"}
 test -x "$bundle/rust-agent-run" || { echo "Run sh build-release.sh first" >&2; exit 1; }
 out=$(mktemp -d "$PWD/target/pair.XXXXXX")
 echo "Results $out"
+if [ "${PAIR_H3_PASSIVE_STATS:-0}" = 1 ]; then
+  export PAIR_H3_PERMUTATIONS=1
+fi
 if [ "${PAIR_H3_PERMUTATIONS:-0}" = 1 ]; then
   if [ -z "${PAIR_SECURE_BIN:-}" ] || [ "${PAIR_REQUEST_ONLY:-0}" = 1 ] ||
      [ "${PAIR_PEER_CHECK:-0}" = 1 ] || [ "${PAIR_JAEGER:-0}" = 1 ]; then
@@ -15,6 +18,9 @@ if [ "${PAIR_H3_PERMUTATIONS:-0}" = 1 ]; then
   export PAIR_AES_GCM=1
 fi
 set -- --network none --dns 127.0.0.1
+if [ "${PAIR_H3_PASSIVE_STATS:-0}" = 1 ]; then
+  set -- "$@" --cap-drop=ALL -e PAIR_H3_PASSIVE_STATS
+fi
 if [ "${PAIR_JAEGER:-0}" = 1 ]; then
   jaeger=$(docker run -d --rm --network none --dns 127.0.0.1 jaegertracing/jaeger:latest)
   trap 'docker rm -f "$jaeger" >/dev/null 2>&1 || true' EXIT

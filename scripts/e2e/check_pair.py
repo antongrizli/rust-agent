@@ -254,7 +254,7 @@ def check_h3_duration(url, duration_ns, *, partial, otlp, slots=H3_SLOTS):
     assert duration_ns >= minimum_ns, (url, "too short", duration_ns, minimum_ns)
 
 
-def h3_requests(group, slots=H3_SLOTS):
+def h3_requests(group, slots=H3_SLOTS, *, wire_size=0):
     # secure assigns status and delay by file number. Only move entire frames.
     if sorted(slots) != list(H3_SLOTS):
         raise ValueError("expected one file slot per HTTP/3 request")
@@ -274,6 +274,25 @@ def h3_requests(group, slots=H3_SLOTS):
         trace_field = trace_name + b"\x37" + f"00-{trace}-{200+i:016x}-01".encode()
         tail = (trace_field + authority) if traceparent_first else (authority + trace_field)
         block = b"\x00\x00\xd1\xd7\x51" + path_field + tail
+        if wire_size:
+            # Only the test workload varies. Keep the path and W3C context intact.
+            if not 256 <= wire_size <= 4096:
+                raise ValueError("outside secure request bounds")
+            block += b"\x26x-test"
+            room = wire_size - 3 - len(block)
+            # Non-Huffman literal with a 7-bit prefix (RFC 9204, section 4.1).
+            for width in (2, 3):
+                length = room - width
+                extra = length - 127
+                if width == 2 and 0 <= extra < 128:
+                    block += bytes([127, extra])
+                    break
+                if width == 3 and extra >= 128:
+                    block += bytes([127, (extra & 127) | 128, extra >> 7])
+                    break
+            else:
+                raise ValueError("unrepresentable padding length")
+            block += b"x" * length
         Path(f"request-{slot}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
     return expected
 
@@ -352,11 +371,11 @@ def peer_check(role):
     print("PEER_MATCH_OK", role, len(result), "traces")
 
 
-def secure(label, sender, receiver, protocol, jaeger=False, *, slots=H3_SLOTS):
+def secure(label, sender, receiver, protocol, jaeger=False, *, slots=H3_SLOTS, wire_size=0):
     expected = {TRACE: ("/secure", 200)}
     if protocol == "h3":
         group = (2 * int(os.environ["PAIR_AES_GCM"]) + int(sender == "B")) if jaeger else 0
-        expected = h3_requests(group, slots)
+        expected = h3_requests(group, slots, wire_size=wire_size)
     exporter = ["--exporter", "otlp", "--otlp-endpoint", "http://127.0.0.1:4318/v1/traces"] if jaeger else ["--exporter", "jsonl"]
     jobs = []
     for name, role in [(receiver, "server"), (sender, "client")]:
@@ -487,6 +506,10 @@ if __name__ == "__main__":
     if os.environ.get("PAIR_H3_PERMUTATIONS") == "1":
         if REQUEST_ONLY or os.environ.get("PAIR_AES_GCM") != "1":
             raise SystemExit("Permutation checks require strict AES-GCM mode")
+        if os.environ.get("PAIR_H3_PASSIVE_STATS") == "1":
+            from passive_http3 import measure
+            measure(secure, OUT, H3_SLOTS)
+            raise SystemExit(0)
         failed = []
         for i, slots in enumerate(permutations(H3_SLOTS)):
             label = f"h3-permutation-{i:02d}"

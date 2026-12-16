@@ -1,12 +1,13 @@
 """A valid-looking tree can still point at the wrong asynchronous request."""
 import contextlib
 from itertools import permutations
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.e2e import check_pair
+from scripts.e2e import check_pair, passive_http3
 
 
 def sample():
@@ -36,6 +37,50 @@ def sample():
 
 
 class PairChecks(unittest.TestCase):
+    def test_passive_workloads_preserve_context_and_exact_frame_length(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            expected = check_pair.h3_requests(0)
+            files = [Path(f"request-{i}.h3") for i in check_pair.H3_SLOTS]
+            blocks = [p.read_bytes()[3:] for p in files]
+            for size in passive_http3.SIZES[1:]:
+                self.assertEqual(expected, check_pair.h3_requests(0, wire_size=size))
+                for p, original in zip(files, blocks):
+                    frame = p.read_bytes()
+                    self.assertEqual(len(frame), size)
+                    self.assertEqual(int.from_bytes(frame[1:3], "big"), 0x4000 + size - 3)
+                    self.assertTrue(frame[3:].startswith(original + b"\x26x-test"))
+                    literal = frame[3 + len(original) + 7:]
+                    self.assertEqual(literal[0], 127)
+                    length = 127 + (literal[1] & 127)
+                    if literal[1] >= 128:
+                        length += literal[2] << 7
+                    self.assertEqual(literal[3 if literal[1] >= 128 else 2:], b"x" * length)
+            for size in (1, 255, 4097):
+                with self.assertRaises(ValueError):
+                    check_pair.h3_requests(0, wire_size=size)
+
+    def test_loopback_stats_exclude_merged_samples_and_missing_groups(self):
+        rows = [(0, 1, 1200), (1, 1, 62)]
+        for i in range(1, 5):
+            rows.extend((i * 5_000_000 + j, 1, n) for j, n in enumerate((62, 69, 66)))
+        self.assertEqual(passive_http3.tail_groups(rows), [[62, 69, 66]] * 4)
+        self.assertIsNone(passive_http3.tail_groups(rows[:-3]))
+        self.assertIsNone(passive_http3.tail_groups(rows[1:]))
+        self.assertIsNone(passive_http3.tail_groups(rows[:-2] + [(20_000_003, 2, 135)]))
+        self.assertIsNone(passive_http3.tail_groups(rows + [(25_000_000, 1, 62)]))
+
+    def test_passive_link_count_does_not_guess_or_double_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            attrs = {"url.path": "/one", "network.protocol.version": "3"}
+            client = dict(kind="CLIENT", trace_id="abc", span_id="a", attributes=attrs)
+            server = dict(kind="SERVER", trace_id="abc", parent_span_id="a", attributes=attrs)
+            (out / "caseA.jsonl").write_text(json.dumps(client))
+            for records, count in [([server], 1), ([server, server], 0),
+                                   ([dict(server, parent_span_id="other")], 0)]:
+                (out / "caseB.jsonl").write_text("\n".join(map(json.dumps, records)))
+                self.assertEqual(passive_http3.linked_requests(out, "case"), count)
+
     def test_permutation_changes_status_but_preserves_each_request_byte(self):
         codes = [200, 404, 503, 304]
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
