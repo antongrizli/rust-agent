@@ -373,6 +373,7 @@ dependencies = [
  "agent-runner",
  "axum",
  "quinn",
+ "quinn-proto",
  "rustls",
  "tokio",
 ]

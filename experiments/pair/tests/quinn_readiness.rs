@@ -1,4 +1,6 @@
 //! Quinn delivery controls and offline replay of this test’s own responses.
+#[path = "quinn_readiness/ack_delivery.rs"]
+mod ack_delivery;
 mod common;
 
 use agent_runner::decoders::{http1::Line, http3::Http3Decoder};

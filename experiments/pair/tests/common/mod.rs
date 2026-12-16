@@ -5,7 +5,7 @@ use quinn::{
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{fs, sync::Arc};
 
-pub fn endpoints(aes: bool, port: u16) -> (Endpoint, Endpoint) {
+pub fn configs(aes: bool) -> (quinn::ClientConfig, quinn::ServerConfig) {
     use rustls::crypto::ring::cipher_suite::*;
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
@@ -35,16 +35,22 @@ pub fn endpoints(aes: bool, port: u16) -> (Endpoint, Endpoint) {
         .with_no_client_auth();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
     client_tls.alpn_protocols = server_tls.alpn_protocols.clone();
+    (
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap())),
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap())),
+    )
+}
+
+pub fn endpoints(aes: bool, port: u16) -> (Endpoint, Endpoint) {
+    let (client_config, server_config) = configs(aes);
     let addr = "127.0.0.1:0".parse().unwrap();
     let server = Endpoint::server(
-        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap())),
+        server_config,
         std::net::SocketAddr::from(([127, 0, 0, 1], port)),
     )
     .unwrap();
     let mut client = Endpoint::client(addr).unwrap();
-    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(client_tls).unwrap(),
-    )));
+    client.set_default_client_config(client_config);
     (client, server)
 }
 
