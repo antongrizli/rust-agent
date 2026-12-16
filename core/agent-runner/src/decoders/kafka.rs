@@ -12,6 +12,10 @@ const MAX_PENDING: usize = 4096;
 
 type Context = (String, String, u8);
 type Record = (Option<Context>, usize);
+struct Batch {
+    records: Vec<Record>,
+    codec: &'static str,
+}
 struct Publication {
     wire_ctx: Option<Context>,
     parent_ctx: Option<Context>,
@@ -442,45 +446,50 @@ impl KafkaDecoder {
                 if api_ver >= 7 {
                     i = i.saturating_add(6);
                 }
-                if let Some((topic, records)) =
+                if let Some((topic, batches)) =
                     parse_fetch_response_first_batch(frame, i, api_ver, flexible, &self.topics)
                 {
-                    let record_count = records.len();
-                    for (wire_ctx, body_size) in records {
-                        let (trace_id, span_id, parent_span_id, trace_flags) =
-                            super::consumer_context(
-                                wire_ctx,
-                                l.parent_ctx.as_ref(),
-                                bound,
-                                next_id,
+                    for Batch { records, codec } in batches {
+                        let record_count = records.len();
+                        for (wire_ctx, body_size) in records {
+                            let (trace_id, span_id, parent_span_id, trace_flags) =
+                                super::consumer_context(
+                                    wire_ctx,
+                                    l.parent_ctx.as_ref(),
+                                    bound,
+                                    next_id,
+                                );
+                            let mut attributes = BTreeMap::new();
+                            attributes.insert("messaging.system".into(), json!("kafka"));
+                            attributes
+                                .insert("messaging.kafka.batch.compression".into(), json!(codec));
+                            attributes.insert(
+                                "messaging.kafka.batch.record_count".into(),
+                                json!(record_count),
                             );
-                        let mut attributes = BTreeMap::new();
-                        attributes.insert("messaging.system".into(), json!("kafka"));
-                        attributes.insert(
-                            "messaging.kafka.batch.record_count".into(),
-                            json!(record_count),
-                        );
-                        attributes.insert("messaging.destination.name".into(), json!(topic));
-                        attributes.insert("messaging.operation.type".into(), json!("receive"));
-                        if let Some(cid) = client_id.as_deref().filter(|s| !s.is_empty()) {
-                            attributes.insert("messaging.client.id".into(), json!(cid));
+                            attributes.insert("messaging.destination.name".into(), json!(topic));
+                            attributes.insert("messaging.operation.type".into(), json!("receive"));
+                            if let Some(cid) = client_id.as_deref().filter(|s| !s.is_empty()) {
+                                attributes.insert("messaging.client.id".into(), json!(cid));
+                            }
+                            attributes
+                                .insert("messaging.message.body.size".into(), json!(body_size));
+                            attributes.insert("agent.messaging.source".into(), json!(self.source));
+                            out.push(SpanRecord {
+                                service_name: self.service.clone(),
+                                trace_id,
+                                span_id,
+                                parent_span_id,
+                                trace_flags,
+                                kind: "CONSUMER".into(),
+                                name: format!("{topic} receive"),
+                                start_unix_ns: wall_ns as u64,
+                                duration_ns: l.ts.saturating_sub(ts),
+                                status: "UNSET".into(),
+                                outcome: Some("ok".into()),
+                                attributes,
+                            });
                         }
-                        attributes.insert("messaging.message.body.size".into(), json!(body_size));
-                        attributes.insert("agent.messaging.source".into(), json!(self.source));
-                        out.push(SpanRecord {
-                            service_name: self.service.clone(),
-                            trace_id,
-                            span_id,
-                            parent_span_id,
-                            trace_flags,
-                            kind: "CONSUMER".into(),
-                            name: format!("{topic} receive"),
-                            start_unix_ns: wall_ns as u64,
-                            duration_ns: l.ts.saturating_sub(ts),
-                            status: "UNSET".into(),
-                            outcome: Some("ok".into()),
-                            attributes,
-                        });
                     }
                 }
             }
@@ -716,7 +725,33 @@ fn extract_produce_batch_info(frame: &[u8], i: &mut usize, flexible: bool) -> Ve
     let Some(batch) = frame.get(*i..i.saturating_add(blen)) else {
         return vec![];
     };
-    batch_records(batch).unwrap_or_default()
+    partition_batches(batch)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|b| b.records)
+        .collect()
+}
+
+// A partition record set may contain several independently compressed
+// batches. The length excludes the base offset and length field itself.
+fn partition_batches(mut bytes: &[u8]) -> Option<Vec<Batch>> {
+    let mut result = Vec::new();
+    let mut count = 0;
+    while !bytes.is_empty() {
+        let n = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+        let end = n.checked_add(12)?;
+        let batch = bytes.get(..end)?;
+        let codec =
+            *["none", "gzip", "snappy", "lz4", "zstd"].get(usize::from(batch.get(22)? & 7))?;
+        let records = batch_records(batch)?;
+        count += records.len();
+        if result.len() >= 64 || count > 1024 {
+            return None;
+        }
+        result.push(Batch { records, codec });
+        bytes = &bytes[end..];
+    }
+    Some(result)
 }
 
 #[cfg(test)]
@@ -865,7 +900,7 @@ fn parse_fetch_response_first_batch(
     api_ver: i16,
     flexible: bool,
     topics: &HashMap<[u8; 16], String>,
-) -> Option<(String, Vec<Record>)> {
+) -> Option<(String, Vec<Batch>)> {
     let tcount = read_array_len(frame, &mut i, flexible)?;
     if tcount == 0 {
         return None;
@@ -927,8 +962,8 @@ fn parse_fetch_response_first_batch(
     if blen == 0 || i >= frame.len() {
         return None;
     }
-    let end = i.saturating_add(blen).min(frame.len());
-    Some((topic, batch_records(&frame[i..end])?))
+    let end = i.checked_add(blen)?;
+    Some((topic, partition_batches(frame.get(i..end)?)?))
 }
 
 #[cfg(test)]
@@ -973,6 +1008,8 @@ mod tests {
         batch[16] = 2; // magic = 2
         batch[57..61].copy_from_slice(&1i32.to_be_bytes()); // 1 record
         batch.extend_from_slice(&rec_framed);
+        let len = (batch.len() - 12) as u32;
+        batch[8..12].copy_from_slice(&len.to_be_bytes());
         batch
     }
 
@@ -1258,6 +1295,30 @@ mod tests {
         assert_eq!(spans[1].kind, "CONSUMER");
         assert_eq!(spans[1].name, "payments.events receive");
         assert_eq!(spans[1].attributes["messaging.kafka.message.offset"], 9042);
+    }
+
+    #[test]
+    fn two_compressed_batches_in_one_partition() {
+        let tp = "00-11111111111111111111111111111111-2222222222222222-01";
+        let mut partition = Vec::new();
+        for header in [tp.to_string(), tp.replace('2', "3")] {
+            let mut batch = record_batch_v2(b"", b"SECRET", &header);
+            let body = zstd::bulk::compress(&batch[61..], 1).unwrap();
+            batch.truncate(61);
+            batch[22] = 4;
+            batch.extend(body);
+            let len = (batch.len() - 12) as u32;
+            batch[8..12].copy_from_slice(&len.to_be_bytes());
+            partition.extend(batch);
+        }
+        let mut frame = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        frame.extend((partition.len() as i32).to_be_bytes());
+        frame.extend(partition);
+        let records = extract_produce_batch_info(&frame, &mut 0, false);
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].0, records[1].0);
+        frame.pop();
+        assert!(extract_produce_batch_info(&frame, &mut 0, false).is_empty());
     }
 
     #[test]

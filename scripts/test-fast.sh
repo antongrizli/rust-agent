@@ -46,6 +46,7 @@ cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release
 echo "==> [5/5] Python unit tests: scripts/e2e/verify_jaeger_v2.py"
 python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py scripts/e2e/test_check_pair.py scripts/e2e/test_check_h3_edge.py
 
+python3 -B -m unittest discover -s scripts/broker-build -p test_build.py
 python3 -m unittest discover -s experiments/runtime-matrix -p test_verify.py
 python3 -m unittest discover -s experiments/runtime-matrix/sqlite-app -p test_check.py
 python3 -m unittest discover -s experiments/runtime-matrix/pg-app -p test_check.py

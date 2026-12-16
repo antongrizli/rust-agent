@@ -56,6 +56,7 @@ if __name__ == "__main__":
                 messages = [s for s in spans if s["attributes"].get("messaging.message.body.size")==size]
                 assert all(s["attributes"]["messaging.destination.name"]=="orders.events" for s in messages)
                 assert all(s["attributes"]["messaging.kafka.batch.record_count"]==2
+                           and s["attributes"]["messaging.kafka.batch.compression"]==os.getenv("KAFKA_CODEC","none")
                            for s in messages if s["kind"]=="CONSUMER")
             producer, = [s for s in messages if s["kind"] == "PRODUCER"]
             assert producer["parent_span_id"] == server["span_id"]

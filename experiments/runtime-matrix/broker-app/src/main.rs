@@ -135,7 +135,26 @@ async fn kafka(producer: rdkafka::producer::FutureProducer, body: Vec<u8>, auto:
         value: Some(TP),
     });
     let r: FutureRecord<'_, str, [u8]> = FutureRecord::to(dest).partition(0).payload(&body);
-    let r = if auto { r } else { r.headers(headers) };
+    let compressed = std::env::var("KAFKA_CODEC").is_ok_and(|v| v != "none");
+    let r = if !auto {
+        r.headers(headers)
+    } else if compressed && body.ends_with(b"*") {
+        r.headers(OwnedHeaders::new().insert(Header {
+            key: "custom",
+            value: Some("SECRET_tag"),
+        }))
+    } else {
+        r
+    };
+    let trace = |h: &rdkafka::message::BorrowedHeaders, body: &[u8]| {
+        let values: Vec<_> = h.iter().filter(|v| v.key == "traceparent").collect();
+        assert_eq!(values.len(), 1);
+        if compressed && body.ends_with(b"*") {
+            assert_eq!(h.get(0).key, "custom");
+            assert_eq!(h.get(0).value.unwrap(), b"SECRET_tag");
+        }
+        values[0].value.unwrap().to_vec()
+    };
     let delivery = producer.send(r, Duration::from_secs(5)).await.unwrap();
     let batch = std::env::var("KAFKA_BATCH").as_deref() == Ok("1");
     if batch && delivery.offset != 0 {
@@ -150,15 +169,15 @@ async fn kafka(producer: rdkafka::producer::FutureProducer, body: Vec<u8>, auto:
         consumer.assign(&list).unwrap();
         let msg = consumer.recv().await.unwrap();
         assert_eq!(msg.payload(), Some(body.as_slice()));
-        assert_eq!(msg.headers().unwrap().get(0).key, "traceparent");
+        let first = trace(msg.headers().unwrap(), &body);
         assert_eq!(msg.offset(), delivery.offset);
         if batch {
             let second = consumer.recv().await.unwrap();
             assert_eq!(second.offset(), 1);
             assert_ne!(second.payload().unwrap().len(), body.len());
             assert_ne!(
-                second.headers().unwrap().get(0).value,
-                msg.headers().unwrap().get(0).value
+                trace(second.headers().unwrap(), second.payload().unwrap()),
+                first
             );
         }
     }

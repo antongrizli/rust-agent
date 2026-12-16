@@ -7,3 +7,4 @@ edition = "2024"
 tokio = { version = "1", features = ["full"] }
 tiberius = {version="0.12",default-features=false,features=["tds73","native-tls"]}
 tokio-util={version="0.7",features=["compat"]}
+native-tls="0.2"

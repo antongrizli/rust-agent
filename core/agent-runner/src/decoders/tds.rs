@@ -161,6 +161,15 @@ impl Decoder {
                     span.attributes
                         .insert("db.mssql.mars.session_id".into(), json!(sid));
                 }
+                // ssl_data.h reserves bit 47 for decrypted data. Plain TCP
+                // socket cookies are masked below that bit before export.
+                if let Some(key) = l.conn.split('/').next().and_then(|k| k.strip_prefix("0x"))
+                    && let Ok(tag) = u64::from_str_radix(key, 16)
+                    && tag >> 47 == (0x5444 << 1 | 1)
+                {
+                    span.attributes
+                        .insert("tls.established".into(), json!(true));
+                }
                 span.attributes.insert("db.system".into(), json!("mssql"));
                 span.attributes
                     .insert("db.operation.name".into(), json!(op));

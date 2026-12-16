@@ -68,23 +68,13 @@ Set `NATS_OPENSSL=1` for the separate native-tls wire test.
 
 ### Static rustls and NATS
 
-Static TLS instrumentation has to preserve the plaintext length. For this
-path only, reserve one header on each publication before enqueueing it.
-
-```rust
-let mut headers = async_nats::HeaderMap::new();
-headers.insert("X-Agent-Pad", "0000000000000000000000000000000000000000000000000000000");
-client.publish_with_headers(subject, headers, body.into()).await?;
-```
-
-With broker injection enabled the agent replaces that exact reservation
-with a W3C header during in-place encryption. It resolves the allocation
-owner for each body and sends its parent ID only through the local event
-pipe. The test checks two identical bodies from simultaneous HTTP handlers.
-This requires a complete HPUB copy, a single reserved header, no reply
-subject and a tracked payload of at least 16 bytes. An unresolved reservation
-can reach the recipient unchanged. Existing trace headers are never patched
-by this NATS path. Plaintext NATS and OpenSSL need no reservation.
+The TLS matrix builds the client using the optional
+[Cargo overrides](../../../scripts/broker-build/README.md). Two tasks use
+ordinary `publish` and `publish_with_headers` calls through a shared client.
+One supplies an unrelated application header and verifies its original value.
+The agent generates one traceparent for each publication before the IO worker
+encrypts the write. No X-Agent-Pad reservation is needed with this build.
+The legacy fixed-size reservation still works for previously built binaries.
 
 ### Kafka RecordBatch v2
 
@@ -99,8 +89,19 @@ each producer's parent across two consumer reads. The Linux ARM64 glibc
 transport rewrites up to eight records in one uncompressed, headerless,
 single-partition batch fitting in 4096 bytes including expansion. It preserves
 keys and deltas, recomputes lengths and CRC32C and uses one broker response
-for all records. The decoder reads up to 1024 records in the first batch of
-the first partition. Compressed batches are decode-only.
+for all records. The decoder reads up to 64 batches and 1024 records in the first
+partition of the first topic, with a 64 KiB decompression limit per batch.
+
+```sh
+OFFLINE=1 sh experiments/runtime-matrix/run-compressed.sh
+```
+
+This separate matrix enables the Cargo overrides for FutureProducer::send
+and runs gzip, Snappy, LZ4 and Zstandard against Apache Kafka with TLS.
+Set BROKER_TLS=0 to use plaintext. The verifier checks the actual codec
+and record count reported for every delivery. The consumer checks that a
+custom header survives. The build adapter inserts W3C before compression.
+The socket-only injector passes compressed frames through unchanged.
 
 For separate frames, the transport accepts up to eight complete publications
 in a write, reserving 128 bytes per expansion. AMQP requires empty properties

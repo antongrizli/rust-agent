@@ -124,8 +124,45 @@ static void *contending_writer(void *arg) {
     return NULL;
 }
 
+static void test_broker_parent(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    out_fd = fds[1];
+    enable_binary_events = 0;
+    char nats[56], kafka[56];
+    const char tid[] = "11111111111111111111111111111111";
+    const char parent[] = "2222222222222222";
+    rust_agent_set_context(tid, parent, 0);
+    broker_w3c = 0;
+    assert(!rust_agent_broker_parent_v1('N', nats, sizeof nats));
+    broker_w3c = 1;
+    assert(!rust_agent_broker_parent_v1('N', nats, 55));
+    assert(!rust_agent_broker_parent_v1('X', nats, sizeof nats));
+    enable_nats = 0;
+    assert(!rust_agent_broker_parent_v1('N', nats, sizeof nats));
+    enable_nats = 1;
+    assert(rust_agent_broker_parent_v1('N', nats, sizeof nats));
+    assert(rust_agent_broker_parent_v1('K', kafka, sizeof kafka));
+    assert(!memcmp(nats + 3, tid, 32) && !memcmp(kafka + 3, tid, 32));
+    assert(!strcmp(nats + 52, "-00") && !strcmp(kafka + 52, "-00"));
+    assert(memcmp(nats + 36, kafka + 36, 16));
+    assert(!strcmp(tls_ctx.span_id, parent));
+    rust_agent_clear_context();
+    assert(!rust_agent_broker_parent_v1('K', kafka, sizeof kafka));
+    broker_w3c = 0;
+    out_fd = -1;
+    close(fds[1]);
+    FILE *records = fdopen(fds[0], "r");
+    assert(records);
+    read_one_record(records, 'W', nats + 36, 16);
+    read_one_record(records, 'W', kafka + 36, 16);
+    assert(fgetc(records) == EOF);
+    fclose(records);
+}
+
 int main(void)
 {
+    test_broker_parent();
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     uint8_t *mem = mmap(NULL, 6 * page, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

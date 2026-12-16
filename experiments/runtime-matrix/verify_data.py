@@ -16,9 +16,11 @@ if app=="mqtt-app":
         assert a["messaging.system"]=="mqtt" and a["messaging.destination.name"]=="orders/events"
         assert a["messaging.message.body.size"]==14 and s["status"]!="ERROR"
 elif os.getenv("MARS")=="1":
+    assert all(s["attributes"].get("tls.established") is True for s in children)
     assert sorted((s["attributes"]["db.mssql.mars.session_id"],s["name"],s["status"]) for s in children)==[("0","SELECT","UNSET"),("1","SELECT","ERROR")]
 else:
     assert [(s["name"],s["status"]) for s in children]==[("SELECT","UNSET"),("RPC","UNSET"),("SELECT","ERROR")],children
     assert all(s["kind"]=="CLIENT" and s["attributes"]["db.system"]=="mssql" for s in children)
+    assert all(bool(s["attributes"].get("tls.established")) == bool(os.getenv("MATRIX_PASSWORD")) for s in children)
     assert children[-1]["attributes"]["db.response.status_code"]=="8134"
 print("PASS",app,len(spans))

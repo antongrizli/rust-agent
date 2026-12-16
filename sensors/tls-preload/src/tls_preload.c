@@ -1000,7 +1000,7 @@ static int data_protocol(char dir,int fd,const uint8_t *buf,size_t len) {
         if(!is_tcp_socket(fd)) return 0;
         uint64_t cookie=peer_socket_cookie(fd);
         if(!cookie) return 0;
-        data_keys[fd]=(tag<<48)|(cookie&0xffffffffffffULL);
+        data_keys[fd]=(tag<<48)|(cookie&0x7fffffffffffULL);
         tds_ready[fd]=0;
         return 1;
     }
@@ -2054,6 +2054,32 @@ static void patch_nats_padding(uint8_t *p, size_t n) {
         }
         pos+=pad.body+pad.size+2;
     }
+}
+
+/* Optional Cargo adapters call this on the submitting task, before the
+ * broker's IO worker compresses or encrypts the publication. Only the child
+ * ID is exported locally. No application data crosses this ABI. */
+__attribute__((visibility("default")))
+int rust_agent_broker_parent_v1(unsigned char protocol, char *out, size_t capacity)
+{
+    if (!broker_w3c || out_fd < 0 || !out || capacity < 56)
+        return 0;
+    uintptr_t key;
+    if (protocol == 'K' && enable_kafka) key = 0x4b46000000000001ULL;
+    else if (protocol == 'N' && enable_nats) key = 0x4e41000000000001ULL;
+    else return 0;
+
+    struct agent_tls_ctx owner = {.active = 1};
+    if (!rust_agent_get_context(owner.trace_id, owner.span_id, &owner.flags))
+        return 0;
+    char sid[17];
+    fast_rand_hex(sid, 8);
+    snprintf(out, capacity, "00-%.32s-%.16s-%02x", owner.trace_id, sid, owner.flags & 1);
+    struct agent_tls_ctx previous = tls_ctx;
+    tls_ctx = owner;
+    emit_event('W', (const uint8_t *)sid, 16, (const void *)key);
+    tls_ctx = previous;
+    return 1;
 }
 
 /* Safe fixed-length in-place W3C traceparent update for rustls AEAD buffers (in == out).

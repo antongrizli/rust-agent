@@ -152,6 +152,8 @@ fn kafka_record_batch_v2(key: &[u8], val: &[u8], tp: &str) -> Vec<u8> {
     batch[16] = 2; // magic = 2
     batch[57..61].copy_from_slice(&1i32.to_be_bytes()); // 1 record
     batch.extend_from_slice(&rec_framed);
+    let len = (batch.len() - 12) as u32;
+    batch[8..12].copy_from_slice(&len.to_be_bytes());
     batch
 }
 
@@ -829,6 +831,8 @@ pub fn scenario_kafka(base_wall_ns: u128, service: &str) -> SensorScenario {
         let mut encoded = batch[..61].to_vec();
         encoded[22] = codec;
         encoded.extend(payload);
+        let size = (encoded.len() - 12) as u32;
+        encoded[8..12].copy_from_slice(&size.to_be_bytes());
         let id = 8 + i32::from(codec);
         let ts = 35000 + u64::from(codec) * 500;
         spans.extend(dec.push_parsed_line(line(
@@ -1503,6 +1507,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_databases_and_caches(base_wall_ns, service),
         scenario_libpq_startup(base_wall_ns, service),
         scenario_multiplexed(base_wall_ns, service),
+        scenario_compressed_tls(base_wall_ns, service),
         scenario_concurrent_kafka(base_wall_ns, service),
         scenario_mqtt_tds(base_wall_ns, service),
         scenario_shared_cql(base_wall_ns, service),
@@ -1971,6 +1976,14 @@ pub fn scenario_concurrent_kafka(base: u128, service: &str) -> SensorScenario {
     }
 }
 pub fn scenario_multiplexed(base: u128, service: &str) -> SensorScenario {
+    multiplexed(base, service, false)
+}
+
+pub fn scenario_compressed_tls(base: u128, service: &str) -> SensorScenario {
+    multiplexed(base, service, true)
+}
+
+fn multiplexed(base: u128, service: &str, encrypted: bool) -> SensorScenario {
     fn smp(sid: u8, body: &[u8]) -> Vec<u8> {
         let mut p = vec![
             83,
@@ -2004,9 +2017,9 @@ pub fn scenario_multiplexed(base: u128, service: &str) -> SensorScenario {
     let mut records = vec![];
     let mut writes = vec![];
     let mut reads = vec![];
-    let tds = "0x5444000000000031";
+    let tds = if encrypted { "0x5444800000000031" } else { "0x5444000000000031" };
     for (id, method, topic, op) in [(1, "GET", "alpha", "SELECT"), (2, "POST", "beta", "RPC")] {
-        let tid = format!("cdef{id:028x}");
+        let tid = if encrypted { format!("ddef{id:028x}") } else { format!("cdef{id:028x}") };
         let ctx = Some((tid.clone(), format!("c001{id:012x}"), 1));
         push(
             'R',
@@ -2082,6 +2095,14 @@ pub fn scenario_multiplexed(base: u128, service: &str) -> SensorScenario {
             ],
         ));
     }
+    if encrypted {
+        let compressed = zstd::bulk::compress(&records[61..], 1).unwrap();
+        records.truncate(61);
+        records[22] = 4;
+        records.extend(compressed);
+    }
+    let batch_len = (records.len() - 12) as u32;
+    records[8..12].copy_from_slice(&batch_len.to_be_bytes());
     push(
         'W',
         "fd:410",
@@ -2114,7 +2135,7 @@ pub fn scenario_multiplexed(base: u128, service: &str) -> SensorScenario {
     }
     spans.extend(dec.finish());
     SensorScenario {
-        name: "multiplexed",
+        name: if encrypted { "compressed_tls" } else { "multiplexed" },
         allowed_roots: vec!["SERVER"],
         spans,
         expected_trees,

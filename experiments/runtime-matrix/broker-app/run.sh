@@ -3,14 +3,30 @@ set -eu
 cd "$(dirname "$0")/../../.."
 . ./docker-platform.sh
 offline=${OFFLINE:-0}
+adapt=0
+case "${KAFKA_CODEC:-none}" in
+    none) ;;
+    gzip|snappy|lz4|zstd) adapt=1; test "${KAFKA_BATCH:-0}" = 1 ;;
+    *) exit 2 ;;
+esac
+if [ "${BROKER_TLS:-0}" = 1 ] && [ "${NATS_OPENSSL:-0}" = 0 ] && [ "${KAFKA_CODEC:-none}" = none ]; then
+    case " $* " in
+        "  "|*" nats "*) adapt=1 ;;
+    esac
+fi
 network=""
 if [ "$offline" = 1 ]; then network="--network none"; fi
 docker run --rm --platform "$platform" $network \
-    -v "$PWD/experiments/runtime-matrix/broker-app":/app:ro -w /app \
+    -e ADAPT="$adapt" -v "$PWD/scripts/broker-build":/adapter:ro -v "$PWD/experiments/runtime-matrix/broker-app":/app:ro -w /app \
     -v "$target_volume":/target -v rust-agent-registry:/usr/local/cargo/registry \
     -e CARGO_TARGET_DIR=/target/runtime-matrix "$image" sh -ec '
     if [ "$1" = 1 ]; then set -- --offline; else set --; fi
-    cargo build -j 3 --locked --release "$@"
+    if [ "$ADAPT" = 1 ]; then
+        if [ "$#" = 0 ]; then cargo fetch --locked; fi
+        python3 -B /adapter/build.py -j 3 --release "$@"
+    else
+        cargo build -j 3 --locked --release "$@"
+    fi
 ' sh "$offline"
 if [ "$#" = 0 ]; then set -- kafka rabbitmq nats; fi
 for mode in "$@"; do
@@ -51,7 +67,7 @@ for mode in "$@"; do
         done
     fi
     docker run --rm --platform "$platform" --network "container:$db" \
-        -e NATS_OPENSSL="${NATS_OPENSSL:-0}" -e KAFKA_BATCH="${KAFKA_BATCH:-0}" -e BROKER_CONCURRENT="${BROKER_CONCURRENT:-0}" -e BROKER_TLS="${BROKER_TLS:-0}" -e BROKER_AUTO="${BROKER_AUTO:-0}" -e MODE="$mode" -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/broker-app \
+        -e NATS_OPENSSL="${NATS_OPENSSL:-0}" -e KAFKA_CODEC="${KAFKA_CODEC:-none}" -e KAFKA_BATCH="${KAFKA_BATCH:-0}" -e BROKER_CONCURRENT="${BROKER_CONCURRENT:-0}" -e BROKER_TLS="${BROKER_TLS:-0}" -e BROKER_AUTO="${BROKER_AUTO:-0}" -e MODE="$mode" -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/broker-app \
         -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
         "$image" sh -ec '
         cp /target/runtime-matrix/release/broker-app /tmp/broker-app

@@ -392,3 +392,15 @@ fn shared_kafka_reverse_order() {
 fn shared_batch_rustls_mqtt5_and_mars() {
     assert_scenario(fixtures::scenario_multiplexed(BASE_WALL_NS, "multiplexed"));
 }
+
+#[test]
+fn compressed_batch_and_tls_mars_preserve_owners() {
+    let sc = fixtures::scenario_compressed_tls(BASE_WALL_NS, "compressed-tls");
+    let received: Vec<_> = sc.spans.iter().filter(|s| s.name == "jobs receive").collect();
+    assert_eq!(received.len(), 2);
+    assert!(received.iter().all(|s| s.attributes["messaging.kafka.batch.compression"] == "zstd"));
+    let sessions: Vec<_> = sc.spans.iter().filter(|s| s.attributes.contains_key("db.mssql.mars.session_id")).collect();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.attributes["tls.established"] == true));
+    assert_scenario(sc);
+}

@@ -1,4 +1,5 @@
-//! Zero-dependency bounded decompressors for Kafka `RecordBatch` v2 payloads:
+//! Bounded decompressors for Kafka `RecordBatch` v2 payloads:
+//! - Zstandard via the zstd crate
 //! - GZIP (RFC 1952 + RFC 1951 Inflate: stored, fixed Huffman, dynamic Huffman)
 //! - Snappy (both raw Snappy and Kafka's xerial `\x82SNAPPY\x00` framed format)
 //! - LZ4 Frame Format (`0x184D2204`, compressed and uncompressed blocks)
@@ -9,12 +10,15 @@
 const MAX_DECOMPRESSED: usize = 65536;
 
 /// Decompresses Kafka RecordBatch payload by codec ID (bits 0..2 of batch attributes):
-/// 1 = GZIP, 2 = Snappy, 3 = LZ4.
+/// 1 = GZIP, 2 = Snappy, 3 = LZ4, 4 = Zstandard.
 pub(crate) fn decompress_kafka_records(codec: i16, data: &[u8]) -> Option<Vec<u8>> {
     match codec {
         1 => decompress_gzip(data),
         2 => decompress_snappy(data),
         3 => decompress_lz4_frame(data),
+        4 if zstd::zstd_safe::find_frame_compressed_size(data).ok()? == data.len() => {
+            zstd::bulk::decompress(data, MAX_DECOMPRESSED).ok()
+        }
         _ => None,
     }
 }
@@ -496,6 +500,18 @@ pub(crate) fn decompress_gzip(b: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_zstd_batch() {
+        let data = vec![42; MAX_DECOMPRESSED];
+        let frame = zstd::bulk::compress(&data, 1).unwrap();
+        assert_eq!(decompress_kafka_records(4, &frame), Some(data));
+        for n in 0..frame.len() {
+            assert!(decompress_kafka_records(4, &frame[..n]).is_none());
+        }
+        let oversized = zstd::bulk::compress(&vec![42; MAX_DECOMPRESSED+1], 1).unwrap();
+        assert!(decompress_kafka_records(4, &oversized).is_none());
+    }
 
     #[test]
     fn decompresses_snappy_xerial_and_lz4_and_gzip_stored() {

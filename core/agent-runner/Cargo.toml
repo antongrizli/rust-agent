@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 getrandom = "0.2"
 serde_json = "1"
+zstd = { version = "0.12.4", default-features = false }
 span-export = { path = "../span-export" }
 quinn = { version = "=0.11.12", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 tokio = { version = "=1.54.2", optional = true, features = ["rt", "net", "time"] }

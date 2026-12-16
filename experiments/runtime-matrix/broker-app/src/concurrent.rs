@@ -61,6 +61,10 @@ pub async fn run(mode: &str) {
                     "127.0.0.1:9092"
                 },
             )
+            .set(
+                "compression.type",
+                std::env::var("KAFKA_CODEC").unwrap_or("none".into()),
+            )
             .set("batch.num.messages", if batch { "2" } else { "1" })
             .set("linger.ms", if batch { "500" } else { "5" });
             if tls {
@@ -129,12 +133,10 @@ pub async fn run(mode: &str) {
                 let mut sub = client.subscribe(dest).await.unwrap();
                 client.flush().await.unwrap();
                 gate.wait().await;
-                if tls {
+                let custom = tls && dest == "orders.beta";
+                if custom {
                     let mut headers = async_nats::HeaderMap::new();
-                    headers.insert(
-                        "X-Agent-Pad",
-                        "0000000000000000000000000000000000000000000000000000000",
-                    );
+                    headers.insert("X-Correlation", "SECRET_tag");
                     client
                         .publish_with_headers(dest, headers, body.clone().into())
                         .await
@@ -145,7 +147,11 @@ pub async fn run(mode: &str) {
                 client.flush().await.unwrap();
                 let msg = sub.next().await.unwrap();
                 assert_eq!(&msg.payload[..], body);
-                assert!(msg.headers.unwrap().get("traceparent").is_some());
+                let headers = msg.headers.unwrap();
+                assert_eq!(headers.get_all("traceparent").count(), 1);
+                if custom {
+                    assert_eq!(headers.get("X-Correlation").unwrap().as_str(), "SECRET_tag");
+                }
             } else if let Some(ch) = a {
                 use lapin::{options::*, types::*, *};
                 ch.queue_declare(
