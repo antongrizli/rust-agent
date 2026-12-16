@@ -364,6 +364,22 @@ fn quic_streams<'a>(
             if (0..fields).any(|_| field().is_none()) { break; }
             continue;
         }
+        // RFC 9000 §§19.4–19.7. A cancellation on another stream or an
+        // opaque transport field must not hide a later HEADERS frame.
+        if matches!(ftype, 0x04 | 0x05) {
+            i += 1;
+            let fields = if ftype == 0x04 { 3 } else { 2 };
+            if (0..fields).any(|_| read_quic_varint(b, &mut i).is_none()) { break; }
+            continue;
+        }
+        if matches!(ftype, 0x06 | 0x07) {
+            i += 1;
+            if ftype == 0x06 && read_quic_varint(b, &mut i).is_none() { break; }
+            let Some(len) = read_quic_varint(b, &mut i) else { break };
+            if (ftype == 0x07 && len == 0) || len > (b.len() - i) as u64 { break; }
+            i += len as usize;
+            continue;
+        }
         // RFC 9000 sections 19.9–19.14. A flow-control update can
         // precede STREAM in the same packet. Consume only defined fields.
         if (0x10..=0x17).contains(&ftype) {
@@ -520,6 +536,9 @@ struct Http3Stats {
     routed_qpack_failed: u64,
     requests: u64,
     responses: u64,
+    ambiguous_responses: u64,
+    guarded_responses: u64,
+    unmatched_responses: u64,
     completed: u64,
     incomplete: u64,
     expired: u64,
@@ -576,6 +595,9 @@ impl Http3Decoder {
             "incomplete_prefixes": self.prefixes.partial.len(),
             "requests": s.requests,
             "responses": s.responses,
+            "ambiguous_responses": s.ambiguous_responses,
+            "guarded_responses": s.guarded_responses,
+            "unmatched_responses": s.unmatched_responses,
             "completed": s.completed,
             "incomplete": s.incomplete,
             "expired": s.expired,
@@ -832,16 +854,26 @@ impl Http3Decoder {
                 if self.late_overflow_until > l.ts
                     || self.late_until.get(&(is_server, stream_id)).is_some_and(|&until| until > l.ts)
                 {
+                    self.stats.guarded_responses += 1;
                     return;
                 }
                 let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
                     conn.starts_with("0x") && *server == is_server && *stream == stream_id
                 });
-                let Some(candidate) = matches.next() else { return };
-                if matches.next().is_some() { return; }
+                let Some(candidate) = matches.next() else {
+                    self.stats.unmatched_responses += 1;
+                    return;
+                };
+                if matches.next().is_some() {
+                    self.stats.ambiguous_responses += 1;
+                    return;
+                }
                 key = candidate.clone();
             }
-            let Some(p) = self.remove_pending(&key) else { return };
+            let Some(p) = self.remove_pending(&key) else {
+                self.stats.unmatched_responses += 1;
+                return;
+            };
             self.emit(p, Some(code), None, l.ts, out, next_id);
         }
     }
@@ -1085,6 +1117,10 @@ mod tests {
         assert_eq!(out[2].attributes["http.response.status_code"], 503);
         assert!(dec.fallback_age.is_empty());
         assert_eq!(dec.stats.expired, 1);
+        assert_eq!(dec.stats.guarded_responses, 1);
+        dec.process(&reply, &mut out, &mut ids);
+        assert_eq!(dec.stats.unmatched_responses, 1);
+        assert_eq!(out.len(), 3);
     }
 
     #[test]
@@ -1241,6 +1277,7 @@ mod tests {
             }
         }
         assert_eq!(dec.stats.responses, 4);
+        assert_eq!(dec.stats.ambiguous_responses, if stable { 0 } else { 4 });
         assert_eq!(dec.stats.completed, if stable { 4 } else { 0 });
         dec.drain(None, 30, &mut out, &mut ids);
         assert_eq!(out.len(), 4);
@@ -1436,6 +1473,31 @@ mod tests {
         dec.drain(None, 10, &mut spans, &mut ids);
         assert!(spans.is_empty() && dec.pending.is_empty());
         assert_eq!(dec.stats.fallback_partial_headers, 2);
+    }
+
+    #[test]
+    fn short_response_after_reset_stop_crypto_and_token() {
+        let reply = quic_stream_h3_headers(0, &[0, 0, 0xdc]);
+        let opaque = quic_stream_h3_headers(4, &[0, 0, 0xd9]);
+        for mut packet in [
+            vec![4, 4, 0x41, 0x0c, 0x40, 0x80],
+            vec![5, 4, 0x41, 0x0c],
+            vec![6, 0x40, 0x80, 0x40, opaque.len() as u8],
+            vec![7, 0x40, opaque.len() as u8],
+        ] {
+            if packet[0] >= 6 {
+                packet.extend_from_slice(&opaque);
+            }
+            packet.extend_from_slice(&reply);
+            for end in 0..packet.len() {
+                assert!(quic_streams(&packet[..end], |_| {}, |_, _| {}).is_empty());
+            }
+            assert_eq!(quic_streams(&packet, |_| {}, |_, _| {}), [(0, 0, &reply[3..])]);
+        }
+        for mut malformed in [vec![7, 0], vec![6, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]] {
+            malformed.extend_from_slice(&reply);
+            assert!(quic_streams(&malformed, |_| {}, |_, _| {}).is_empty());
+        }
     }
 
     #[test]

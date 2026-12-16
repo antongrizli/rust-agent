@@ -376,6 +376,10 @@ def secure(label, sender, receiver, protocol, jaeger=False):
             print(label, name, "HTTP3_STATS", {key: value for key, value in stats.items() if value})
             assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
             assert stats["pending"] == 0
+            classified = sum(stats[key] for key in (
+                "completed", "ambiguous_responses", "guarded_responses", "unmatched_responses"
+            ))
+            assert stats["responses"] == classified, (name, "unclassified HTTP/3 responses", stats)
             counts = (stats["completed"], stats["incomplete"])
             wanted = (0, len(expected)) if partial else (len(expected), 0)
             if counts != wanted:

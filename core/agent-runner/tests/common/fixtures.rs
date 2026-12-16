@@ -1460,6 +1460,10 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
             push('R', 19, "0x7", tail, None);
             reply.extend([0x0a, 0, 2, 1, 3]);
         } else {
+            // Cancellation on stream 4 and opaque frames precede stream 0.
+            reply.extend([4, 4, 0x41, 0x0c, 0, 5, 4, 0x41, 0x0c]);
+            reply.extend([6, 0, 3, 0xaa, 0xbb, 0xcc, 7, 8]);
+            reply.extend(quic_stream_h3_headers(0, &[0, 0, 0xd9])); // opaque token, not a 200
             // MAX_DATA and MAX_STREAM_DATA can precede HEADERS in one packet.
             reply.extend([0x10, 0x40, 0x80, 0x11, 0, 0x40, 0x80]);
             reply.extend(quic_stream_h3_headers(0, &[0, 0, status]));

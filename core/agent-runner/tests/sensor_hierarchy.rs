@@ -236,6 +236,9 @@ fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
     assert_eq!(stats["handshakes"], 8);
     assert_eq!(stats["routed_stream_frames"], 14);
     assert_eq!(stats["routed_header_blocks"], 9);
+    for counter in ["ambiguous_responses", "guarded_responses", "unmatched_responses"] {
+        assert_eq!(stats[counter], 0, "{counter}");
+    }
     assert_eq!(stats["routed_qpack_failed"], 0);
     assert_eq!(stats["incomplete_prefixes"], 0);
     assert_eq!(stats["pending"], 0);
