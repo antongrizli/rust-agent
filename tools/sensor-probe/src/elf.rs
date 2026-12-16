@@ -45,7 +45,7 @@ struct SigPattern {
     skip: Option<(usize, usize)>,
 }
 
-const RING_AARCH64_SIGS: [SigPattern; 6] = [
+const RING_AARCH64_SIGS: [SigPattern; 7] = [
     SigPattern {
         name: "aes_gcm_enc_kernel",
         bytes: &[
@@ -103,6 +103,15 @@ const RING_AARCH64_SIGS: [SigPattern; 6] = [
             0x09, 0x00, 0x80, 0xd2, 0x0a, 0x00, 0x80, 0xd2, 0x9f, 0x1c, 0x08, 0x4e, 0x5f, 0x1c, 0x18, 0x4e,
         ],
         skip: Some((24, 28)),
+    },
+    SigPattern {
+        name: "aes_hw_ctr32_encrypt_blocks",
+        bytes: &[
+            0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91, 0x65, 0xf0, 0x40, 0xb9, 0x88, 0x0c, 0x40, 0xb9,
+            0x80, 0x78, 0x40, 0x4c, 0x70, 0xa8, 0x40, 0x4c, 0xa5, 0x10, 0x00, 0x51, 0x0c, 0x02, 0x80, 0xd2,
+            0x5f, 0x08, 0x00, 0xf1, 0x67, 0x10, 0x05, 0x8b, 0xa5, 0x08, 0x00, 0x51, 0xf4, 0xa8, 0xdf, 0x4c,
+        ],
+        skip: None,
     },
 ];
 
@@ -811,15 +820,25 @@ pub mod tests {
         let mut chacha = RING_AARCH64_SIGS[4].bytes.to_vec();
         chacha[24..28].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
         img.extend_from_slice(&chacha);
+        let ctr32_off = img.len() as u64;
+        let ctr32_bytes: [u8; 48] = [
+            0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91, 0x65, 0xf0, 0x40, 0xb9, 0x88, 0x0c, 0x40, 0xb9,
+            0x80, 0x78, 0x40, 0x4c, 0x70, 0xa8, 0x40, 0x4c, 0xa5, 0x10, 0x00, 0x51, 0x0c, 0x02, 0x80, 0xd2,
+            0x5f, 0x08, 0x00, 0xf1, 0x67, 0x10, 0x05, 0x8b, 0xa5, 0x08, 0x00, 0x51, 0xf4, 0xa8, 0xdf, 0x4c,
+        ];
+        img.extend_from_slice(&ctr32_bytes);
         let info = parse(&img).unwrap();
         assert_eq!(info.rustls_ring_offsets.get("aes_gcm_enc_kernel"), Some(&enc_off));
         assert_eq!(info.rustls_ring_offsets.get("aes_gcm_dec_kernel"), Some(&dec_off));
         assert_eq!(info.rustls_ring_offsets.get("gcm_gmult_clmul"), Some(&gmult_off));
         assert_eq!(info.rustls_ring_offsets.get("chacha20_poly1305_seal"), Some(&chacha_off));
-        // Duplicate enc signature must be rejected as ambiguous.
+        assert_eq!(info.rustls_ring_offsets.get("aes_hw_ctr32_encrypt_blocks"), Some(&ctr32_off));
+        // Duplicate enc & ctr32 signatures must be rejected as ambiguous.
         img.extend_from_slice(RING_AARCH64_SIGS[0].bytes);
+        img.extend_from_slice(&ctr32_bytes);
         let dup = parse(&img).unwrap();
         assert!(!dup.rustls_ring_offsets.contains_key("aes_gcm_enc_kernel"));
+        assert!(!dup.rustls_ring_offsets.contains_key("aes_hw_ctr32_encrypt_blocks"));
         assert_eq!(dup.rustls_ring_offsets.get("aes_gcm_dec_kernel"), Some(&dec_off));
     }
 
