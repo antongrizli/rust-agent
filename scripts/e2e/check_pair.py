@@ -254,16 +254,19 @@ def check_h3_duration(url, duration_ns, *, partial, otlp, slots=H3_SLOTS):
     assert duration_ns >= minimum_ns, (url, "too short", duration_ns, minimum_ns)
 
 
-def h3_requests(group, slots=H3_SLOTS, *, wire_size=0):
-    # secure assigns status and delay by file number. Only move entire frames.
+def expected_h3(group: int, slots: tuple[int, ...]) -> dict[str, tuple[str, int]]:
     if sorted(slots) != list(H3_SLOTS):
         raise ValueError("expected one file slot per HTTP/3 request")
-    expected = {}
+    return {f"{100+i+group*10:032x}": (f"/lane/{i}", H3_CODES[slot])
+            for i, slot in enumerate(slots)}
+
+
+def h3_requests(group, slots=H3_SLOTS, *, wire_size=0):
+    # secure assigns status and delay by file number. Only move entire frames.
+    expected = expected_h3(group, slots)
     traceparent_first = os.environ.get("PAIR_H3_HEADER_ORDER") == "traceparent_first"
-    for i, slot in enumerate(slots):
-        trace = f"{100+i+group*10:032x}"
-        url = f"/lane/{i}"
-        expected[trace] = (url, H3_CODES[slot])
+    for i, (trace, (url, _)) in enumerate(expected.items()):
+        slot = slots[i]
         # Lane 1 uses Huffman for both /lane/1 and the traceparent field name.
         path_field = bytes([len(url)]) + url.encode()
         trace_name = b"\x27\x04traceparent"
@@ -508,7 +511,7 @@ if __name__ == "__main__":
             raise SystemExit("Permutation checks require strict AES-GCM mode")
         if os.environ.get("PAIR_H3_PASSIVE_STATS") == "1":
             from passive_http3 import measure
-            measure(secure, OUT, H3_SLOTS)
+            measure(secure, OUT, H3_SLOTS, expected_h3)
             raise SystemExit(0)
         failed = []
         for i, slots in enumerate(permutations(H3_SLOTS)):

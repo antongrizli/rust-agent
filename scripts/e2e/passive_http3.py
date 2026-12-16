@@ -1,7 +1,8 @@
 """Loopback counters only, in the isolated two-secure test. No packet data or sockets."""
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import permutations
+from pathlib import Path
 import json
 import time
 
@@ -48,7 +49,49 @@ def linked_requests(out, label):
     return sum(bool(k[1]) and clients[k] == servers[k] == 1 for k in clients)
 
 
-def measure(secure, out, slots):
+def side_counts(out: Path, label: str, expected: dict[str, tuple[str, int]]) -> dict[str, int]:
+    """Score each expected side once, even when the strict pair check failed."""
+    counts = dict(client_correct=0, server_correct=0, both_correct=0, missing=0, wrong=0, duplicates=0)
+    correct = []
+    for side, kind in (("A", "CLIENT"), ("B", "SERVER")):
+        by_trace = defaultdict(list)
+        for row in (out / f"{label}{side}.jsonl").read_text().splitlines():
+            span = json.loads(row)
+            tid = span["trace_id"]
+            if tid not in expected:
+                counts["wrong"] += 1
+            else:
+                by_trace[tid].append(span)
+
+        matched = set()
+        for tid, (path, code) in expected.items():
+            spans = by_trace[tid]
+            if len(spans) != 1:
+                counts["duplicates" if spans else "missing"] += 1
+                continue
+            span = spans[0]
+            attrs = span["attributes"]
+            client_id = f"{200 + int(path.rsplit('/', 1)[1]):016x}"
+            parent = span.get("parent_span_id")
+            sid = span.get("span_id")
+            identity = (sid == client_id and not parent if kind == "CLIENT"
+                        else parent == client_id and sid and sid != client_id)
+            if (not identity or span.get("service.name") != side or span["kind"] != kind
+                    or attrs.get("network.protocol.version") != "3" or attrs.get("url.path") != path):
+                counts["wrong"] += 1
+            elif "http.response.status_code" not in attrs:
+                counts["missing"] += 1
+            elif attrs["http.response.status_code"] != code:
+                counts["wrong"] += 1
+            else:
+                matched.add(tid)
+        counts[kind.lower() + "_correct"] = len(matched)
+        correct.append(matched)
+    counts["both_correct"] = len(correct[0] & correct[1])
+    return counts
+
+
+def measure(secure, out, slots, expected_h3):
     trials = [(order, 0) for order in permutations(slots)]
     split = len(trials)
     trials.extend((slots, size) for size in SIZES for _ in range(3))
@@ -73,11 +116,14 @@ def measure(secure, out, slots):
                 print("SECURE_FAILED", label, order, size, error)
             reports.append(dict(label=label, slots=order, request_bytes=size or None,
                                 linked_requests=linked_requests(out, label),
+                                **side_counts(out, label, expected_h3(0, order)),
                                 strict_error=error, tail=tail_groups(rows), deltas=rows))
     (out / "passive.json").write_text(json.dumps(reports, indent=2))
     for name, subset in [("permutations", reports[:split]), ("sizes", reports[split:])]:
         valid = [r["tail"] for r in subset if r["tail"] is not None]
         shapes = Counter(tuple(g) for groups in valid for g in groups)
+        print("HTTP3_COVERAGE", name, {key: sum(r[key] for r in subset) for key in
+              ("client_correct", "server_correct", "both_correct", "missing", "wrong", "duplicates")})
         print("LO_COUNTERS", name, "linked", sum(r["linked_requests"] for r in subset),
               "excluded", len(subset) - len(valid), "groups", shapes)
     failed = sum(r["strict_error"] is not None for r in reports)

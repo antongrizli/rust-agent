@@ -69,6 +69,47 @@ class PairChecks(unittest.TestCase):
         self.assertIsNone(passive_http3.tail_groups(rows[:-2] + [(20_000_003, 2, 135)]))
         self.assertIsNone(passive_http3.tail_groups(rows + [(25_000_000, 1, 62)]))
 
+    def test_passive_side_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            expected = {
+                f"{100+i:032x}": (f"/lane/{i}", code)
+                for i, code in enumerate((503, 404, 200, 304))
+            }
+            clients, servers = [], []
+            for i, (tid, (path, code)) in enumerate(expected.items()):
+                attrs = {"url.path": path, "network.protocol.version": "3"}
+                cid = f"{200+i:016x}"
+                clients.append({"service.name": "A", "kind": "CLIENT", "trace_id": tid,
+                                "span_id": cid, "attributes": {**attrs, "http.response.status_code": code}})
+                servers.append({"service.name": "B", "kind": "SERVER", "trace_id": tid,
+                                "span_id": f"{300+i:016x}", "parent_span_id": cid, "attributes": attrs})
+
+            def counts():
+                for side, records in [("A", clients), ("B", servers)]:
+                    (out / f"case{side}.jsonl").write_text("\n".join(map(json.dumps, records)))
+                return passive_http3.side_counts(out, "case", expected)
+
+            self.assertEqual(counts(), dict(client_correct=4, server_correct=0, both_correct=0,
+                                            missing=4, wrong=0, duplicates=0))
+            for client, server in zip(clients, servers):
+                server["attributes"] = client["attributes"].copy()
+            self.assertEqual(counts()["both_correct"], 4)
+            key = "http.response.status_code"
+            clients[0]["attributes"][key], clients[2]["attributes"][key] = 200, 503
+            self.assertEqual(counts()["wrong"], 2)
+            clients[0]["attributes"][key], clients[2]["attributes"][key] = 503, 200
+            clients.append(clients[0])
+            self.assertEqual(counts(), dict(client_correct=3, server_correct=4, both_correct=3,
+                                            missing=0, wrong=0, duplicates=1))
+            clients.pop()
+            servers[0]["parent_span_id"] = clients[1]["span_id"]
+            self.assertEqual(counts()["both_correct"], 3)
+            self.assertEqual(counts()["wrong"], 1)
+            servers.pop()
+            self.assertEqual(counts()["missing"], 1)
+            self.assertEqual(check_pair.expected_h3(0, (2, 1, 0, 3)), expected)
+
     def test_passive_link_count_does_not_guess_or_double_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
