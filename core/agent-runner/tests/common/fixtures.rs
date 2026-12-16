@@ -1443,7 +1443,13 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
     }
     for (id, status) in [(4, 0xda), (3, 0xdc), (2, 0xdb), (1, 0xd9)] {
         let mut reply = vec![1, 0, id + 20];
-        if id == 1 || id == 3 {
+        if id == 4 {
+            // Early Hints must not complete the request or hide the final status.
+            let mut hints = reply.clone();
+            hints.extend(quic_stream_h3_headers(0, &[0, 0, 0xd8]));
+            push('R', 15, "0x7", hints, None);
+            reply.extend([0x0f, 0, 5, 5, 1, 3, 0, 0, status]);
+        } else if id == 1 || id == 3 {
             // STREAM 0, offset 2 arrives first and is retransmitted.
             let mut tail = reply.clone();
             tail.extend([0x0f, 0, 2, 3, 0, 0, status]);

@@ -239,6 +239,18 @@ def verify_matrix(spans, origin):
     print("MATRIX_OK", "AB"[origin], "->", "BA"[origin], len(spans), "spans")
 
 
+def check_h3_duration(url, duration_ns, *, partial, otlp):
+    if partial:
+        # The OTLP exporter clamps a zero-length event to one nanosecond.
+        assert duration_ns == int(otlp), (url, "unobserved response", duration_ns)
+        return
+    # secure.rs waits 20/15/10/5 ms after all four requests have arrived.
+    # Allow one timer tick of slack. Never infer the status from the delay.
+    lane = int(url.rsplit("/", 1)[1])
+    minimum_ns = ((4 - lane) * 5 - 1) * 1_000_000
+    assert duration_ns >= minimum_ns, (url, "too short", duration_ns, minimum_ns)
+
+
 def secure(label, sender, receiver, protocol, jaeger=False):
     expected = {TRACE: ("/secure", 200)}
     if protocol == "h3":
@@ -301,6 +313,7 @@ def secure(label, sender, receiver, protocol, jaeger=False):
             assert span["service.name"] == name and path(span) == url
             if protocol == "h3":
                 assert span["attributes"]["network.protocol.version"] == "3"
+                check_h3_duration(url, span["duration_ns"], partial=partial, otlp=False)
             if partial:
                 assert span["attributes"]["agent.response_observed"] is False
                 assert "http.response.status_code" not in span["attributes"]
@@ -365,6 +378,8 @@ def verify_jaeger(expected):
             for _, span in pair:
                 attrs = {a["key"]: next(iter(a["value"].values())) for a in span["attributes"]}
                 assert attrs["url.path"] == path
+                elapsed = int(span["endTimeUnixNano"]) - int(span["startTimeUnixNano"])
+                check_h3_duration(path, elapsed, partial=REQUEST_ONLY, otlp=True)
                 if REQUEST_ONLY:
                     assert attrs["agent.response_observed"] is False
                     assert "http.response.status_code" not in attrs

@@ -32,6 +32,16 @@ def sample():
 
 
 class PairChecks(unittest.TestCase):
+    def test_h3_duration_distinguishes_unobserved_and_final_responses(self):
+        for otlp in [False, True]:
+            check_pair.check_h3_duration("/lane/0", int(otlp), partial=True, otlp=otlp)
+            check_pair.check_h3_duration("/lane/3", 5_000_000, partial=False, otlp=otlp)
+            for duration in [0, 1, 5_000_000]:
+                with self.assertRaises(AssertionError):
+                    check_pair.check_h3_duration("/lane/0", duration, partial=False, otlp=otlp)
+            with self.assertRaises(AssertionError):
+                check_pair.check_h3_duration("/lane/0", 20_000_000, partial=True, otlp=otlp)
+
     @patch.multiple(check_pair, WORKERS=2, ROUNDS=1)
     def test_out_of_order_export(self):
         check_pair.verify_async(sample()[::-1])

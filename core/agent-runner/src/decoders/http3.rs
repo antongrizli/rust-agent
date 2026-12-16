@@ -164,6 +164,35 @@ struct HeaderPrefixes {
     order: VecDeque<StreamKey>,
 }
 
+// A response can contain several informational field sections before
+// the final HEADERS. Keep their byte offsets until the final section is complete.
+fn initial_headers_end(data: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    loop {
+        let kind = read_quic_varint(data, &mut pos)?;
+        let len = usize::try_from(read_quic_varint(data, &mut pos)?).ok()?;
+        let end = pos.checked_add(len)?;
+        let block = data.get(pos..end)?;
+        if kind != 1 || !informational(block) {
+            return Some(end);
+        }
+        pos = end;
+    }
+}
+
+fn informational(block: &[u8]) -> bool {
+    // Avoid allocating a second set of fields for common indexed methods/statuses.
+    match block {
+        [0, 0, 0xd8, ..] | [0, 0, 0xff, 0, ..] => true,
+        [0, 0, 0xcf..=0xd5 | 0xd9..=0xdc, ..] => false,
+        _ => decode_qpack_block(block).is_some_and(|headers| {
+            headers.iter().any(|(name, value)| {
+                name == ":status" && matches!(value.parse::<u16>(), Ok(100..=199))
+            })
+        }),
+    }
+}
+
 impl HeaderPrefixes {
     fn finish(&mut self, key: StreamKey) {
         self.partial.remove(&key);
@@ -181,15 +210,11 @@ impl HeaderPrefixes {
         if self.done.contains(&key) || offset >= PREFIX_LIMIT as u64 || data.is_empty() {
             return None;
         }
-        if offset == 0 && !self.partial.contains_key(&key) {
-            let mut pos = 0;
-            if let Some(kind) = read_quic_varint(data, &mut pos)
-                && let Some(len) = read_quic_varint(data, &mut pos)
-                && (kind != 1 || len <= (data.len() - pos) as u64)
-            {
-                self.finish(key);
-                return Some(std::borrow::Cow::Borrowed(data));
-            }
+        if offset == 0 && !self.partial.contains_key(&key)
+            && initial_headers_end(data).is_some()
+        {
+            self.finish(key);
+            return Some(std::borrow::Cow::Borrowed(data));
         }
         if self.partial.len() >= PARTIAL_LIMIT && !self.partial.contains_key(&key) {
             // Evict the oldest incomplete stream so lost fragments cannot
@@ -218,18 +243,14 @@ impl HeaderPrefixes {
             prefix.contiguous += 1;
         }
         let bytes = &prefix.bytes[..prefix.contiguous];
-        let mut pos = 0;
-        let kind = read_quic_varint(bytes, &mut pos)?;
-        let len = read_quic_varint(bytes, &mut pos)?;
-        if kind != 1 || len > (PREFIX_LIMIT - pos) as u64 {
-            self.finish(key);
+        let Some(end) = initial_headers_end(bytes) else {
+            if bytes.len() == PREFIX_LIMIT {
+                self.finish(key);
+            }
             return None;
-        }
-        if len > (bytes.len() - pos) as u64 {
-            return None;
-        }
+        };
         let mut complete = self.partial.remove(&key)?.bytes;
-        complete.truncate(pos + len as usize);
+        complete.truncate(end);
         self.finish(key);
         Some(std::borrow::Cow::Owned(complete))
     }
@@ -618,7 +639,7 @@ impl Http3Decoder {
                     meta,
                 },
             );
-        } else if let Some(code) = status_code {
+        } else if let Some(code @ 200..=599) = status_code {
             self.stats.responses += 1;
             let is_server = l.dir == 'W';
             let mut key = (conn.to_owned(), is_server, stream_id);
@@ -748,6 +769,21 @@ mod tests {
             let mut block = vec![0, 0, 0xd1, 0x51];
             block.extend_from_slice(bad);
             assert!(decode_qpack_block(&block).is_none());
+        }
+    }
+
+    #[test]
+    fn informational_sections_wait_for_complete_final_headers() {
+        let mut bytes = vec![1, 4, 0, 0, 0xff, 0, 1, 3, 0, 0, 0xd8];
+        assert_eq!(initial_headers_end(&bytes), None);
+        bytes.extend([1, 3, 0, 0, 0xdc]);
+        for at in 1..bytes.len() {
+            let mut state = HeaderPrefixes::default();
+            let key = (1, 'R', 0);
+            assert!(state.push(key, 0, &bytes[..at]).is_none());
+            let complete = state.push(key, at as u64, &bytes[at..]).unwrap();
+            assert_eq!(complete.as_ref(), bytes);
+            assert!(state.partial.is_empty());
         }
     }
 
