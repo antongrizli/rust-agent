@@ -4,6 +4,7 @@ pub mod config;
 pub mod decoders;
 #[allow(dead_code)]
 pub mod memfd_inject;
+pub mod quinn_probe;
 pub mod sampler;
 pub mod strategy;
 pub mod stream;

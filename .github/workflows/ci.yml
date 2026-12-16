@@ -25,6 +25,7 @@ jobs:
         run: |
           cargo test --manifest-path core/span-export/Cargo.toml --lib
           cargo test --manifest-path core/agent-runner/Cargo.toml --release
+          cargo check --locked --manifest-path core/agent-runner/Cargo.toml --features quinn-probe --bin rust-agent-run
 
       - name: Run Jaeger v2 verifier unit tests
         run: |

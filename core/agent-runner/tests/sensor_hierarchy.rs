@@ -273,6 +273,21 @@ fn http3_unobserved_responses_preserve_parent_and_do_not_invent_status() {
 }
 
 #[test]
+fn quinn_active_probe_is_the_client_only() {
+    let sc = fixtures::scenario_quinn_probe(BASE_WALL_NS, "probe");
+    let client = &sc.spans[0];
+    assert_eq!(client.kind, "CLIENT");
+    assert_eq!(client.duration_ns, 30_000_000);
+    assert_eq!(client.attributes["agent.https.source"], "quinn_active_probe");
+    assert_eq!(client.attributes["user_agent.synthetic.type"], "test");
+    assert_eq!(client.attributes["url.path"], "/health");
+    assert_eq!(client.attributes["http.response.status_code"], 503);
+    assert_eq!(client.status, "ERROR");
+    assert!(!sc.spans[1].attributes.contains_key("user_agent.synthetic.type"));
+    assert_scenario(sc);
+}
+
+#[test]
 fn quinn_final_status_follows_w3c_across_four_stream_zero_pairs() {
     let sc = fixtures::scenario_quinn_status(BASE_WALL_NS, "quinn-status");
     for (id, status) in [(1, 200), (2, 404), (3, 503), (4, 304)] {

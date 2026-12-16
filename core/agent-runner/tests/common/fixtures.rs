@@ -1356,6 +1356,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_http3(base_wall_ns, service),
         scenario_http3_parallel(base_wall_ns, service).0,
         scenario_quinn_status(base_wall_ns, service),
+        scenario_quinn_probe(base_wall_ns, service),
         scenario_kafka(base_wall_ns, service),
         scenario_nats_amqp(base_wall_ns, service),
         scenario_databases_and_caches(base_wall_ns, service),
@@ -1494,6 +1495,34 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
         allowed_roots: vec!["SERVER"],
         expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 4])],
     }, dec.http3_stats().unwrap())
+}
+
+pub fn scenario_quinn_probe(base: u128, service: &str) -> SensorScenario {
+    use agent_runner::quinn_probe::ProbeRequest;
+    let mut headers = vec![0, 0, 0xd1, 0xd7];
+    qpack_lit_name_ref(&mut headers, 1, "/health?token=TEST_SECRET");
+    qpack_lit_name_ref(&mut headers, 0, "localhost");
+    qpack_lit(&mut headers, "traceparent",
+        "00-9bb4a4fd425f43ceb947007ba6186c51-a0abf17360264ff4-01");
+    let packet = quic_stream_h3_headers(0, &headers);
+    let mut request = vec![1];
+    put_quic_varint(&mut request, headers.len() as u64);
+    request.extend(headers);
+    let client = ProbeRequest::parse(request).unwrap()
+        .complete(service, base, 30_000_000, vec![1, 3, 0, 0, 0xdc]).unwrap();
+    // Independent SERVER observation is supplied only by the hierarchy test.
+    let mut server = LiveDecoder::new_auto(service.into(), "reference".into(), false);
+    let mut spans = vec![client];
+    server.push_parsed_into(line('R', 1_000_000, base, "quic:1", packet, None), &mut spans);
+    server.push_parsed_into(line('W', 25_000_000, base, "quic:1",
+        quic_stream_h3_headers(0, &[0, 0, 0xdc]), None), &mut spans);
+    spans.extend(server.finish());
+    SensorScenario {
+        name: "quinn_probe",
+        spans,
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "GET", vec![node("SERVER", "GET", vec![])])],
+    }
 }
 
 pub fn scenario_quinn_status(base: u128, service: &str) -> SensorScenario {

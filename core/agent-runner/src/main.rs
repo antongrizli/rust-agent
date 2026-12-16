@@ -40,6 +40,8 @@ impl Role {
 
 struct Opts {
     role: Role,
+    #[cfg(feature = "quinn-probe")]
+    probe_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     meta_out: Option<String>,
     cfg: AgentConfig,
@@ -47,6 +49,8 @@ struct Opts {
 }
 
 fn usage() -> ExitCode {
+    #[cfg(feature = "quinn-probe")]
+    eprintln!("active test: rust-agent-run --probe-secure-h3 DIR [--service NAME] [export options]");
     eprintln!(
         "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
          \x20      [--mode auto|preload|tower] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
@@ -58,6 +62,7 @@ fn usage() -> ExitCode {
 
 fn parse() -> Result<Opts, String> {
     let mut role = Role::Auto;
+    let mut probe_dir: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut meta_out: Option<String> = None;
     let mut cli_service: Option<String> = None;
@@ -78,6 +83,12 @@ fn parse() -> Result<Opts, String> {
     let mut a = env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
+            "--probe-secure-h3" => {
+                if !cfg!(feature = "quinn-probe") {
+                    return Err("this build lacks the quinn-probe feature".into());
+                }
+                probe_dir = Some(PathBuf::from(a.next().ok_or("missing probe directory")?));
+            }
             "--config" => config_path = Some(PathBuf::from(a.next().ok_or("missing --config value")?)),
             "--role" => role = match a.next().ok_or("missing --role value")?.as_str() {
                 "auto" => Role::Auto, "server" => Role::Server, "client" => Role::Client,
@@ -116,7 +127,12 @@ fn parse() -> Result<Opts, String> {
             other => return Err(format!("unknown option: {other}")),
         }
     }
-    if cmd.is_empty() {
+    if probe_dir.is_some() {
+        if !cmd.is_empty() || role == Role::Server || cli_mode.is_some() {
+            return Err("active probe cannot launch or instrument an application".into());
+        }
+        role = Role::Client;
+    } else if cmd.is_empty() {
         return Err(String::new());
     }
 
@@ -144,9 +160,17 @@ fn parse() -> Result<Opts, String> {
         Role::Client => cfg.sensors.http_server = false,
         Role::Auto => {}
     }
-    cfg.apply_app_autodetect(&cmd[0]);
+    if let Some(binary) = cmd.first() {
+        cfg.apply_app_autodetect(binary);
+    } else if cfg.service_name.is_none() {
+        cfg.service_name = Some("secure-h3-probe".into());
+    }
 
-    Ok(Opts { role, config_path, meta_out, cfg, cmd })
+    Ok(Opts {
+        role, config_path, meta_out, cfg, cmd,
+        #[cfg(feature = "quinn-probe")]
+        probe_dir,
+    })
 }
 
 fn sig_name(sig: i32) -> &'static str {
@@ -241,6 +265,32 @@ impl CaptureStats {
     }
 }
 
+#[cfg(feature = "quinn-probe")]
+fn probe_secure(o: &Opts, dir: &Path) -> Result<(), String> {
+    let service = o.cfg.resolved_service_name();
+    let spans = agent_runner::quinn_probe::run(dir, &service).map_err(|e| e.to_string())?;
+    let batch = build_batcher(&o.cfg)?;
+    let count = spans.len() as u64;
+    for span in spans {
+        batch.enqueue(span);
+    }
+    let stats = batch.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms));
+    let meta = json!({
+        "agent_runner": true, "service": service, "role": "client",
+        "strategies": ["quinn_active_probe"], "spans_exported": stats.exported,
+        "export_stats": {"enqueued": stats.enqueued, "exported": stats.exported,
+            "dropped": stats.dropped, "errors": stats.errors},
+    });
+    match &o.meta_out {
+        Some(path) => fs::write(path, format!("{meta}\n")).map_err(|e| e.to_string())?,
+        None => eprintln!("{meta}"),
+    }
+    if stats.exported != count || stats.errors != 0 || stats.dropped != 0 {
+        return Err("incomplete active probe export".into());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let o = match parse() {
         Ok(o) => o,
@@ -251,6 +301,16 @@ fn main() -> ExitCode {
             return usage();
         }
     };
+    #[cfg(feature = "quinn-probe")]
+    if let Some(dir) = &o.probe_dir {
+        return match probe_secure(&o, dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("rust-agent-run: secure probe: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let _ = &o.config_path;
     let svc_name = o.cfg.resolved_service_name();
     let sensors = &o.cfg.sensors;
