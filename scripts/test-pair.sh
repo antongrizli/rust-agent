@@ -56,4 +56,9 @@ docker run --rm -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAI
   if [ ! -f /fixture/secure ]; then
     PAIR_CERT_DIR=/tmp cargo test --manifest-path "$manifest" --locked --offline --release --no-default-features --test quinn_lifecycle -- --ignored --nocapture
   fi
+  if [ "${PAIR_REQUEST_ONLY:-0}" = 1 ]; then
+    cargo build --manifest-path "$manifest" --locked --offline --release --no-default-features --example quinn_peer
+    cp "$CARGO_TARGET_DIR/release/examples/quinn_peer" /tmp/
+    export PAIR_CERT_DIR=/tmp
+  fi
   RUST_AGENT_LOCK_WAIT_MS=500 RUST_AGENT_LONG_POLL_MS=500 timeout 90 python3 -u /src/scripts/e2e/check_pair.py'

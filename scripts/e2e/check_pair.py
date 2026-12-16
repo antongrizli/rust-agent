@@ -251,25 +251,104 @@ def check_h3_duration(url, duration_ns, *, partial, otlp):
     assert duration_ns >= minimum_ns, (url, "too short", duration_ns, minimum_ns)
 
 
+def h3_requests(group):
+    expected = {}
+    for i, status in enumerate((200, 404, 503, 304)):
+        trace = f"{100+i+group*10:032x}"
+        url = f"/lane/{i}"
+        expected[trace] = (url, status)
+        # Lane 1 uses Huffman for both /lane/1 and the traceparent field name.
+        path_field = bytes([len(url)]) + url.encode()
+        trace_name = b"\x27\x04traceparent"
+        if i == 1:
+            path_field = bytes.fromhex("85 62 81 d4 56 03")
+            trace_name = bytes.fromhex("2f 01 4d 83 21 6b 1d 85 a9 3f")
+        block = (b"\x00\x00\xd1\xd7\x51" + path_field
+                 + b"\x50\x09localhost" + trace_name + b"\x37"
+                 + f"00-{trace}-{200+i:016x}-01".encode())
+        Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
+    return expected
+
+
+def match_peer(records, lines, role, expected):
+    """Keep local spans and the other endpoint's measurements distinct."""
+    peer = "server" if role == "client" else "client"
+    observations = {}
+    for line in lines:
+        tid, parent, code, elapsed = line.split()
+        assert tid not in observations, ("duplicate peer observation", tid)
+        observations[tid] = (parent, int(code), int(elapsed))
+    assert observations.keys() == expected.keys()
+    assert Counter(s["trace_id"] for s in records) == Counter(expected.keys())
+    result = []
+    for span in records:
+        tid = span["trace_id"]
+        parent, code, elapsed = observations[tid]
+        url, status = expected[tid]
+        assert span["kind"] == role.upper() and path(span) == url
+        link_id = span["span_id"] if role == "client" else span["parent_span_id"]
+        assert link_id == parent and status == code
+        assert span["outcome"] == "response_unobserved"
+        assert span["attributes"]["agent.response_observed"] is False
+        assert "http.response.status_code" not in span["attributes"]
+        assert span["duration_ns"] == 0
+        if peer == "client":
+            check_h3_duration(url, elapsed, partial=False, otlp=False)
+        else:
+            assert elapsed >= 5_000_000, (tid, elapsed)
+        result.append({"trace_id": tid, "client_span_id": parent, "path": url,
+                       "agent_role": role, "peer_role": peer, "peer_status": code,
+                       "peer_duration_ns": elapsed})
+    return result
+
+
+def peer_check(role):
+    label = "peer-" + role
+    expected = h3_requests(5 if role == "client" else 6)
+    base = OUT / label
+    jobs = []
+    with base.with_suffix(".log").open("w") as log:
+        try:
+            for endpoint in ("server", "client"):
+                if endpoint == role:
+                    args = ["/agent/rust-agent-run", "--service", label, "--exporter", "jsonl",
+                            "--spans-out", str(base.with_suffix(".jsonl")),
+                            "--meta-out", str(base.with_suffix(".json")),
+                            "--", "/tmp/secure", role, "h3"]
+                else:
+                    args = ["/tmp/quinn_peer", endpoint]
+                proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log, text=True)
+                jobs.append(proc)
+                if endpoint != role:
+                    peer = proc
+                if endpoint == "server":
+                    assert proc.stdout.readline().strip() == "ready"
+            for proc in reversed(jobs):
+                assert proc.wait(timeout=10) == 0, label
+            lines = peer.stdout.readlines()
+        finally:
+            for proc in jobs:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                proc.stdout.close()
+    with base.with_suffix(".jsonl").open() as stream:
+        records = list(map(json.loads, stream))
+    verify_ids(records)
+    meta = json.loads(base.with_suffix(".json").read_text())
+    assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
+    assert all(s["service.name"] == label and s["attributes"]["network.protocol.version"] == "3"
+               for s in records)
+    result = match_peer(records, lines, role, expected)
+    (OUT / (label + "-comparison.json")).write_text(json.dumps(result, indent=2))
+    print("PEER_MATCH_OK", role, len(result), "traces")
+
+
 def secure(label, sender, receiver, protocol, jaeger=False):
     expected = {TRACE: ("/secure", 200)}
     if protocol == "h3":
-        expected = {}
-        for i, status in enumerate((200, 404, 503, 304)):
-            group = (2 * int(os.environ["PAIR_AES_GCM"]) + int(sender == "B")) if jaeger else 0
-            trace = f"{100+i+group*10:032x}"
-            url = f"/lane/{i}"
-            expected[trace] = (url, status)
-            # Lane 1 uses Huffman for both /lane/1 and the traceparent field name.
-            path_field = bytes([len(url)]) + url.encode()
-            trace_name = b"\x27\x04traceparent"
-            if i == 1:
-                path_field = bytes.fromhex("85 62 81 d4 56 03")
-                trace_name = bytes.fromhex("2f 01 4d 83 21 6b 1d 85 a9 3f")
-            block = (b"\x00\x00\xd1\xd7\x51" + path_field
-                     + b"\x50\x09localhost" + trace_name + b"\x37"
-                     + f"00-{trace}-{200+i:016x}-01".encode())
-            Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
+        group = (2 * int(os.environ["PAIR_AES_GCM"]) + int(sender == "B")) if jaeger else 0
+        expected = h3_requests(group)
     exporter = ["--exporter", "otlp", "--otlp-endpoint", "http://127.0.0.1:4318/v1/traces"] if jaeger else ["--exporter", "jsonl"]
     jobs = []
     for name, role in [(receiver, "server"), (sender, "client")]:
@@ -409,6 +488,10 @@ if __name__ == "__main__":
                     failures.append(label)
     if failures:
         raise SystemExit("Failed trace checks: " + ", ".join(failures))
+
+    if REQUEST_ONLY:
+        for role in ("client", "server"):
+            peer_check(role)
 
     if os.environ.get("PAIR_JAEGER") == "1":
         expected = {}

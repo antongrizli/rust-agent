@@ -32,6 +32,27 @@ def sample():
 
 
 class PairChecks(unittest.TestCase):
+    def test_peer_pairs_by_context_without_rewriting_agent_span(self):
+        expected = {"a": ("/lane/0", 200), "b": ("/lane/1", 404)}
+        records = [
+            {"trace_id": tid, "span_id": "local-" + tid, "parent_span_id": parent,
+             "kind": "SERVER", "outcome": "response_unobserved", "duration_ns": 0,
+             "attributes": {"url.path": expected[tid][0], "agent.response_observed": False}}
+            for tid, parent in [("a", "1"), ("b", "2")]
+        ]
+        lines = ["b 2 404 18000000", "a 1 200 22000000"]
+        matched = check_pair.match_peer(records, lines, "server", expected)
+        self.assertEqual([m["peer_status"] for m in matched], [200, 404])
+        self.assertEqual([m["peer_duration_ns"] for m in matched], [22000000, 18000000])
+        self.assertTrue(all(m["peer_role"] == "client" for m in matched))
+        for bad in [lines[:1], lines + lines[:1], [lines[0], "a 2 200 22000000"],
+                    [lines[0], "a 1 404 22000000"], [lines[0], "a 1 200 0"]]:
+            with self.assertRaises(AssertionError):
+                check_pair.match_peer(records, bad, "server", expected)
+        for span in records:
+            self.assertNotIn("http.response.status_code", span["attributes"])
+            self.assertEqual(span["duration_ns"], 0)
+
     def test_h3_duration_distinguishes_unobserved_and_final_responses(self):
         for otlp in [False, True]:
             check_pair.check_h3_duration("/lane/0", int(otlp), partial=True, otlp=otlp)
