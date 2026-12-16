@@ -179,3 +179,36 @@ in a write, reserving 128 bytes per expansion. AMQP requires empty properties
 and a single body frame. An unsupported frame or a missing allocation owner
 leaves the write unchanged. Alternative allocators, inlined copies and
 consumer-group rebalancing remain unverified.
+
+## Stripped clients without symbol files
+
+Use the prebuilt release clients from the version matrix above. All three
+passed the concurrent NATS test and the four Kafka TLS tests with this command.
+
+```sh
+BROKER_BINARY=/absolute/path/to/stripped/broker-app RUST_AGENT_ARCH=arm64 \
+  sh experiments/runtime-matrix/run-broker-portable.sh
+```
+
+The script rejects debug sections and .symtab, clears symbol overrides and
+checks SHA-256 after each run. Only the agent needs building. For a normal
+launch enable `--inject-w3c`, `RUST_AGENT_BROKER_W3C=1` and
+`RUST_AGENT_BROKER_PORTABLE=1`. This mode disables instruction scanning,
+the legacy Tokio fallback and general rustls crypto hooks for this process.
+
+The Linux glibc sensors require visible copies, modern Tokio tables and
+ELF unwind boundaries. The NATS writer requires a unique three-method
+table adjacent to the tokio-rustls source location. This layout is compiler
+dependent. Remapped paths, LTO or removed unwind information can prevent
+discovery. Delivery detection observes complete HMSG copies with a trace
+header and no reply subject. Split copies may be missed and repeated copies
+can produce duplicate events.
+
+Kafka TLS uses the librdkafka broker thread name and a five-second window
+of up to 16 copy fingerprints. Matching uses length and a 64-bit hash.
+Missing or ambiguous matches leave the batch unchanged. This is best effort
+when copies are invisible or payloads are reused. Produce versions 3–11
+with one topic, one partition and up to eight records are supported.
+The request, expanded records and rewritten request must each fit in 4096
+bytes. Fragmented writes are buffered per SSL connection until a complete
+request arrives. Closing an incomplete connection discards its pending bytes.

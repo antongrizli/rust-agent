@@ -8,6 +8,8 @@ struct ssl_data {
     struct broker_tx *pending;
     struct ssl_retry tx;
     uintptr_t key;
+    uint8_t *parts;
+    size_t have, need;
 };
 static int ssl_index = -1;
 static void *(*get_extra)(const void *, int);
@@ -17,7 +19,7 @@ static void release_ssl(void *parent, void *ptr, void *ad, int idx, long arg, vo
     (void)parent; (void)ad; (void)idx; (void)arg; (void)unused;
     struct ssl_data *s = ptr;
     if (s && !s->pending) free(s->tx.bytes);
-    if (s) free(s->pending);
+    if (s) { free(s->parts); free(s->pending); }
     free(s);
 }
 static int duplicate_ssl(void *to, const void *from, void **data, int idx, long arg, void *unused) {
@@ -84,6 +86,40 @@ static void ssl_capture(void *ssl, char dir, const uint8_t *p, size_t n) {
         n -= used;
     }
 }
+#ifdef BROKER_CODEC
+/* librdkafka writes the batch header, compressed records and compact tags
+ * separately. Acknowledge only bytes held by this SSL object. On a parse
+ * failure flush the original request, retaining it across WANT_WRITE. */
+static int kafka_fragment(struct ssl_data *s,const uint8_t *p,size_t n) {
+    if (!s->parts) {
+        if (n<14 || n>=CAP || p[4] || p[5] || p[6] || p[7]<3 || p[7]>11 ||
+            !rust_agent_kafka_ready || !rust_agent_kafka_ready()) return 0;
+        size_t need=4ULL+bw_get(p);
+        if (need<=n || need>CAP) return 0;
+        s->parts=malloc(need);
+        if (!s->parts) return 0;
+        s->need=need;
+        s->have=0;
+    }
+    size_t take=s->need-s->have;
+    if (take>n) take=n;
+    memcpy(s->parts+s->have,p,take);
+    s->have+=take;
+    s->tx.original=take;
+    if (s->have<s->need) return 1;
+    s->pending=broker_prepare('K',s->parts,s->need,NULL,0);
+    if (s->pending) {
+        free(s->parts);
+        s->tx.bytes=s->pending->data;
+        s->tx.len=s->pending->len;
+    } else {
+        s->tx.bytes=s->parts;
+        s->tx.len=s->need;
+    }
+    s->parts=NULL;
+    return 1;
+}
+#endif
 static struct ssl_data *ssl_prepare(void *ssl, const uint8_t *p, size_t n) {
     if (!inject_w3c) return NULL;
     struct ssl_data *s = ssl_protocol(ssl, 'W', p, n);
@@ -98,6 +134,9 @@ static struct ssl_data *ssl_prepare(void *ssl, const uint8_t *p, size_t n) {
         s->tx = (struct ssl_retry){bytes, 0, len, n};
     } else {
         if (!broker_w3c || s->protocol == 'V' || s->protocol == 'M' || s->protocol == 'T') return NULL;
+#ifdef BROKER_CODEC
+        if (s->protocol=='K' && kafka_fragment(s,p,n)) return s;
+#endif
         s->pending = broker_prepare(s->protocol, p, n, NULL, 0);
         if (!s->pending) return NULL;
         s->tx = (struct ssl_retry){s->pending->data, 0, s->pending->len, n};
@@ -109,6 +148,7 @@ static size_t ssl_complete(void *ssl, struct ssl_data *s) {
     struct ssl_retry done = s->tx;
     s->pending = NULL;
     s->tx = (struct ssl_retry){0};
+    if (!done.bytes) return done.original;
     if (!tx) {
         emit_event('W', done.bytes, done.len, ssl);
         free(done.bytes);

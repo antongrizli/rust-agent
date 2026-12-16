@@ -55,8 +55,13 @@ static struct broker_tx *broker_prepare(char proto, const uint8_t *p, size_t n,
         size_t len = broker_frame(proto, p + pos, n - pos);
         if (!len || len > n - pos || !bw_parse(p + pos, len, &m) || m.protocol != proto)
             goto fail;
-        if (m.records > 1) {
+        if (m.codec || m.records > 1) {
             if (pos || len != n) goto fail;
+#ifdef BROKER_CODEC
+            if (m.codec) return prepare_compressed(p,n,&m);
+#else
+            if (m.codec) goto fail;
+#endif
             return prepare_kafka_batch(p, n, &m, iov, count);
         }
         const void *body = broker_body(p, pos + m.body, m.size, iov, count);

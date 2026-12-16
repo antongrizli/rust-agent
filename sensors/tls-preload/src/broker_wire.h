@@ -8,7 +8,7 @@
 struct publication {
     size_t body, size, header, batch, record;
     int flexible;
-    unsigned records;
+    unsigned records, codec;
     char protocol;
 };
 static uint32_t bw_get(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -130,11 +130,12 @@ static int bw_parse(const uint8_t *p, size_t n, struct publication *m) {
         return 0;
     m->batch = i;
     const uint8_t *b = p + i;
-    if (bw_get(b + 8) != len - 12 || b[16] != 2 || b[21] || b[22] || !bw_get(b + 57) || bw_get(b + 57) > 8 ||
+    if (bw_get(b + 8) != len - 12 || b[16] != 2 || b[21] || b[22] > 4 || !bw_get(b + 57) || bw_get(b + 57) > 8 ||
         bw_get(b + 17) != bw_crc(b + 21, len - 21))
         return 0;
     m->records = bw_get(b + 57);
-    if (m->records > 1) {
+    m->codec = b[22];
+    if (m->codec || m->records > 1) {
         m->protocol = 'K';
         m->flexible = flex;
         return 1; // Validate each record in prepare_kafka_batch.

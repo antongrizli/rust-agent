@@ -74,3 +74,51 @@ static void broker_bindings(const struct broker_tx *tx) {
     }
     tls_ctx = prev;
 }
+
+#ifdef BROKER_CODEC
+extern int rust_agent_kafka_ready(void) __attribute__((weak));
+extern void rust_agent_kafka_reset(void) __attribute__((weak));
+extern int rust_agent_kafka_owner(const void *,size_t,char *,char *,uint8_t *) __attribute__((weak));
+typedef int (*owner_lookup)(void *,size_t,const uint8_t *,size_t,uint8_t *);
+extern size_t broker_recompress(uint8_t,const uint8_t *,size_t,size_t,uint8_t *,size_t,void *,owner_lookup);
+
+static int compressed_lookup(void *ctx,size_t j,const uint8_t *body,size_t n,uint8_t *out) {
+    struct broker_tx *tx=ctx;
+    struct agent_tls_ctx *owner=&tx->parents[j];
+    if (!rust_agent_kafka_owner(body,n,owner->trace_id,owner->span_id,&owner->flags)) return 0;
+    owner->active=1;
+    fast_rand_hex(tx->ids[j],8);
+    char tp[56];
+    snprintf(tp,sizeof tp,"00-%.32s-%.16s-%02x",owner->trace_id,tx->ids[j],owner->flags & 1);
+    memcpy(out,tp,55);
+    return 1;
+}
+static struct broker_tx *prepare_compressed(const uint8_t *p,size_t n,const struct publication *m) {
+    if (!rust_agent_kafka_owner || !rust_agent_kafka_ready || !rust_agent_kafka_reset ||
+        !rust_agent_kafka_ready()) return NULL;
+    struct broker_tx *tx=calloc(1,sizeof *tx);
+    if (!tx) return NULL;
+    uint8_t encoded[CAP];
+    size_t tail=m->flexible ? 3 : 0;
+    size_t size=broker_recompress(m->codec,p+m->batch+61,n-m->batch-61-tail,
+        m->records,encoded,CAP,tx,compressed_lookup);
+    rust_agent_kafka_reset();
+    size_t total=61+size;
+    if (!size || m->header+4+total+tail>CAP) { free(tx); return NULL; }
+    memcpy(tx->data,p,m->header);
+    size_t start=m->header+(m->flexible ? bw_encode(tx->data+m->header,total+1) : 4);
+    if (!m->flexible) bw_put(tx->data+m->header,total);
+    uint8_t *b=tx->data+start;
+    memcpy(b,p+m->batch,61);
+    memcpy(b+61,encoded,size);
+    bw_put(b+8,total-12);
+    bw_put(b+17,bw_crc(b+21,total-21));
+    tx->len=start+total+tail;
+    bw_put(tx->data,tx->len-4);
+    tx->bindings=m->records;
+    tx->last=p[n-1];
+    tx->frames=1;
+    tx->ends[0]=tx->len;
+    return tx;
+}
+#endif

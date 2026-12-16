@@ -904,6 +904,7 @@ static unsigned pool_markers(const void *p, size_t n) {
   return found;
 }
 
+#include "unwind_table.h"
 /* sensor-probe supplies ELF virtual addresses. Only
  * accept poll methods referenced by an independently validated task table. */
 static int named_poll(const char *env, word offset) {
@@ -930,6 +931,9 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   const char *only=getenv("RUST_AGENT_BROKER_SYMBOLS_ONLY");
   int strict=only && !strcmp(only,"1");
   int by_name=strict || (symbols && strstr(symbols,"bt_poll0="));
+  const char *mode=getenv("RUST_AGENT_BROKER_PORTABLE");
+  int portable=mode && !strcmp(mode,"1");
+  struct unwind_table table=unwind_table_for(info);
   int has_tokio = 0;
   unsigned profile_bits = 0;
   word start = 0, end = 0, lo = 0, hi = 0;
@@ -964,7 +968,8 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
       n++;
     if (n != 7)
       continue;
-    int candidate = by_name ? named_poll(symbols, v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
+    int candidate = portable ? unwind_start(table,v[0]) && unwind_start(table,v[2]) :
+        by_name ? named_poll(symbols, v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
     if (!candidate || hook_count == MAX_HOOKS) {
       hook_count = 0;
       return 1;
@@ -972,7 +977,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[2], 2};
   }
   /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), validated by symbol or poll_shape. */
-  if (hook_count == 0) {
+  if (!portable && hook_count == 0) {
     for (word *v = (word *)start; (word)(v + 6) <= end; v++) {
       int n = 0;
       while (n < 6 && v[n] >= lo && v[n] < hi)
@@ -1003,7 +1008,7 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   }
 
   /* Stage 2 (optional): Tokio RawWakerVTable (covers tokio-postgres, Hyper pool, etc.). */
-  word *waker = strict ? NULL : find_waker(relro_lo, relro_hi, lo, hi);
+  word *waker = strict || portable ? NULL : find_waker(relro_lo, relro_hi, lo, hi);
   if (waker && (word)(waker + 4) > end)
     waker = NULL;
 

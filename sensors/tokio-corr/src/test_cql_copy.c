@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <string.h>
 #define memcpy simulated_copy
@@ -93,4 +94,20 @@ int main(void) {
     src[3] = 0;
     simulated_copy(batch, src, 13);
     assert(!rust_agent_cql_owner(batch, 13, t, s, &f));
+
+    struct owner o={.dst=batch,.at=stamp(),.hash=digest(src,13),.flags=1};
+    pending[0]=(struct candidate){o,13};
+    used=1;
+    assert(!rust_agent_kafka_owner(src,12,t,s,&f));
+    assert(rust_agent_kafka_owner(src,13,t,s,&f));
+    assert(!rust_agent_kafka_owner(src,13,t,s,&f));
+    pending[0]=pending[1]=(struct candidate){o,13};
+    pending[1].owner.sid[0]='b';
+    used=2;
+    assert(!rust_agent_kafka_owner(src,13,t,s,&f));
+    used=1;
+    pending[0].owner.at-=6;
+    assert(!rust_agent_kafka_owner(src,13,t,s,&f));
+    rust_agent_kafka_reset();
+    assert(!rust_agent_kafka_ready());
 }

@@ -404,6 +404,11 @@ fn compressed_batch_and_tls_mars_preserve_owners() {
     }
     let received: Vec<_> = sc.spans.iter().filter(|s| s.name == "jobs receive").collect();
     assert_eq!(received.len(), 2);
+    for id in 1..=2 {
+        let span = received.iter().find(|s| s.trace_id == format!("ddef{id:028x}")).unwrap();
+        assert_eq!(span.parent_span_id, Some(format!("c002{id:012x}")));
+        assert_eq!(span.attributes["messaging.message.body.size"], 10 + id);
+    }
     assert!(received.iter().all(|s| s.attributes["messaging.kafka.batch.compression"] == "zstd"));
     let sessions: Vec<_> = sc.spans.iter().filter(|s| s.attributes.contains_key("db.mssql.mars.session_id")).collect();
     assert_eq!(sessions.len(), 2);

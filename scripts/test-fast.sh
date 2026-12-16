@@ -27,7 +27,8 @@ gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /
 gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_broker.c -o /tmp/test_broker
 /tmp/test_broker
 
-gcc -O2 -Wall -Werror sensors/tls-preload/src/test_native.c -ldl -pthread -o /tmp/test_native
+cargo build --manifest-path /src/sensors/tls-preload/codec/Cargo.toml --release --locked --offline --quiet
+gcc -DBROKER_CODEC -O2 -Wall -Werror sensors/tls-preload/src/test_native.c /target/http-events/release/libbroker_codec.a -ldl -pthread -lm -o /tmp/test_native
 /tmp/test_native
 
 if [ "$(uname -m)" = aarch64 ]; then
@@ -42,6 +43,7 @@ echo "==> [3/5] Rust unit tests: core/span-export"
 cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --quiet
 
 echo "==> [4/5] Rust unit & 18-sensor hierarchy tests: core/agent-runner"
+cargo test --manifest-path /src/sensors/tls-preload/codec/Cargo.toml --locked --offline --release --quiet
 cargo test --manifest-path /src/tools/sensor-probe/Cargo.toml --locked --offline --release --quiet
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet --example sensor_cost

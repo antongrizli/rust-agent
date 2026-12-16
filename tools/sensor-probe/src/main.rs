@@ -63,7 +63,8 @@ fn main() -> ExitCode {
     }
     let brokers = std::env::var("RUST_AGENT_BROKER_W3C").as_deref() == Ok("1");
     let symbols_only = brokers && std::env::var("RUST_AGENT_BROKER_SYMBOLS_ONLY").as_deref() == Ok("1");
-    let ext_sigs = if symbols_only {
+    let portable = brokers && std::env::var("RUST_AGENT_BROKER_PORTABLE").as_deref() == Ok("1");
+    let ext_sigs = if symbols_only || portable {
         vec![]
     } else if let Some(sp) = sigs_path
         .or_else(|| std::env::var("RUST_AGENT_SIGNATURES").ok().filter(|s| !s.is_empty()))
@@ -81,14 +82,14 @@ fn main() -> ExitCode {
     } else {
         vec![]
     };
-    let mut elf = match elf::parse_with_signatures(&data, &ext_sigs, !symbols_only) {
+    let mut elf = match elf::parse_with_signatures(&data, &ext_sigs, !symbols_only && !portable) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("{path}: {e}");
             return ExitCode::from(1);
         }
     };
-    if brokers && let Err(e) = elf::brokers::discover(&mut elf, &data) {
+    if brokers && !portable && let Err(e) = elf::brokers::discover(&mut elf, &data) {
         eprintln!("{path}: {e}");
         return ExitCode::FAILURE;
     }

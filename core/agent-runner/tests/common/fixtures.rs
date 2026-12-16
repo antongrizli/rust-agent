@@ -2040,7 +2040,8 @@ fn multiplexed(base: u128, service: &str, encrypted: bool) -> SensorScenario {
             ksid.as_bytes().to_vec(),
             ctx.clone(),
         );
-        let mut batch = kafka_record_batch_v2(b"", b"TEST_SECRET", &format!("00-{tid}-{ksid}-01"));
+        let body: &[u8] = if encrypted && id == 2 { b"TEST_SECRET*" } else { b"TEST_SECRET" };
+        let mut batch = kafka_record_batch_v2(b"", body, &format!("00-{tid}-{ksid}-01"));
         if id == 1 {
             records = batch;
             records[60] = 2;

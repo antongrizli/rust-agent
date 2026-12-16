@@ -65,6 +65,7 @@ for mode in "$@"; do
     docker run --rm --platform "$platform" --network "container:$db" \
         -e NATS_OPENSSL="${NATS_OPENSSL:-0}" -e KAFKA_CODEC="${KAFKA_CODEC:-none}" -e KAFKA_BATCH="${KAFKA_BATCH:-0}" -e BROKER_CONCURRENT="${BROKER_CONCURRENT:-0}" -e BROKER_TLS="${BROKER_TLS:-0}" -e BROKER_AUTO="${BROKER_AUTO:-0}" \
         -v "${symbols:-$PWD/experiments/runtime-matrix/broker-app}":/symbols:ro \
+        -e RUST_AGENT_BROKER_PORTABLE="${RUST_AGENT_BROKER_PORTABLE:-0}" \
         -e RUST_AGENT_BROKER_SYMBOLS_ONLY="${RUST_AGENT_BROKER_SYMBOLS_ONLY:-0}" \
         -v "${binary:-$PWD/experiments/runtime-matrix/broker-app}":/fixture:ro -e MODE="$mode" -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/broker-app \
         -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \

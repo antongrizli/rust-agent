@@ -1,0 +1,14 @@
+[package]
+name = "broker-codec"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[workspace]
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+snap = "1"
+lz4_flex = "0.14"
+flate2 = "1"
+zstd = { version = "0.12.4", default-features = false }

@@ -142,7 +142,46 @@ static void test_native_brokers(void) {
     fclose(events);
 }
 
+static void test_portable_delivery(void) {
+    uint8_t msg[] = "HMSG jobs.run 1 82 85\r\nNATS/1.0\r\n"
+                    "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n\r\nabc\r\n";
+    for (size_t i=0;i<sizeof msg-1;i++) assert(!delivery_size(msg,i));
+    assert(delivery_size(msg,sizeof msg-1)==sizeof msg-1);
+    msg[5]=' ';
+    assert(!delivery_size(msg,sizeof msg-1));
+    msg[5]='j';
+    int32_t offsets[]={-8,0,16,0};
+    struct unwind_table t={100,offsets,2};
+    assert(unwind_start(t,92) && unwind_start(t,116));
+    assert(!unwind_start(t,93) && !unwind_start((struct unwind_table){0},92));
+}
+
+#ifdef BROKER_CODEC
+int rust_agent_kafka_ready(void) { return 1; }
+
+static void test_fragment_fallback(void) {
+    uint8_t bytes[128]={0};
+    bw_put(bytes,sizeof bytes-4);
+    bytes[7]=10;
+    bytes[127]=42;
+    struct ssl_data state={.protocol='K'};
+    assert(!kafka_fragment(&state,bytes,13));
+    assert(kafka_fragment(&state,bytes,85));
+    assert(!state.tx.bytes && ssl_complete(NULL,&state)==85);
+    assert(kafka_fragment(&state,bytes+85,40));
+    assert(!state.tx.bytes && ssl_complete(NULL,&state)==40);
+    assert(kafka_fragment(&state,bytes+125,3));
+    assert(!state.pending && !state.parts && state.tx.original==3);
+    assert(state.tx.len==sizeof bytes && !memcmp(state.tx.bytes,bytes,sizeof bytes));
+    free(state.tx.bytes);
+}
+#endif
+
 int main(void) {
+#ifdef BROKER_CODEC
+    test_fragment_fallback();
+#endif
+    test_portable_delivery();
 #if defined(__x86_64__)
     test_complete_delivery();
 #endif

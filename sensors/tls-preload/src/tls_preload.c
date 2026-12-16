@@ -505,7 +505,7 @@ static void agent_plaintext(void *state, struct rustls_payload *payload) {
         emit_event('R', payload->data, payload->length, state);
     original_plaintext(state, payload);
 }
-static int named_nats;
+static int named_nats, portable_brokers;
 static void emit_crypto(char dir,const uint8_t *buf,size_t len,const void *key) {
     if (original_plaintext && dir=='R' && nats_delivery(buf,len)) return;
     if (named_nats && dir=='W' && len>=5 && !memcmp(buf,"HPUB ",5)) return;
@@ -2676,6 +2676,8 @@ static void agent_tls_preload_init(void)
         inject_w3c = 1;
     const char *bw = getenv("RUST_AGENT_BROKER_W3C");
     broker_w3c = inject_w3c && rust_agent_message_owner && bw && !strcmp(bw, "1");
+    const char *portable = getenv("RUST_AGENT_BROKER_PORTABLE");
+    portable_brokers = broker_w3c && portable && !strcmp(portable,"1");
     const char *d_ssl = getenv("RUST_AGENT_DISABLE_OPENSSL");
     if (d_ssl && d_ssl[0] == '1')
         enable_openssl = 0;
@@ -2754,7 +2756,7 @@ static void agent_tls_preload_init(void)
         dl_iterate_phdr(native_brokers, NULL);
 #endif
     const char *only = getenv("RUST_AGENT_BROKER_SYMBOLS_ONLY");
-    if (!enable_rustls || (broker_w3c && only && !strcmp(only,"1")))
+    if (portable_brokers || !enable_rustls || (broker_w3c && only && !strcmp(only,"1")))
         return;
     const char *hook_env = getenv("RUST_AGENT_HOOK_OFFSETS");
 #if defined(__aarch64__)

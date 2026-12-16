@@ -133,11 +133,16 @@ static void install_kafka_profile(const uint32_t *code, size_t words, uint8_t *s
 #include "broker_x86.h"
 #endif
 #include "broker_symbols.h"
+#include "broker_portable.h"
 static int native_brokers(struct dl_phdr_info *info, size_t size, void *unused) {
     (void)size;
     (void)unused;
     if (info->dlpi_name && *info->dlpi_name)
         return 0;
+    if (portable_brokers) {
+        if (enable_nats && enable_rustls) portable_writer(info);
+        return 1;
+    }
     const ElfW(Phdr) *text = NULL;
     for (size_t i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *h = info->dlpi_phdr + i;

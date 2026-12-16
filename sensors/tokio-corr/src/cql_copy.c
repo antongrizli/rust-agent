@@ -1,5 +1,8 @@
+#define _GNU_SOURCE
+#include <pthread.h>
 /* Opt-in glibc copy tracking for Scylla and shared broker producers.
  * No payload storage. Match the exact destination and frame, never FIFO. */
+
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -40,7 +43,41 @@ static time_t stamp(void) {
     return ts.tv_sec;
 }
 extern int rust_agent_peek_owner(const void *, char *, char *, uint8_t *) __attribute__((weak));
-static int broker_copy, cql_copy;
+static int broker_copy, cql_copy, portable;
+extern void rust_agent_nats_delivery(const void *, size_t) __attribute__((weak));
+
+/* librdkafka serializes records on its broker thread before compression.
+ * Discard ambiguous matches and never retain the body. */
+struct candidate { struct owner owner; size_t len; };
+static _Thread_local struct candidate pending[16];
+static _Thread_local unsigned used;
+void rust_agent_kafka_reset(void) { used=0; }
+int rust_agent_kafka_ready(void) { return used && used<=16; }
+int rust_agent_kafka_owner(const void *p,size_t n,char *tid,char *sid,uint8_t *flags) {
+    if (!rust_agent_kafka_ready()) return 0;
+    uint64_t hash=digest(p,n);
+    struct owner *match=NULL;
+    time_t now=stamp();
+    for (unsigned j=0;j<used;j++) {
+        struct owner *o=&pending[j].owner;
+        if (pending[j].len!=n || o->hash!=hash || now-o->at>5) continue;
+        if (match || !o->dst) return 0;
+        match=o;
+    }
+    if (!match) return 0;
+    match->dst=NULL;
+    memmove(tid,match->tid,33);
+    memmove(sid,match->sid,17);
+    *flags=match->flags;
+    return 1;
+}
+static void capture_candidate(struct owner entry,size_t n) {
+    char name[16];
+    if (pthread_getname_np(pthread_self(),name,sizeof name) || strncmp(name,"rdk:broker",10)) return;
+    if (used && entry.at-pending[0].owner.at>5) used=0;
+    if (used<16) pending[used++]=(struct candidate){entry,n};
+    else used=17;
+}
 static struct owner messages[8192];
 static unsigned char stripes[256];
 static int acquire_message(struct owner *s) {
@@ -59,6 +96,8 @@ __attribute__((constructor)) static void enable_copy(void) {
     const char *cql = getenv("RUST_AGENT_CQL_COPY");
     cql_copy = cql && !strcmp(cql, "1");
     const char *opt = getenv("RUST_AGENT_BROKER_W3C");
+    const char *mode=getenv("RUST_AGENT_BROKER_PORTABLE");
+    portable=mode && !strcmp(mode,"1");
     broker_copy = opt && !strcmp(opt, "1") && rust_agent_peek_owner;
 }
 
@@ -96,10 +135,11 @@ static void remember_copy(void *dst, const void *src, size_t n) {
         entry.dst = dst;
         entry.hash = digest(src, n);
         entry.at = stamp();
+        if (portable) capture_candidate(entry,n);
     }
     struct owner *s=message_slot(dst);
     if (acquire_message(s)) {
-        *s = entry;
+        if (entry.dst || s->dst==dst) *s = entry;
         release_message(s);
     }
 }
@@ -118,6 +158,8 @@ int rust_agent_take_pad(const void *p, char *tid, char *sid, uint8_t *flags) {
 void *memcpy(void *dst, const void *src, size_t n) {
     if (broker_copy && !inside && n && n <= 4096) {
         inside = 1;
+        if (portable && rust_agent_nats_delivery && n>=90 && !memcmp(src,"HMSG ",5))
+            rust_agent_nats_delivery(src,n);
         remember_copy(dst, src, n);
         const unsigned char *p=src;
         size_t pos=0;
