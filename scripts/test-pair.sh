@@ -6,6 +6,14 @@ bundle=${RUST_AGENT_TEST_BUNDLE:-"$PWD/target/dist/rust-agent-linux-$arch"}
 test -x "$bundle/rust-agent-run" || { echo "Run sh build-release.sh first" >&2; exit 1; }
 out=$(mktemp -d "$PWD/target/pair.XXXXXX")
 echo "Results $out"
+if [ "${PAIR_H3_PERMUTATIONS:-0}" = 1 ]; then
+  if [ -z "${PAIR_SECURE_BIN:-}" ] || [ "${PAIR_REQUEST_ONLY:-0}" = 1 ] ||
+     [ "${PAIR_PEER_CHECK:-0}" = 1 ] || [ "${PAIR_JAEGER:-0}" = 1 ]; then
+    echo "PAIR_H3_PERMUTATIONS requires PAIR_SECURE_BIN and strict direct JSONL checks" >&2
+    exit 1
+  fi
+  export PAIR_AES_GCM=1
+fi
 set -- --network none --dns 127.0.0.1
 if [ "${PAIR_JAEGER:-0}" = 1 ]; then
   jaeger=$(docker run -d --rm --network none --dns 127.0.0.1 jaegertracing/jaeger:latest)
@@ -23,16 +31,18 @@ fi
 if [ "${PAIR_REQUEST_ONLY:-0}" = 1 ]; then
   export PAIR_PRELOAD_ONLY=1 PAIR_AES_GCM=1
 fi
-docker run --rm -e PAIR_PEER_CHECK -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER -e PAIR_H3_HEADER_ORDER --platform "$platform" "$@" \
+docker run --rm -e PAIR_PEER_CHECK -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER -e PAIR_H3_HEADER_ORDER -e PAIR_H3_PERMUTATIONS --platform "$platform" "$@" \
   -v "$PWD:/src:ro" -v "$bundle:/agent:ro" -v "$out:/out" -v "$target_volume:/target" \
   -v rust-agent-registry:/usr/local/cargo/registry -w /tmp "$image" timeout 300 sh -ec '
-  CARGO_TARGET_DIR=/target/http-events cargo build --manifest-path /src/core/agent-runner/Cargo.toml --locked --offline --release --example sensor_cost
-  /target/http-events/release/examples/sensor_cost --packets > /tmp/packets
   export CARGO_TARGET_DIR=/target/async-corr
   manifest=/src/experiments/pair/Cargo.toml
-  cargo build --manifest-path "$manifest" --locked --offline --release --bin pair
-  cp "$CARGO_TARGET_DIR/release/pair" /tmp/
-  strip /tmp/pair
+  if [ "${PAIR_H3_PERMUTATIONS:-0}" != 1 ]; then
+    CARGO_TARGET_DIR=/target/http-events cargo build --manifest-path /src/core/agent-runner/Cargo.toml --locked --offline --release --example sensor_cost
+    /target/http-events/release/examples/sensor_cost --packets > /tmp/packets
+    cargo build --manifest-path "$manifest" --locked --offline --release --bin pair
+    cp "$CARGO_TARGET_DIR/release/pair" /tmp/
+    strip /tmp/pair
+  fi
   if [ -f /fixture/secure ]; then
     cp /fixture/secure /tmp/secure
   else

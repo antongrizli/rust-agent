@@ -1,4 +1,8 @@
 """A valid-looking tree can still point at the wrong asynchronous request."""
+import contextlib
+from itertools import permutations
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -32,6 +36,27 @@ def sample():
 
 
 class PairChecks(unittest.TestCase):
+    def test_permutation_changes_status_but_preserves_each_request_byte(self):
+        codes = [200, 404, 503, 304]
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            original = check_pair.h3_requests(0)
+            packets = [Path(f"request-{i}.h3").read_bytes() for i in range(4)]
+            self.assertEqual(len(set(packets)), 4)
+            for slots in permutations(range(4)):
+                expected = check_pair.h3_requests(0, slots)
+                self.assertEqual(list(expected), list(original))
+                for lane, (tid, slot) in enumerate(zip(original, slots)):
+                    self.assertEqual(expected[tid], (f"/lane/{lane}", codes[slot]))
+                    self.assertEqual(Path(f"request-{slot}.h3").read_bytes(), packets[lane])
+            with self.assertRaises(ValueError):
+                check_pair.h3_requests(0, (0, 0, 2, 3))
+
+    def test_permuted_response_delay_belongs_to_slot(self):
+        options = dict(partial=False, otlp=False, slots=(3, 2, 1, 0))
+        check_pair.check_h3_duration("/lane/0", 5_000_000, **options)
+        with self.assertRaises(AssertionError):
+            check_pair.check_h3_duration("/lane/3", 5_000_000, **options)
+
     def test_peer_pairs_by_context_without_rewriting_agent_span(self):
         expected = {"a": ("/lane/0", 200), "b": ("/lane/1", 404)}
         records = [

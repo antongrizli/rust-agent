@@ -1,5 +1,6 @@
 """Exercise both directions with independent, stripped Tokio services."""
 from collections import Counter
+from itertools import permutations
 import concurrent.futures
 import http.client
 import json
@@ -14,6 +15,8 @@ STOP = Path("/tmp/stop")
 WORKERS = 32
 ROUNDS = 8
 TRACE = "33333333333333333333333333333303"
+H3_SLOTS = (0, 1, 2, 3)
+H3_CODES = (200, 404, 503, 304)
 
 
 def h2(stream, block):
@@ -239,7 +242,7 @@ def verify_matrix(spans, origin):
     print("MATRIX_OK", "AB"[origin], "->", "BA"[origin], len(spans), "spans")
 
 
-def check_h3_duration(url, duration_ns, *, partial, otlp):
+def check_h3_duration(url, duration_ns, *, partial, otlp, slots=H3_SLOTS):
     if partial:
         # The OTLP exporter clamps a zero-length event to one nanosecond.
         assert duration_ns == int(otlp), (url, "unobserved response", duration_ns)
@@ -247,17 +250,20 @@ def check_h3_duration(url, duration_ns, *, partial, otlp):
     # secure.rs waits 20/15/10/5 ms after all four requests have arrived.
     # Allow one timer tick of slack. Never infer the status from the delay.
     lane = int(url.rsplit("/", 1)[1])
-    minimum_ns = ((4 - lane) * 5 - 1) * 1_000_000
+    minimum_ns = ((4 - slots[lane]) * 5 - 1) * 1_000_000
     assert duration_ns >= minimum_ns, (url, "too short", duration_ns, minimum_ns)
 
 
-def h3_requests(group):
+def h3_requests(group, slots=H3_SLOTS):
+    # secure assigns status and delay by file number. Only move entire frames.
+    if sorted(slots) != list(H3_SLOTS):
+        raise ValueError("expected one file slot per HTTP/3 request")
     expected = {}
     traceparent_first = os.environ.get("PAIR_H3_HEADER_ORDER") == "traceparent_first"
-    for i, status in enumerate((200, 404, 503, 304)):
+    for i, slot in enumerate(slots):
         trace = f"{100+i+group*10:032x}"
         url = f"/lane/{i}"
-        expected[trace] = (url, status)
+        expected[trace] = (url, H3_CODES[slot])
         # Lane 1 uses Huffman for both /lane/1 and the traceparent field name.
         path_field = bytes([len(url)]) + url.encode()
         trace_name = b"\x27\x04traceparent"
@@ -268,7 +274,7 @@ def h3_requests(group):
         trace_field = trace_name + b"\x37" + f"00-{trace}-{200+i:016x}-01".encode()
         tail = (trace_field + authority) if traceparent_first else (authority + trace_field)
         block = b"\x00\x00\xd1\xd7\x51" + path_field + tail
-        Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
+        Path(f"request-{slot}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
     return expected
 
 
@@ -346,11 +352,11 @@ def peer_check(role):
     print("PEER_MATCH_OK", role, len(result), "traces")
 
 
-def secure(label, sender, receiver, protocol, jaeger=False):
+def secure(label, sender, receiver, protocol, jaeger=False, *, slots=H3_SLOTS):
     expected = {TRACE: ("/secure", 200)}
     if protocol == "h3":
         group = (2 * int(os.environ["PAIR_AES_GCM"]) + int(sender == "B")) if jaeger else 0
-        expected = h3_requests(group)
+        expected = h3_requests(group, slots)
     exporter = ["--exporter", "otlp", "--otlp-endpoint", "http://127.0.0.1:4318/v1/traces"] if jaeger else ["--exporter", "jsonl"]
     jobs = []
     for name, role in [(receiver, "server"), (sender, "client")]:
@@ -401,7 +407,7 @@ def secure(label, sender, receiver, protocol, jaeger=False):
             assert span["service.name"] == name and path(span) == url
             if protocol == "h3":
                 assert span["attributes"]["network.protocol.version"] == "3"
-                check_h3_duration(url, span["duration_ns"], partial=partial, otlp=False)
+                check_h3_duration(url, span["duration_ns"], partial=partial, otlp=False, slots=slots)
             if partial:
                 assert span["attributes"]["agent.response_observed"] is False
                 assert "http.response.status_code" not in span["attributes"]
@@ -478,6 +484,21 @@ def verify_jaeger(expected):
 
 
 if __name__ == "__main__":
+    if os.environ.get("PAIR_H3_PERMUTATIONS") == "1":
+        if REQUEST_ONLY or os.environ.get("PAIR_AES_GCM") != "1":
+            raise SystemExit("Permutation checks require strict AES-GCM mode")
+        failed = []
+        for i, slots in enumerate(permutations(H3_SLOTS)):
+            label = f"h3-permutation-{i:02d}"
+            try:
+                secure(label, "A", "B", "h3", slots=slots)
+            except AssertionError as error:
+                print("SECURE_FAILED", label, slots, error)
+                failed.append(label)
+        if failed:
+            raise SystemExit(f"HTTP/3 AES-GCM failed {len(failed)}/24 permutations")
+        print("HTTP3_PERMUTATIONS_OK 24 permutations, 96 exchanges")
+        raise SystemExit(0)
     packets()
     verify_async(run("async"))
     verify_retry(run("retry"))
