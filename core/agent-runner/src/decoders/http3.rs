@@ -350,6 +350,13 @@ fn quic_streams<'a>(
             i += 1;
             continue;
         }
+        // Quinn encodes ACK_FREQUENCY (0xaf) as a two-byte frame
+        // type followed by four variable-length integers.
+        if b[i..].starts_with(&[0x40, 0xaf]) {
+            i += 2;
+            if (0..4).any(|_| read_quic_varint(b, &mut i).is_none()) { break; }
+            continue;
+        }
         // Connection management can share a packet with the first request.
         if ftype == 0x18 || ftype == 0x19 {
             i += 1;
@@ -385,7 +392,10 @@ fn quic_streams<'a>(
             if (0..fields).any(|_| read_quic_varint(b, &mut i).is_none()) { break; }
             continue;
         }
-        if matches!(ftype, 0x06 | 0x07) {
+        // DATAGRAM without LEN owns the rest of the packet. With LEN,
+        // skip its opaque payload just like CRYPTO and NEW_TOKEN.
+        if ftype == 0x30 { break; }
+        if matches!(ftype, 0x06 | 0x07 | 0x31) {
             i += 1;
             if ftype == 0x06 && read_quic_varint(b, &mut i).is_none() { break; }
             let Some(len) = read_quic_varint(b, &mut i) else { break };
@@ -1887,6 +1897,30 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].attributes["http.response.status_code"], 503);
         assert_eq!(dec.stats.completed, 1);
+    }
+
+    #[test]
+    fn quinn_datagram_before_short_response_is_opaque() {
+        let fake = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
+        let reply = quic_stream_h3_headers(0, &[0, 0, 0xdc]);
+        let mut opaque = vec![0x31, 0x40, 0x40]; // two-byte length, 64 octets
+        opaque.extend(&fake);
+        opaque.resize(67, 0);
+        let frequency = vec![0x40, 0xaf, 0, 2, 0x80, 0, 0x61, 0xa8, 1];
+        for mut packet in [opaque, vec![0x31, 0], frequency] {
+            for n in 0..=packet.len() {
+                assert!(quic_streams(&packet[..n], |_| {}, |_, _| {}).is_empty());
+            }
+            packet.extend(&reply);
+            assert_eq!(quic_streams(&packet, |_| {}, |_, _| {}), [(0, 0, &reply[3..])]);
+        }
+        // No length means the remainder belongs to the datagram. An
+        // unsupported frame or an oversized length must also stop parsing.
+        for mut packet in [vec![0x30], vec![0x40, 0xae], vec![0x31, 63]] {
+            packet.extend(&fake);
+            packet.extend(&reply);
+            assert!(quic_streams(&packet, |_| {}, |_, _| {}).is_empty());
+        }
     }
 
     #[test]

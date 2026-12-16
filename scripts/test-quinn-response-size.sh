@@ -12,7 +12,7 @@ docker run --rm --network none --cap-drop=ALL --platform "$platform" \
     -v "$PWD/scripts/e2e:/checks:ro" -v "$out:/out" -v "$bundle:/agent:ro" \
     -v "$target_volume:/target" -v rust-agent-registry:/usr/local/cargo/registry \
     -w /tmp -e CARGO_TARGET_DIR=/target/async-corr -e PAIR_CERT_DIR=/tmp \
-    -e RUST_AGENT_LOCK_WAIT_MS=500 -e RUST_AGENT_LONG_POLL_MS=500 \
+    -e PAIR_QUINN_DATAGRAM -e RUST_AGENT_LOCK_WAIT_MS=500 -e RUST_AGENT_LONG_POLL_MS=500 \
     "$image" timeout 180 sh -ec '
     cargo build --manifest-path experiments/pair/Cargo.toml --release --no-default-features \
         --locked --offline --example quinn_response_size

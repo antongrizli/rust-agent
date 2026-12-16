@@ -1,6 +1,7 @@
 //! Exercise Quinn's public state machine with a virtual clock. No live sockets.
 use quinn_proto::{
-    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, ServerConfig, StreamId,
+    Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, Event, ServerConfig, StreamEvent,
+    StreamId,
 };
 use std::{
     collections::BTreeMap,
@@ -71,6 +72,18 @@ impl Peer {
         sizes
     }
 
+    fn stream_events(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = self.conn().poll() {
+            match event {
+                Event::Stream(event) => events.push(event),
+                Event::HandshakeDataReady | Event::Connected => {}
+                other => panic!("unexpected connection event {other:?}"),
+            }
+        }
+        events
+    }
+
     fn expect_bytes(&mut self, id: StreamId, expected: &[u8]) {
         let mut rx = self.conn().recv_stream(id);
         let mut chunks = rx.read(true).unwrap();
@@ -81,7 +94,14 @@ impl Peer {
     }
 }
 
-fn response_datagram(frame: &[u8], delay_ms: u64, ecn: bool) -> (usize, u64) {
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    packet: (usize, u64),
+    client: Vec<StreamEvent>,
+    server: Vec<StreamEvent>,
+}
+
+fn response_datagram(frame: &[u8], delay_ms: u64, ecn: bool) -> Observation {
     let (cc, sc) = super::common::configs(true);
     let mut client = Peer::new(40334, None);
     let mut server = Peer::new(4433, Some(sc));
@@ -122,6 +142,8 @@ fn response_datagram(frame: &[u8], delay_ms: u64, ecn: bool) -> (usize, u64) {
     for peer in [&mut client, &mut server] {
         let control = peer.conn().streams().accept(Dir::Uni).unwrap();
         peer.expect_bytes(control, &[0, 4, 0]);
+        // Exclude the handshake and request from the response observation.
+        peer.stream_events();
     }
 
     let before = server.conn().stats().frame_tx;
@@ -132,20 +154,47 @@ fn response_datagram(frame: &[u8], delay_ms: u64, ecn: bool) -> (usize, u64) {
     let after = server.conn().stats().frame_tx;
     assert_eq!(sizes.len(), 1);
     assert_eq!(after.stream - before.stream, 1);
+    let mut observation = Observation {
+        packet: (sizes[0], after.acks - before.acks),
+        client: client.stream_events(),
+        server: server.stream_events(),
+    };
+    assert!(observation.client.contains(&StreamEvent::Readable { id }));
+    // Verify the actual delivered bytes independently of the notification.
     client.expect_bytes(id, frame);
-    (sizes[0], after.acks - before.acks)
+    for _ in 0..64 {
+        now += tick;
+        client.deliver(&mut server, now, ecn);
+        server.deliver(&mut client, now, ecn);
+        observation.client.extend(client.stream_events());
+        observation.server.extend(server.stream_events());
+        if observation.server.contains(&StreamEvent::Finished { id }) {
+            return observation;
+        }
+    }
+    panic!("no completion after delivery: {observation:?}")
 }
 
 #[test]
 #[ignore = "requires PAIR_CERT_DIR, run scripts/test-quinn-replay.sh"]
 fn ack_bundling_changes_datagram_size_for_every_short_status() {
     for ecn in [false, true] {
+        let mut common = BTreeMap::new();
         for (code, status) in [(0xd9, 200), (0xda, 304), (0xdb, 404), (0xdc, 503)] {
             let frame = [1, 3, 0, 0, code];
             let mut observed = BTreeMap::new();
             for delay in 1..=64 {
-                let key = response_datagram(&frame, delay, ecn);
+                let observation = response_datagram(&frame, delay, ecn);
+                let key = observation.packet;
                 *observed.entry(key).or_insert(0_u32) += 1;
+                // Bucket by measured packet and event sequence, never by
+                // elapsed time. All four statuses must share a witness.
+                let groups: &mut Vec<(Observation, u8)> = common.entry(key).or_default();
+                let bit = 1 << (code - 0xd9);
+                match groups.iter_mut().find(|(seen, _)| seen == &observation) {
+                    Some((_, mask)) => *mask |= bit,
+                    None => groups.push((observation, bit)),
+                }
             }
             println!("QUINN_ACK ecn={ecn} status={status} (udp_bytes,acks)={observed:?}");
             // These sizes are specific to the pinned Quinn version and this
@@ -159,6 +208,13 @@ fn ack_bundling_changes_datagram_size_for_every_short_status() {
                 observed.contains_key(&(with_ack, 1)),
                 "{ecn} {code:#x} {observed:?}"
             );
+        }
+        for key in [(34, 0), (if ecn { 43 } else { 40 }, 1)] {
+            let (witness, _) = common[&key]
+                .iter()
+                .find(|(_, mask)| *mask == 0xf)
+                .expect("no identical application-facing events for all four statuses");
+            println!("QUINN_EVENTS ecn={ecn} statuses=4 {witness:?}");
         }
     }
 }

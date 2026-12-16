@@ -1485,6 +1485,10 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
             // MAX_DATA and MAX_STREAM_DATA can precede HEADERS in one packet.
             reply.extend([0x10, 0x40, 0x80, 0x11, 0, 0x40, 0x80]);
             reply.push(0x1f); // Quinn IMMEDIATE_ACK has no payload.
+            // ACK_FREQUENCY, then a DATAGRAM whose opaque body looks like
+            // an HTTP 200 on this stream. The real STREAM carries 404.
+            reply.extend([0x40, 0xaf, 0, 2, 0x80, 0, 0x61, 0xa8, 1]);
+            reply.extend([0x31, 8, 0x0b, 0, 5, 1, 3, 0, 0, 0xd9]);
             reply.extend(quic_stream_h3_headers(0, &[0, 0, status]));
         }
         push('R', 20, "0x7", reply, None);
