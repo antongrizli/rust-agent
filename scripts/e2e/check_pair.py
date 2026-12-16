@@ -247,8 +247,14 @@ def secure(label, sender, receiver, protocol, jaeger=False):
             trace = f"{100+i+group*10:032x}"
             url = f"/lane/{i}"
             expected[trace] = (url, status)
-            block = (b"\x00\x00\xd1\xd7\x51" + bytes([len(url)]) + url.encode()
-                     + b"\x50\x09localhost\x27\x04traceparent\x37"
+            # Lane 1 uses Huffman for both /lane/1 and the traceparent field name.
+            path_field = bytes([len(url)]) + url.encode()
+            trace_name = b"\x27\x04traceparent"
+            if i == 1:
+                path_field = bytes.fromhex("85 62 81 d4 56 03")
+                trace_name = bytes.fromhex("2f 01 4d 83 21 6b 1d 85 a9 3f")
+            block = (b"\x00\x00\xd1\xd7\x51" + path_field
+                     + b"\x50\x09localhost" + trace_name + b"\x37"
                      + f"00-{trace}-{200+i:016x}-01".encode())
             Path(f"request-{i}.h3").write_bytes(b"\x01" + (0x4000 + len(block)).to_bytes(2, "big") + block)
     exporter = ["--exporter", "otlp", "--otlp-endpoint", "http://127.0.0.1:4318/v1/traces"] if jaeger else ["--exporter", "jsonl"]

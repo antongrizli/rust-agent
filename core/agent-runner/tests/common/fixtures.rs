@@ -1418,7 +1418,12 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
         push('W', 10, "0x7", vec![1, 1, id, id + 10], None);
         push('R', 11, "0x7", vec![1, 1, id + 10, id], None);
         let mut headers = vec![0, 0, 0xd1, 0xd7];
-        qpack_lit_name_ref(&mut headers, 1, &format!("/lane/{id}"));
+        if id == 1 {
+            // Static :path name reference with a Huffman-coded /lane/1 value.
+            headers.extend([0x51, 0x85, 0x62, 0x81, 0xd4, 0x56, 0x03]);
+        } else {
+            qpack_lit_name_ref(&mut headers, 1, &format!("/lane/{id}"));
+        }
         qpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
         let mut request = vec![1, 0, id, 0x18, 1, 0, 1, id + 20];
         request.extend([0; 16]);

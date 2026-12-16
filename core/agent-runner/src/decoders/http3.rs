@@ -97,8 +97,8 @@ fn read_qpack_str(b: &[u8], i: &mut usize, prefix_bits: u8) -> Option<String> {
     let raw = &b[*i..*i + len];
     *i += len;
     if is_huff {
-        // Skip Huffman-encoded literals safely rather than emitting garbage.
-        return None;
+        let bytes = crate::http2::decode_huffman(raw)?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
     }
     Some(String::from_utf8_lossy(raw).into_owned())
 }
@@ -126,19 +126,17 @@ pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> 
             // Literal Field Line With Name Reference: 01 N T NameIdx(4+) H ValueLen(7+)
             let is_static = (b & 0x10) != 0;
             let idx = read_prefixed_int(block, &mut i, 4)?;
-            let val = read_qpack_str(block, &mut i, 7);
+            let val = read_qpack_str(block, &mut i, 7)?;
             if is_static
-                && let (Some((k, _)), Some(v)) = (qpack_static(idx), val)
+                && let Some((k, _)) = qpack_static(idx)
             {
-                out.push((k.to_owned(), v));
+                out.push((k.to_owned(), val));
             }
         } else if (b & 0x20) != 0 {
             // Literal Field Line With Literal Name: 001 N H NameLen(3+) H ValueLen(7+)
-            let name = read_qpack_str(block, &mut i, 3);
-            let val = read_qpack_str(block, &mut i, 7);
-            if let (Some(k), Some(v)) = (name, val) {
-                out.push((k.to_ascii_lowercase(), v));
-            }
+            let name = read_qpack_str(block, &mut i, 3)?;
+            let val = read_qpack_str(block, &mut i, 7)?;
+            out.push((name.to_ascii_lowercase(), val));
         } else {
             break;
         }
@@ -461,6 +459,25 @@ impl Http3Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qpack_huffman_names_values_and_bad_padding() {
+        let path = [0, 0, 0x51, 0x85, 0x62, 0x81, 0xd4, 0x56, 0x03];
+        assert_eq!(decode_qpack_block(&path).unwrap(), [(":path".into(), "/lane/1".into())]);
+        let name = [
+            0, 0, 0x2f, 1, 0x4d, 0x83, 0x21, 0x6b, 0x1d, 0x85, 0xa9, 0x3f, 1, b'x',
+        ];
+        assert_eq!(decode_qpack_block(&name).unwrap(), [("traceparent".into(), "x".into())]);
+        for n in 0..name.len() {
+            assert!(decode_qpack_block(&name[..n]).is_none());
+        }
+        // A bad literal must invalidate even an otherwise valid GET.
+        for bad in [&[0x81, 0xff][..], &[0x81, 0x00], &[0x82, 0xd9]] {
+            let mut block = vec![0, 0, 0xd1, 0x51];
+            block.extend_from_slice(bad);
+            assert!(decode_qpack_block(&block).is_none());
+        }
+    }
 
     fn put_varint(out: &mut Vec<u8>, v: u64) {
         if v < 64 {

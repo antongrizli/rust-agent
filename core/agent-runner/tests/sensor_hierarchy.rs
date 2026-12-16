@@ -230,10 +230,11 @@ fn http2_parallel_connections_reuse_stream_ids() {
 }
 
 #[test]
-fn http3_parallel_connections_rotate_ids_before_reverse_responses() {
+fn http3_parallel_mixed_huffman_paths_rotate_ids_before_reverse_responses() {
     let sc = fixtures::scenario_http3_parallel(BASE_WALL_NS, "parallel-h3");
     for (id, status) in [(1, 200), (2, 404), (3, 503), (4, 304)] {
         let span = sc.spans.iter().find(|s| s.span_id == format!("{id:016x}")).unwrap();
+        assert_eq!(span.trace_id, "77777777777777777777777777777777");
         assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
         assert_eq!(span.attributes["http.response.status_code"], status);
     }

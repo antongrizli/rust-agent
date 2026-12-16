@@ -117,7 +117,10 @@ fn build_huff_tree() -> Vec<HuffNode> {
     nodes
 }
 
-fn decode_huffman(tree: &[HuffNode], data: &[u8]) -> Option<Vec<u8>> {
+// HPACK and QPACK use the same immutable RFC 7541 Appendix B codebook.
+pub(crate) fn decode_huffman(data: &[u8]) -> Option<Vec<u8>> {
+    static TREE: std::sync::OnceLock<Vec<HuffNode>> = std::sync::OnceLock::new();
+    let tree = TREE.get_or_init(build_huff_tree);
     let mut out = Vec::with_capacity(data.len() * 2);
     let mut cur = 0usize;
     let mut bits_since_sym = 0u8;
@@ -149,7 +152,6 @@ fn decode_huffman(tree: &[HuffNode], data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(crate) struct Hpack {
-    tree: Vec<HuffNode>,
     dyn_table: VecDeque<(String, String)>,
     dyn_size: usize,
     max_size: usize,
@@ -157,7 +159,7 @@ pub(crate) struct Hpack {
 
 impl Hpack {
     pub(crate) fn new() -> Self {
-        Self { tree: build_huff_tree(), dyn_table: VecDeque::new(), dyn_size: 0, max_size: 4096 }
+        Self { dyn_table: VecDeque::new(), dyn_size: 0, max_size: 4096 }
     }
 
     fn get(&self, idx: usize) -> Option<(&str, &str)> {
@@ -218,7 +220,7 @@ impl Hpack {
         let len = Self::read_int(buf, pos, 7)?;
         let raw = buf.get(*pos..pos.checked_add(len)?)?;
         *pos += len;
-        let bytes = if huff { decode_huffman(&self.tree, raw)? } else { raw.to_vec() };
+        let bytes = if huff { decode_huffman(raw)? } else { raw.to_vec() };
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -506,9 +508,8 @@ mod tests {
     #[test]
     fn huffman_decodes_rfc7541_vector() {
         // RFC 7541 C.4.1: "www.example.com"
-        let tree = build_huff_tree();
         let raw = [0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff];
-        assert_eq!(decode_huffman(&tree, &raw).unwrap(), b"www.example.com");
+        assert_eq!(decode_huffman(&raw).unwrap(), b"www.example.com");
     }
 
     #[test]
