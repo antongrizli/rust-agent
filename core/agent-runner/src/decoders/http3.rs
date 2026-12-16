@@ -144,9 +144,98 @@ pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> 
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Extracts `(quic_stream_id, h3_headers_block)` from a decrypted QUIC 1-RTT payload
-/// containing one or more QUIC `STREAM` frames (0x08..=0x0f) carrying HTTP/3 `HEADERS` (0x01).
-fn extract_h3_headers_from_quic<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, &'a [u8])> {
+type StreamKey = (u64, char, u64);
+const PREFIX_LIMIT: usize = 8192;
+const PARTIAL_LIMIT: usize = 128;
+
+#[derive(Default)]
+struct Prefix {
+    bytes: Vec<u8>,
+    present: Vec<bool>,
+    contiguous: usize,
+    first: Option<Line>,
+    created: u64,
+}
+
+#[derive(Default)]
+struct HeaderPrefixes {
+    partial: HashMap<StreamKey, Prefix>,
+    done: std::collections::HashSet<StreamKey>,
+    order: VecDeque<StreamKey>,
+}
+
+impl HeaderPrefixes {
+    fn finish(&mut self, key: StreamKey) {
+        self.partial.remove(&key);
+        if self.done.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_PENDING * 2 {
+                self.done.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
+
+    // Only buffer the beginning of a routed stream. Never parse an arbitrary
+    // nonzero offset as a fresh HEADERS frame. Common complete frames borrow data.
+    fn push<'a>(&mut self, key: StreamKey, offset: u64, data: &'a [u8]) -> Option<std::borrow::Cow<'a, [u8]>> {
+        if self.done.contains(&key) || offset >= PREFIX_LIMIT as u64 || data.is_empty() {
+            return None;
+        }
+        if offset == 0 && !self.partial.contains_key(&key) {
+            let mut pos = 0;
+            if let Some(kind) = read_quic_varint(data, &mut pos)
+                && let Some(len) = read_quic_varint(data, &mut pos)
+                && (kind != 1 || len <= (data.len() - pos) as u64)
+            {
+                self.finish(key);
+                return Some(std::borrow::Cow::Borrowed(data));
+            }
+        }
+        if self.partial.len() >= PARTIAL_LIMIT && !self.partial.contains_key(&key) {
+            // Evict the oldest incomplete stream so lost fragments cannot
+            // permanently exhaust the reassembly budget.
+            if let Some((&oldest, _)) = self.partial.iter().min_by_key(|(_, p)| p.created) {
+                self.finish(oldest);
+            }
+        }
+        let start = offset as usize;
+        let data = &data[..data.len().min(PREFIX_LIMIT - start)];
+        let prefix = self.partial.entry(key).or_default();
+        let end = start + data.len();
+        if end > prefix.bytes.len() {
+            prefix.bytes.resize(end, 0);
+            prefix.present.resize(end, false);
+        }
+        for (index, &byte) in (start..end).zip(data) {
+            if prefix.present[index] && prefix.bytes[index] != byte {
+                self.finish(key);
+                return None;
+            }
+            prefix.bytes[index] = byte;
+            prefix.present[index] = true;
+        }
+        while prefix.present.get(prefix.contiguous) == Some(&true) {
+            prefix.contiguous += 1;
+        }
+        let bytes = &prefix.bytes[..prefix.contiguous];
+        let mut pos = 0;
+        let kind = read_quic_varint(bytes, &mut pos)?;
+        let len = read_quic_varint(bytes, &mut pos)?;
+        if kind != 1 || len > (PREFIX_LIMIT - pos) as u64 {
+            self.finish(key);
+            return None;
+        }
+        if len > (bytes.len() - pos) as u64 {
+            return None;
+        }
+        let mut complete = self.partial.remove(&key)?.bytes;
+        complete.truncate(pos + len as usize);
+        self.finish(key);
+        Some(std::borrow::Cow::Owned(complete))
+    }
+}
+
+fn quic_streams<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, u64, &'a [u8])> {
     let mut out = vec![];
     let mut i = 0usize;
     while i < b.len() {
@@ -189,9 +278,10 @@ fn extract_h3_headers_from_quic<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8]
         }
         i += 1;
         let Some(stream_id) = read_quic_varint(b, &mut i) else { break };
-        if (ftype & 0x04) != 0 && read_quic_varint(b, &mut i).is_none() {
-            break;
-        }
+        let offset = if (ftype & 0x04) != 0 {
+            let Some(value) = read_quic_varint(b, &mut i) else { break };
+            value
+        } else { 0 };
         let stream_data = if (ftype & 0x02) != 0 {
             let Some(slen) = read_quic_varint(b, &mut i) else { break };
             let slen = slen as usize;
@@ -210,19 +300,25 @@ fn extract_h3_headers_from_quic<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8]
         if stream_id % 4 != 0 {
             continue;
         }
-        let mut j = 0usize;
-        while j < stream_data.len() {
-            let Some(h3_type) = read_quic_varint(stream_data, &mut j) else { break };
-            let Some(h3_len) = read_quic_varint(stream_data, &mut j) else { break };
-            let h3_len = h3_len as usize;
-            if j + h3_len > stream_data.len() {
-                break;
-            }
-            if h3_type == 0x01 && h3_len >= 2 {
-                out.push((stream_id, &stream_data[j..j + h3_len]));
-            }
-            j += h3_len;
+        out.push((stream_id, offset, stream_data));
+    }
+    out
+}
+
+fn h3_headers(stream_data: &[u8]) -> Vec<&[u8]> {
+    let mut out = vec![];
+    let mut j = 0usize;
+    while j < stream_data.len() {
+        let Some(h3_type) = read_quic_varint(stream_data, &mut j) else { break };
+        let Some(h3_len) = read_quic_varint(stream_data, &mut j) else { break };
+        let h3_len = h3_len as usize;
+        if j + h3_len > stream_data.len() {
+            break;
         }
+        if h3_type == 0x01 && h3_len >= 2 {
+            out.push(&stream_data[j..j + h3_len]);
+        }
+        j += h3_len;
     }
     out
 }
@@ -289,6 +385,7 @@ impl Connections {
 
 pub struct Http3Decoder {
     connections: Connections,
+    prefixes: HeaderPrefixes,
     service: String,
     source: String,
     pending: HashMap<(String, bool, u64), PendingH3>,
@@ -301,6 +398,7 @@ impl Http3Decoder {
             source,
             pending: HashMap::new(),
             connections: Connections::default(),
+            prefixes: HeaderPrefixes::default(),
         }
     }
 
@@ -327,7 +425,7 @@ impl Http3Decoder {
             connection = Some(id);
             payload = &rest[d..];
         }
-        let blocks = extract_h3_headers_from_quic(payload, |issued| {
+        let blocks = quic_streams(payload, |issued| {
             if let Some(id) = connection {
                 self.connections.remember(cid(reverse, issued), id);
             }
@@ -337,121 +435,155 @@ impl Http3Decoder {
         }
         let routed = connection.map(|id| format!("cid:{id}"));
         let conn = routed.as_deref().unwrap_or(&l.conn);
-        for (stream_id, block) in blocks {
-            let Some(hdrs) = decode_qpack_block(block) else { continue };
-            let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
-            let mut meta = HttpMeta::default();
-            for (k, v) in hdrs {
-                match k.as_str() {
-                    ":method" => method = Some(v),
-                    ":path" => {
-                        if let Some((_, q)) = v.split_once('?') {
-                            let q = q.split('#').next().unwrap_or("");
-                            if !q.is_empty() {
-                                meta.query = Some(q.chars().take(512).collect());
+        for (stream_id, offset, data) in blocks {
+            let mut first = None;
+            let bytes = match connection {
+                Some(id) => {
+                    let key = (id, l.dir, stream_id);
+                    if let Some(prefix) = self.prefixes.partial.get_mut(&key) {
+                        first = prefix.first.take();
+                    }
+                    let Some(bytes) = self.prefixes.push(key, offset, data) else {
+                        if let Some(prefix) = self.prefixes.partial.get_mut(&key) {
+                            if prefix.created == 0 {
+                                prefix.created = l.ts;
                             }
+                            prefix.first = first.or_else(|| (offset == 0).then(|| Line {
+                                dir: l.dir, ts: l.ts, wall_ns: l.wall_ns,
+                                parent_ctx: l.parent_ctx.clone(),
+                                conn: String::new(), payload: Vec::new(),
+                            }));
                         }
-                        path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned());
-                    }
-                    ":authority" | "host" => meta.host = Some(v.chars().take(256).collect()),
-                    "user-agent" => meta.user_agent = Some(v.chars().take(256).collect()),
-                    "x-amz-target" => meta.amz_target = Some(v.chars().take(256).collect()),
-                    "authorization" => {
-                        if let Some(sig) = http1::parse_aws_sigv4(&v) {
-                            meta.aws_sigv4 = Some(sig);
-                        }
-                    }
-                    "x-clickhouse-database" => {
-                        meta.clickhouse_db = Some(v.chars().take(128).collect());
-                        meta.has_clickhouse_hdr = true;
-                    }
-                    "x-clickhouse-format" => {
-                        meta.clickhouse_format = Some(v.chars().take(64).collect());
-                        meta.has_clickhouse_hdr = true;
-                    }
-                    ":status" => status_code = v.parse::<u16>().ok(),
-                    "traceparent" => ctx = parse_traceparent(&v),
-                    _ => {}
+                        continue;
+                    };
+                    bytes
                 }
+                None if offset == 0 => std::borrow::Cow::Borrowed(data),
+                None => continue,
+            };
+            for block in h3_headers(&bytes) {
+                self.process_headers(l, first.as_ref().unwrap_or(l), conn, stream_id, block, out, next_id);
             }
-            if let (Some(method), Some(path)) = (method, path) {
-                let is_server = l.dir == 'R';
-                if self.pending.len() >= MAX_PENDING {
-                    self.pending.clear();
-                }
-                self.pending.insert(
-                    (conn.to_owned(), is_server, stream_id),
-                    PendingH3 {
-                        is_server,
-                        wall_ns: l.wall_ns,
-                        ts: l.ts,
-                        method,
-                        path,
-                        ctx,
-                        parent_ctx: if is_server { None } else { l.parent_ctx.clone() },
-                        meta,
-                    },
-                );
-            } else if let Some(code) = status_code {
-                let is_server = l.dir == 'W';
-                let mut key = (conn.to_owned(), is_server, stream_id);
-                // Ring's encrypt/decrypt hooks report different scratch addresses.
-                // Match only a unique outstanding stream for this direction.
-                if self.source.ends_with("rustls_trampoline") && conn.starts_with("0x") {
-                    let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
-                        conn.starts_with("0x") && *server == is_server && *stream == stream_id
-                    });
-                    let Some(candidate) = matches.next() else { continue };
-                    if matches.next().is_some() { continue; }
-                    key = candidate.clone();
-                }
-                let Some(p) = self.pending.remove(&key) else { continue };
-                let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, &p.parent_ctx, p.is_server) {
-                    (Some((t, s, f)), _, true) => (t.clone(), next_id(8), Some(s.clone()), *f),
-                    (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => (t.clone(), s.clone(), Some(ps.clone()), *f),
-                    (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
-                    (None, Some((pt, ps, pf)), false) => (pt.clone(), next_id(8), Some(ps.clone()), *pf),
-                    (None, _, _) => (next_id(16), next_id(8), None, 1),
-                };
-                let mut attributes = BTreeMap::new();
-                attributes.insert("agent.https.source".into(), json!(self.source));
-                attributes.insert("network.protocol.version".into(), json!("3"));
-                attributes.insert("network.transport".into(), json!("udp"));
-                attributes.insert("http.request.method".into(), json!(p.method));
-                attributes.insert("http.response.status_code".into(), json!(code));
-                attributes.insert("url.path".into(), json!(p.path));
-                attributes.insert("url.scheme".into(), json!("https"));
+        }
+    }
 
-                let mut kind = if p.is_server { "SERVER" } else { "CLIENT" };
-                let name = if !p.is_server
-                    && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
-                {
-                    for (k, v) in enr.attrs {
-                        attributes.insert(k.into(), v);
+    fn process_headers(
+        &mut self, l: &Line, start: &Line, conn: &str, stream_id: u64, block: &[u8],
+        out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        let Some(hdrs) = decode_qpack_block(block) else { return };
+        let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
+        let mut meta = HttpMeta::default();
+        for (k, v) in hdrs {
+            match k.as_str() {
+                ":method" => method = Some(v),
+                ":path" => {
+                    if let Some((_, q)) = v.split_once('?') {
+                        let q = q.split('#').next().unwrap_or("");
+                        if !q.is_empty() {
+                            meta.query = Some(q.chars().take(512).collect());
+                        }
                     }
-                    if let Some(ko) = enr.kind_override {
-                        kind = ko;
+                    path = Some(v.split(['?', '#']).next().unwrap_or("/").to_owned());
+                }
+                ":authority" | "host" => meta.host = Some(v.chars().take(256).collect()),
+                "user-agent" => meta.user_agent = Some(v.chars().take(256).collect()),
+                "x-amz-target" => meta.amz_target = Some(v.chars().take(256).collect()),
+                "authorization" => {
+                    if let Some(sig) = http1::parse_aws_sigv4(&v) {
+                        meta.aws_sigv4 = Some(sig);
                     }
-                    enr.span_name.unwrap_or(p.method)
-                } else {
-                    p.method
-                };
-
-                out.push(SpanRecord {
-                    service_name: self.service.clone(),
-                    trace_id,
-                    span_id,
-                    parent_span_id,
-                    trace_flags,
-                    kind: kind.into(),
-                    name,
-                    start_unix_ns: p.wall_ns as u64,
-                    duration_ns: l.ts.saturating_sub(p.ts),
-                    status: if code >= 500 { "ERROR" } else { "UNSET" }.into(),
-                    outcome: Some("response".into()),
-                    attributes,
+                }
+                "x-clickhouse-database" => {
+                    meta.clickhouse_db = Some(v.chars().take(128).collect());
+                    meta.has_clickhouse_hdr = true;
+                }
+                "x-clickhouse-format" => {
+                    meta.clickhouse_format = Some(v.chars().take(64).collect());
+                    meta.has_clickhouse_hdr = true;
+                }
+                ":status" => status_code = v.parse::<u16>().ok(),
+                "traceparent" => ctx = parse_traceparent(&v),
+                _ => {}
+            }
+        }
+        if let (Some(method), Some(path)) = (method, path) {
+            let is_server = l.dir == 'R';
+            if self.pending.len() >= MAX_PENDING {
+                self.pending.clear();
+            }
+            self.pending.insert(
+                (conn.to_owned(), is_server, stream_id),
+                PendingH3 {
+                    is_server,
+                    wall_ns: start.wall_ns,
+                    ts: start.ts,
+                    method,
+                    path,
+                    ctx,
+                    parent_ctx: if is_server { None } else { start.parent_ctx.clone() },
+                    meta,
+                },
+            );
+        } else if let Some(code) = status_code {
+            let is_server = l.dir == 'W';
+            let mut key = (conn.to_owned(), is_server, stream_id);
+            // Ring's encrypt/decrypt hooks report different scratch addresses.
+            // Match only a unique outstanding stream for this direction.
+            if self.source.ends_with("rustls_trampoline") && conn.starts_with("0x") {
+                let mut matches = self.pending.keys().filter(|(conn, server, stream)| {
+                    conn.starts_with("0x") && *server == is_server && *stream == stream_id
                 });
+                let Some(candidate) = matches.next() else { return };
+                if matches.next().is_some() { return; }
+                key = candidate.clone();
             }
+            let Some(p) = self.pending.remove(&key) else { return };
+            let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, &p.parent_ctx, p.is_server) {
+                (Some((t, s, f)), _, true) => (t.clone(), next_id(8), Some(s.clone()), *f),
+                (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => (t.clone(), s.clone(), Some(ps.clone()), *f),
+                (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
+                (None, Some((pt, ps, pf)), false) => (pt.clone(), next_id(8), Some(ps.clone()), *pf),
+                (None, _, _) => (next_id(16), next_id(8), None, 1),
+            };
+            let mut attributes = BTreeMap::new();
+            attributes.insert("agent.https.source".into(), json!(self.source));
+            attributes.insert("network.protocol.version".into(), json!("3"));
+            attributes.insert("network.transport".into(), json!("udp"));
+            attributes.insert("http.request.method".into(), json!(p.method));
+            attributes.insert("http.response.status_code".into(), json!(code));
+            attributes.insert("url.path".into(), json!(p.path));
+            attributes.insert("url.scheme".into(), json!("https"));
+
+            let mut kind = if p.is_server { "SERVER" } else { "CLIENT" };
+            let name = if !p.is_server
+                && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
+            {
+                for (k, v) in enr.attrs {
+                    attributes.insert(k.into(), v);
+                }
+                if let Some(ko) = enr.kind_override {
+                    kind = ko;
+                }
+                enr.span_name.unwrap_or(p.method)
+            } else {
+                p.method
+            };
+
+            out.push(SpanRecord {
+                service_name: self.service.clone(),
+                trace_id,
+                span_id,
+                parent_span_id,
+                trace_flags,
+                kind: kind.into(),
+                name,
+                start_unix_ns: p.wall_ns as u64,
+                duration_ns: l.ts.saturating_sub(p.ts),
+                status: if code >= 500 { "ERROR" } else { "UNSET" }.into(),
+                outcome: Some("response".into()),
+                attributes,
+            });
         }
     }
 }
@@ -477,6 +609,32 @@ mod tests {
             block.extend_from_slice(bad);
             assert!(decode_qpack_block(&block).is_none());
         }
+    }
+
+    #[test]
+    fn header_prefix_handles_all_splits_retransmission_and_collisions() {
+        let reply = [1, 3, 0, 0, 0xd9];
+        let key = (1, 'R', 0);
+        for at in 1..reply.len() {
+            let mut state = HeaderPrefixes::default();
+            let (head, tail) = reply.split_at(at);
+            assert!(state.push(key, at as u64, tail).is_none());
+            assert!(state.push(key, at as u64, tail).is_none());
+            assert!(state.push((2, 'R', 0), 0, head).is_none());
+            assert!(state.push((1, 'W', 0), 0, head).is_none());
+            assert_eq!(state.push(key, 0, head).unwrap().as_ref(), reply);
+            assert!(state.push(key, 0, &reply).is_none());
+            assert_eq!(state.partial.len(), 2);
+        }
+        let mut state = HeaderPrefixes::default();
+        assert!(state.push(key, 0, &[1, 3]).is_none());
+        assert!(state.push(key, 1, &[4, 0, 0, 0xd9]).is_none());
+        assert!(state.partial.is_empty());
+        for id in 2..200 {
+            assert!(state.push((id, 'R', 0), 1, &[3]).is_none());
+        }
+        assert_eq!(state.partial.len(), PARTIAL_LIMIT);
+        assert!(state.push((999, 'R', 0), u64::MAX, &reply).is_none());
     }
 
     fn put_varint(out: &mut Vec<u8>, v: u64) {
@@ -559,13 +717,13 @@ mod tests {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         let ack = [3, 9, 10, 0, 3, 10, 0, 0];
         for n in 0..ack.len() {
-            assert!(extract_h3_headers_from_quic(&ack[..n], |_| {}).is_empty());
+            assert!(quic_streams(&ack[..n], |_| {}).is_empty());
         }
         let mut bytes = vec![0x18, 1, 0, 8];
         bytes.extend([0; 24]);
         bytes.extend([0x19, 0]);
         for n in 0..bytes.len() {
-            assert!(extract_h3_headers_from_quic(&bytes[..n], |_| {}).is_empty());
+            assert!(quic_streams(&bytes[..n], |_| {}).is_empty());
         }
         bytes.extend(ack);
         bytes.extend(reply);

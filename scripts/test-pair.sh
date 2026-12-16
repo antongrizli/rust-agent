@@ -50,4 +50,7 @@ docker run --rm -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER --platform "
   fi
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE -keyout key.pem -outform DER -out cert.der
   openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out key.der
+  if [ ! -f /fixture/secure ]; then
+    PAIR_CERT_DIR=/tmp cargo test --manifest-path "$manifest" --locked --offline --release --no-default-features --test quinn_lifecycle -- --ignored --nocapture
+  fi
   RUST_AGENT_LOCK_WAIT_MS=500 RUST_AGENT_LONG_POLL_MS=500 timeout 90 python3 -u /src/scripts/e2e/check_pair.py'

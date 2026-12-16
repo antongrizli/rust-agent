@@ -1427,12 +1427,32 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
         qpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
         let mut request = vec![1, 0, id, 0x18, 1, 0, 1, id + 20];
         request.extend([0; 16]);
-        request.extend(quic_stream_h3_headers(0, &headers));
-        push('W', 12, "0x7", request, root.clone());
+        if id == 2 {
+            // Only the first fragment runs in the parent task. Split before
+            // the HEADERS length, then resume on another task without context.
+            request.extend([0x0a, 0, 1, 1]);
+            push('W', 12, "0x7", request, root.clone());
+            let mut tail = vec![1, 0, id, 0x0d, 0, 1];
+            put_quic_varint(&mut tail, headers.len() as u64);
+            tail.extend(headers);
+            push('W', 14, "0x7", tail, None);
+        } else {
+            request.extend(quic_stream_h3_headers(0, &headers));
+            push('W', 12, "0x7", request, root.clone());
+        }
     }
     for (id, status) in [(4, 0xda), (3, 0xdc), (2, 0xdb), (1, 0xd9)] {
         let mut reply = vec![1, 0, id + 20];
-        reply.extend(quic_stream_h3_headers(0, &[0, 0, status]));
+        if id == 1 || id == 3 {
+            // STREAM 0, offset 2 arrives first and is retransmitted.
+            let mut tail = reply.clone();
+            tail.extend([0x0f, 0, 2, 3, 0, 0, status]);
+            push('R', 18, "0x7", tail.clone(), None);
+            push('R', 19, "0x7", tail, None);
+            reply.extend([0x0a, 0, 2, 1, 3]);
+        } else {
+            reply.extend(quic_stream_h3_headers(0, &[0, 0, status]));
+        }
         push('R', 20, "0x7", reply, None);
     }
     push('W', 30, "fd:55", b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None);
