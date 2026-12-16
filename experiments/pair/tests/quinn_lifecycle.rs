@@ -4,7 +4,14 @@ use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use std::{collections::HashSet, fs, future::poll_fn, sync::Arc, task::Poll, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    future::poll_fn,
+    sync::{Arc, Mutex},
+    task::Poll,
+    time::Duration,
+};
 use tokio::task::JoinSet;
 
 fn endpoints(aes: bool) -> (Endpoint, Endpoint) {
@@ -72,11 +79,15 @@ async fn exchange(aes: bool) {
     let mut tasks = JoinSet::new();
     let barrier = Arc::new(tokio::sync::Barrier::new(8));
     let statuses = [0xd9, 0xdb, 0xdc, 0xda];
-    for (lane, status) in statuses.into_iter().enumerate() {
+    // Match halves through a local table, without passing the expected
+    // response to the task reading it. All connections reuse stream zero.
+    let pending = Arc::new(Mutex::new(HashMap::new()));
+    for lane in 0..statuses.len() {
         let connection = client
             .connect(server.local_addr().unwrap(), "localhost")
             .unwrap();
         let gate = barrier.clone();
+        let pending = pending.clone();
         tasks.spawn(async move {
             let conn = connection.await.unwrap();
             let id = conn.stable_id();
@@ -84,6 +95,7 @@ async fn exchange(aes: bool) {
             let (mut tx, mut rx) = conn.open_bi().await.unwrap();
             assert_eq!(u64::from(tx.id()), 0);
             assert_eq!(tx.id(), rx.id());
+            assert!(pending.lock().unwrap().insert((true, id, tx.id()), lane).is_none());
             // GET https://localhost/N, literal :path.
             let mut request = vec![0, 0, 0xd1, 0xd7, 0x51, 2, b'/', b'0' + lane as u8, 0x50, 9];
             request.extend_from_slice(b"localhost");
@@ -92,6 +104,10 @@ async fn exchange(aes: bool) {
             tx.finish().unwrap();
             let ordered = lane % 2 == 0;
             cancel_waiter(&mut rx, ordered).await;
+            let reader_conn = conn.clone();
+            let sender_task = tokio::task::id();
+            let received = tokio::spawn(async move {
+                assert_ne!(tokio::task::id(), sender_task);
             gate.wait().await;
             let mut reply = [None; 5];
             let mut chunks = 0;
@@ -110,8 +126,13 @@ async fn exchange(aes: bool) {
                 }
             }
             assert!(chunks >= 3 && polls > chunks);
-            assert_eq!(reply.map(Option::unwrap), [1, 3, 0, 0, status]);
+            let key = (true, reader_conn.stable_id(), rx.id());
+            let lane = pending.lock().unwrap().remove(&key).unwrap();
+            assert_eq!(reply.map(Option::unwrap), [1, 3, 0, 0, statuses[lane]]);
             println!("aes={aes} lane={lane} ordered={ordered} cancelled=1 polls={polls} chunks={chunks} eof=1");
+            lane
+            }).await.unwrap();
+            assert_eq!(received, lane);
             assert_eq!(conn.stable_id(), id);
             conn.close(0u32.into(), b"done");
             (true, id, lane)
@@ -120,6 +141,7 @@ async fn exchange(aes: bool) {
     for _ in statuses {
         let incoming = server.accept().await.unwrap();
         let gate = barrier.clone();
+        let pending = pending.clone();
         tasks.spawn(async move {
             let conn = incoming.await.unwrap();
             let id = conn.stable_id();
@@ -131,11 +153,28 @@ async fn exchange(aes: bool) {
             assert_eq!(request[0], 1);
             assert_eq!(usize::from(request[1]), request.len() - 2);
             let lane = usize::from(request[9] - b'0');
-            gate.wait().await;
-            tokio::task::yield_now().await;
-            tx.write_all(&[1, 3]).await.unwrap();
-            tx.write_all(&[0, 0, statuses[lane]]).await.unwrap();
-            tx.finish().unwrap();
+            assert!(
+                pending
+                    .lock()
+                    .unwrap()
+                    .insert((false, id, rx.id()), lane)
+                    .is_none()
+            );
+            let writer_conn = conn.clone();
+            let receiver_task = tokio::task::id();
+            let sent = tokio::spawn(async move {
+                assert_ne!(tokio::task::id(), receiver_task);
+                gate.wait().await;
+                let key = (false, writer_conn.stable_id(), tx.id());
+                let lane = pending.lock().unwrap().remove(&key).unwrap();
+                tx.write_all(&[1, 3]).await.unwrap();
+                tx.write_all(&[0, 0, statuses[lane]]).await.unwrap();
+                tx.finish().unwrap();
+                lane
+            })
+            .await
+            .unwrap();
+            assert_eq!(sent, lane);
             conn.closed().await;
             assert_eq!(conn.stable_id(), id);
             (false, id, lane)
@@ -149,6 +188,7 @@ async fn exchange(aes: bool) {
         assert!(completions.insert((client, lane)));
     }
     assert_eq!(completions.len(), 8);
+    assert!(pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1033,6 +1033,97 @@ mod tests {
         assert_eq!(stats["completed"], 0);
     }
 
+    // Synthetic input only. No assumptions about the order of the four
+    // responses, the negotiated cipher or the sender's task/thread.
+    #[test]
+    fn stream_zero_all_response_orders_need_a_shared_connection_identity() {
+        let mut orders = 0;
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    if a == b || a == c || b == c {
+                        continue;
+                    }
+                    let order = [a, b, c, 6 - a - b - c];
+                    orders += 1;
+                    for server in [false, true] {
+                        for stable in [false, true] {
+                            exercise_order(order, server, stable);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(orders, 24);
+    }
+
+    fn exercise_order(order: [usize; 4], server: bool, stable: bool) {
+        let mut dec = Http3Decoder::new("probe".into(), "preload_rustls_trampoline".into());
+        let mut out = vec![];
+        let mut seq = 0usize;
+        let mut ids = |n: usize| {
+            seq += 1;
+            format!("{seq:0width$x}", width = n * 2)
+        };
+        let request_dir = if server { 'R' } else { 'W' };
+        let reply_dir = if server { 'W' } else { 'R' };
+        let keys = [71, 13, 58, 42];
+        let event = |lane: usize, dir: char, ts: u64, payload: Vec<u8>| Line {
+            dir,
+            conn: if stable {
+                format!("session:{}", keys[lane])
+            } else if dir == request_dir {
+                format!("0x{:x}", keys[lane])
+            } else {
+                "0x999".into()
+            },
+            ts,
+            wall_ns: u128::from(ts),
+            payload,
+            parent_ctx: None,
+        };
+        for lane in 0..4 {
+            let mut headers = vec![0, 0, 0xd1, 0xd7];
+            qpack_lit_name_ref(&mut headers, 1, &format!("/lane/{lane}"));
+            qpack_lit(&mut headers, "traceparent", &format!(
+                "00-{:032x}-{:016x}-01", 100 + lane, 200 + lane
+            ));
+            let frame = quic_stream_h3_headers(0, &headers);
+            dec.process(&event(lane, request_dir, 10 + lane as u64, frame), &mut out, &mut ids);
+        }
+        assert_eq!(dec.pending.len(), 4);
+        for (index, lane) in order.into_iter().enumerate() {
+            let code = [0xd9, 0xdb, 0xdc, 0xda][lane];
+            let frame = quic_stream_h3_headers(0, &[0, 0, code]);
+            let ts = 20 + index as u64;
+            dec.process(&event(lane, reply_dir, ts, frame), &mut out, &mut ids);
+            if stable {
+                assert_eq!(out.len(), index + 1);
+                let span = &out[index];
+                assert_eq!(span.kind, if server { "SERVER" } else { "CLIENT" });
+                assert_eq!(span.trace_id, format!("{:032x}", 100 + lane));
+                assert_eq!(span.attributes["url.path"], format!("/lane/{lane}"));
+                assert_eq!(span.attributes["http.response.status_code"], [200, 404, 503, 304][lane]);
+                assert_eq!(span.duration_ns, ts - (10 + lane as u64));
+                let id = format!("{:016x}", 200 + lane);
+                if server {
+                    assert_eq!(span.parent_span_id.as_ref(), Some(&id));
+                } else {
+                    assert_eq!(span.span_id, id);
+                }
+            } else {
+                assert!(out.is_empty(), "ambiguous response matched by order");
+            }
+        }
+        assert_eq!(dec.stats.responses, 4);
+        assert_eq!(dec.stats.completed, if stable { 4 } else { 0 });
+        dec.drain(None, 30, &mut out, &mut ids);
+        assert_eq!(out.len(), 4);
+        if !stable {
+            assert!(out.iter().all(|span| span.outcome.as_deref() == Some("response_unobserved")));
+        }
+    }
+
     #[test]
     fn quinn_ack_ecn_before_headers_and_split_direction_keys() {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
