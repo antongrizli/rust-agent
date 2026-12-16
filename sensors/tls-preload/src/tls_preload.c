@@ -1790,23 +1790,94 @@ static const uint8_t SIG_CHACHA_OPEN[64] = {
     0x09,0x00,0x80,0xd2,0x0a,0x00,0x80,0xd2,0x9f,0x1c,0x08,0x4e,0x5f,0x1c,0x18,0x4e
 };
 
+static const uint8_t SIG_CTR32[48] = {
+    0xfd,0x7b,0xbf,0xa9,0xfd,0x03,0x00,0x91,0x65,0xf0,0x40,0xb9,0x88,0x0c,0x40,0xb9,
+    0x80,0x78,0x40,0x4c,0x70,0xa8,0x40,0x4c,0xa5,0x10,0x00,0x51,0x0c,0x02,0x80,0xd2,
+    0x5f,0x08,0x00,0xf1,0x67,0x10,0x05,0x8b,0xa5,0x08,0x00,0x51,0xf4,0xa8,0xdf,0x4c
+};
+static const uint8_t SIG_GMULT[48] = {
+    0x11,0x7c,0x40,0x4c,0x33,0xe4,0x07,0x4f,0x34,0xac,0x40,0x4c,0x73,0x56,0x79,0x4f,
+    0x31,0x0a,0x20,0x4e,0x23,0x42,0x11,0x6e,0x80,0xe2,0xe3,0x0e,0x31,0x1e,0x23,0x6e,
+    0x82,0xe2,0xe3,0x4e,0xa1,0xe2,0xf1,0x0e,0x11,0x40,0x02,0x6e,0x12,0x1c,0x22,0x6e
+};
+static const uint8_t SIG_GMULT_AWSLC[48] = {
+    0x11,0x7c,0x40,0x4c,0x33,0xe4,0x07,0x4f,0x34,0xac,0x40,0x4c,0x94,0x42,0x14,0x6e,
+    0x73,0x56,0x79,0x4f,0x31,0x0a,0x20,0x4e,0x23,0x42,0x11,0x6e,0x80,0xe2,0xe3,0x0e,
+    0x31,0x1e,0x23,0x6e,0x82,0xe2,0xe3,0x4e,0xa1,0xe2,0xf1,0x0e,0x11,0x40,0x02,0x6e
+};
+
 typedef uint64_t (*gcm_kernel_fn)(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                                   uint64_t *xi, uint8_t *ivec, const void *key, const void *htable);
+typedef void (*arm64_ctr32_fn)(const uint8_t *in, uint8_t *out, size_t blocks,
+                               const void *key, const uint8_t *ivec);
+typedef void (*arm64_gmult_fn)(uint64_t *xi, const void *htable);
 typedef void (*chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
                           const uint8_t *ad, size_t ad_len, void *data);
 
 static gcm_kernel_fn orig_enc;
 static gcm_kernel_fn orig_dec;
+static arm64_ctr32_fn orig_ctr32;
+static arm64_gmult_fn orig_gmult;
 static chacha_fn orig_chacha_seal;
 static chacha_fn orig_chacha_open;
+
+struct arm64_gcm_pending {
+    int active;
+    char dir;
+    int has_rem;
+    int rem_gmult_done;
+    const void *key;
+    const void *htable;
+    const uint64_t *xi_ptr;
+    uint8_t next_ctr[16];
+    uint8_t xi_prev[16];
+    uint8_t rem[16];
+    size_t whole_len;
+    uint8_t buf[CAP];
+};
+
+static __thread struct arm64_gcm_pending gcm_pend;
+
+static inline uint64_t arm64_be64_xor(const uint8_t *a, const uint8_t *b)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i)
+        v = (v << 8) | (uint64_t)(a[i] ^ b[i]);
+    return v;
+}
+
+static inline void arm64_gcm_flush_pending(struct arm64_gcm_pending *p)
+{
+    if (p->active) {
+        p->active = 0;
+        emit_event(p->dir, p->buf, p->whole_len, p->key);
+    }
+}
 
 static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
 {
     size_t len = (size_t)(in_bits >> 3);
+    struct arm64_gcm_pending *p = &gcm_pend;
     if (len > 0) {
+        arm64_gcm_flush_pending(p);
         if (inject_w3c && in == out)
             maybe_patch_rustls_traceparent((uint8_t *)in, len);
+        if (orig_ctr32 && orig_gmult && ivec && xi && htable && len <= CAP - 16) {
+            memcpy(p->buf, in, len);
+            uint64_t r = orig_enc(in, in_bits, out, xi, ivec, key, htable);
+            p->dir = 'W';
+            p->key = key;
+            p->htable = htable;
+            p->xi_ptr = xi;
+            p->whole_len = len;
+            p->has_rem = 0;
+            p->rem_gmult_done = 0;
+            memcpy(p->next_ctr, ivec, 16);
+            memcpy(p->xi_prev, xi, 16);
+            p->active = 1;
+            return r;
+        }
         /* Only the declared whole blocks belong to this call. */
         emit_event('W', in, len, key);
     }
@@ -1819,9 +1890,102 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
     size_t len = (size_t)(in_bits >> 3);
     uint64_t r = orig_dec(in, in_bits, out, xi, ivec, key, htable);
     /* Never retain a caller-owned buffer past the end of the call. */
-    if (len > 0)
-        emit_event('R', out, len, key);
+    if (len > 0) {
+        struct arm64_gcm_pending *p = &gcm_pend;
+        arm64_gcm_flush_pending(p);
+        if (orig_ctr32 && orig_gmult && ivec && xi && htable && len <= CAP - 16) {
+            memcpy(p->buf, out, len);
+            p->dir = 'R';
+            p->key = key;
+            p->htable = htable;
+            p->xi_ptr = xi;
+            p->whole_len = len;
+            p->has_rem = 0;
+            p->rem_gmult_done = 0;
+            memcpy(p->next_ctr, ivec, 16);
+            memcpy(p->xi_prev, xi, 16);
+            p->active = 1;
+        } else {
+            emit_event('R', out, len, key);
+        }
+    }
     return r;
+}
+
+static void hook_ctr32(const uint8_t *in, uint8_t *out, size_t blocks,
+                       const void *key, const uint8_t *ivec)
+{
+    struct arm64_gcm_pending *p = &gcm_pend;
+    if (__builtin_expect(!p->active, 1) || blocks != 1 || key != p->key || !ivec) {
+        orig_ctr32(in, out, blocks, key, ivec);
+        return;
+    }
+    if (!p->has_rem && memcmp(ivec, p->next_ctr, 16) == 0) {
+        if (p->dir == 'W') {
+            memcpy(p->rem, in, 16);
+            p->has_rem = 1;
+            orig_ctr32(in, out, blocks, key, ivec);
+        } else {
+            orig_ctr32(in, out, blocks, key, ivec);
+            memcpy(p->rem, out, 16);
+            p->has_rem = 1;
+        }
+        return;
+    }
+    /* tag_iv in finish(): same 12B nonce, counter == 1 */
+    if (memcmp(ivec, p->next_ctr, 12) == 0 &&
+        ivec[12] == 0 && ivec[13] == 0 && ivec[14] == 0 && ivec[15] == 1) {
+        arm64_gcm_flush_pending(p);
+    }
+    orig_ctr32(in, out, blocks, key, ivec);
+}
+
+static void hook_gmult(uint64_t *xi, const void *htable)
+{
+    struct arm64_gcm_pending *p = &gcm_pend;
+    if (__builtin_expect(!p->active, 1) || htable != p->htable || xi != p->xi_ptr) {
+        orig_gmult(xi, htable);
+        return;
+    }
+    if (p->dir == 'W') {
+        if (p->has_rem && !p->rem_gmult_done) {
+            orig_gmult(xi, htable);
+            memcpy(p->xi_prev, xi, 16);
+            p->rem_gmult_done = 1;
+            return;
+        }
+        size_t emit_len = p->whole_len;
+        if (p->has_rem) {
+            uint64_t diff_lo = arm64_be64_xor((const uint8_t *)xi + 8, p->xi_prev + 8);
+            uint64_t exact_len = diff_lo >> 3;
+            if ((diff_lo & 7u) == 0 && exact_len > p->whole_len && exact_len - p->whole_len < 16) {
+                size_t rem_len = (size_t)(exact_len - p->whole_len);
+                memcpy(p->buf + p->whole_len, p->rem, rem_len);
+                emit_len = p->whole_len + rem_len;
+            }
+        }
+        p->active = 0;
+        emit_event('W', p->buf, emit_len, p->key);
+        orig_gmult(xi, htable);
+        return;
+    }
+    /* p->dir == 'R' */
+    if (!p->has_rem) {
+        orig_gmult(xi, htable);
+        memcpy(p->xi_prev, xi, 16);
+        return;
+    }
+    size_t emit_len = p->whole_len;
+    uint64_t diff_lo = arm64_be64_xor((const uint8_t *)xi + 8, p->xi_prev + 8);
+    uint64_t exact_len = diff_lo >> 3;
+    if ((diff_lo & 7u) == 0 && exact_len > p->whole_len && exact_len - p->whole_len < 16) {
+        size_t rem_len = (size_t)(exact_len - p->whole_len);
+        memcpy(p->buf + p->whole_len, p->rem, rem_len);
+        emit_len = p->whole_len + rem_len;
+    }
+    p->active = 0;
+    emit_event('R', p->buf, emit_len, p->key);
+    orig_gmult(xi, htable);
 }
 
 static void hook_chacha_seal(uint8_t *out, const uint8_t *in, size_t len,
@@ -1887,6 +2051,8 @@ static void *install_trampoline(uint8_t *target_fn, void *hook_fn, uint8_t *tram
 struct phdr_ctx {
     uint8_t *enc;
     uint8_t *dec;
+    uint8_t *ctr32;
+    uint8_t *gmult;
     uint8_t *cc_seal;
     uint8_t *cc_open;
 };
@@ -1904,6 +2070,12 @@ static int scan_main_exe(struct dl_phdr_info *info, size_t size, void *data)
                 ctx->enc = find_unique_masked(seg, ph->p_filesz, SIG_ENC, sizeof(SIG_ENC), 0, 0);
             if (!ctx->dec)
                 ctx->dec = find_unique_masked(seg, ph->p_filesz, SIG_DEC, sizeof(SIG_DEC), 0, 0);
+            if (!ctx->ctr32)
+                ctx->ctr32 = find_unique_masked(seg, ph->p_filesz, SIG_CTR32, sizeof(SIG_CTR32), 0, 0);
+            if (!ctx->gmult)
+                ctx->gmult = find_unique_masked(seg, ph->p_filesz, SIG_GMULT, sizeof(SIG_GMULT), 0, 0);
+            if (!ctx->gmult)
+                ctx->gmult = find_unique_masked(seg, ph->p_filesz, SIG_GMULT_AWSLC, sizeof(SIG_GMULT_AWSLC), 0, 0);
             if (!ctx->cc_seal)
                 ctx->cc_seal = find_unique_masked(seg, ph->p_filesz, SIG_CHACHA_SEAL, sizeof(SIG_CHACHA_SEAL), 24, 28);
             if (!ctx->cc_open)
@@ -2189,6 +2361,8 @@ static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *dat
     struct phdr_ctx *ctx = (struct phdr_ctx *)data;
     ctx->enc     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_enc_kernel"));
     ctx->dec     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_dec_kernel"));
+    ctx->ctr32   = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_hw_ctr32_encrypt_blocks"));
+    ctx->gmult   = resolve_exec_vaddr(info, parse_hook_vaddr(env, "gcm_gmult_clmul"));
     ctx->cc_seal = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal"));
     ctx->cc_open = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_open"));
 #elif defined(__x86_64__)
@@ -2299,6 +2473,10 @@ static void agent_tls_preload_init(void)
             if (ctx.enc && ctx.dec) {
                 orig_enc = (gcm_kernel_fn)install_trampoline(ctx.enc, (void *)hook_enc, tramp);
                 orig_dec = (gcm_kernel_fn)install_trampoline(ctx.dec, (void *)hook_dec, tramp + 64);
+                if (ctx.ctr32 && ctx.gmult) {
+                    orig_gmult = (arm64_gmult_fn)install_trampoline(ctx.gmult, (void *)hook_gmult, tramp + 128);
+                    orig_ctr32 = (arm64_ctr32_fn)install_trampoline(ctx.ctr32, (void *)hook_ctr32, tramp + 320);
+                }
             }
             if (ctx.cc_seal && ctx.cc_open) {
                 orig_chacha_seal = (chacha_fn)install_trampoline(ctx.cc_seal, (void *)hook_chacha_seal, tramp + 192);
