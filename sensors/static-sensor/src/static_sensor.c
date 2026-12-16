@@ -578,7 +578,6 @@ struct arm64_gcm_pending {
     int rem_gmult_done;
     const void *key;
     const void *htable;
-    const uint64_t *xi_ptr;
     uint8_t next_ctr[16];
     uint8_t xi_prev[16];
     uint8_t rem[16];
@@ -618,7 +617,6 @@ static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
             p->dir = 'W';
             p->key = key;
             p->htable = htable;
-            p->xi_ptr = xi;
             p->whole_len = len;
             p->has_rem = 0;
             p->rem_gmult_done = 0;
@@ -649,7 +647,6 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
             p->dir = 'R';
             p->key = key;
             p->htable = htable;
-            p->xi_ptr = xi;
             p->whole_len = len;
             p->has_rem = 0;
             p->rem_gmult_done = 0;
@@ -693,7 +690,7 @@ static void hook_ctr32(const uint8_t *in, uint8_t *out, size_t blocks,
 static void hook_gmult(uint64_t *xi, const void *htable) {
     int64_t tid = s_gettid();
     struct arm64_gcm_pending *p = &gcm_slots[(uint64_t)tid & (GCM_SLOTS - 1)];
-    if (!p->active || p->tid != tid || htable != p->htable || xi != p->xi_ptr) {
+    if (!p->active || p->tid != tid || htable != p->htable) {
         orig_gmult(xi, htable);
         return;
     }

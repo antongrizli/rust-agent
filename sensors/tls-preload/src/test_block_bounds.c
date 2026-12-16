@@ -70,6 +70,16 @@ static void xor_len_block(uint64_t *xi, uint64_t aad_bytes, uint64_t io_bytes)
         xb[i] ^= blk[i];
 }
 
+/* Move Xi to a fresh address, as ring does when passing gcm::Context by value. */
+static uint64_t *move_xi(uint64_t *xi)
+{
+    static uint64_t slots[8][2];
+    static unsigned next;
+    uint64_t *to = slots[next++ % 8];
+    memcpy(to, xi, 16);
+    return to;
+}
+
 static void read_one_record(FILE *records, char expected_dir, const char *expected_payload, size_t expected_len)
 {
     char line[CAP * 4 + 256];
@@ -141,7 +151,7 @@ int main(void)
         {
             uint8_t *in = mem + page - 32, *out = mem + 3 * page - 32;
             memset(in, 'A', 32);
-            uint64_t xi[2] = { 1, 2 };
+            uint64_t xi_store[2] = { 1, 2 }; uint64_t *xi = xi_store;
             uint8_t iv[16] = { 1,2,3,4,5,6,7,8,9,10,11,12, 0,0,0,2 };
             assert(hook_enc(in, 32 * 8, out, xi, iv, &key_w, &ht_w) == 17);
             /* Unrelated gmult/ctr32 calls must not disturb pending state. */
@@ -149,8 +159,9 @@ int main(void)
             hook_ctr32(tmp, tmp, 2, &key_w, iv);
             hook_ctr32(tmp, tmp, 1, &key_other, iv);
             hook_gmult(xi_other, &ht_w);
-            hook_gmult(xi, &ht_other);
+            xi = move_xi(xi); hook_gmult(xi, &ht_other);
             /* pre_finish gmult */
+            xi = move_xi(xi);
             xor_len_block(xi, 13, 32);
             hook_gmult(xi, &ht_w);
         }
@@ -163,14 +174,15 @@ int main(void)
             memset(in, 'B', 32);
             memset(rem_in, 0, 16);
             memset(rem_in, 'c', rem);
-            uint64_t xi[2] = { 3, 4 };
+            uint64_t xi_store[2] = { 3, 4 }; uint64_t *xi = xi_store;
             uint8_t iv[16] = { 9,8,7,6,5,4,3,2,1,0,1,2, 0,0,0,2 };
             fake_ctr_use_plain_out = 0;
             assert(hook_enc(in, 32 * 8, out, xi, iv, &key_w, &ht_w) == 17);
             hook_ctr32(rem_in, rem_out, 1, &key_w, iv);
             /* remainder gmult #1 */
-            hook_gmult(xi, &ht_w);
+            xi = move_xi(xi); hook_gmult(xi, &ht_w);
             /* pre_finish gmult #2 */
+            xi = move_xi(xi);
             xor_len_block(xi, 13, 32 + rem);
             hook_gmult(xi, &ht_w);
         }
@@ -179,11 +191,12 @@ int main(void)
         {
             uint8_t *in = mem + page - 32, *out = mem + 3 * page - 32;
             memset(in, 'D', 32);
-            uint64_t xi[2] = { 5, 6 };
+            uint64_t xi_store[2] = { 5, 6 }; uint64_t *xi = xi_store;
             uint8_t iv[16] = { 1,1,1,1,2,2,2,2,3,3,3,3, 0,0,0,2 };
             uint8_t tag_iv[16] = { 1,1,1,1,2,2,2,2,3,3,3,3, 0,0,0,1 };
             uint8_t tag_in[16] = { 0 }, tag_out[16] = { 0 };
             assert(hook_dec(in, 32 * 8, out, xi, iv, &key_r, &ht_r) == 17);
+            xi = move_xi(xi);
             xor_len_block(xi, 13, 32);
             hook_gmult(xi, &ht_r);
             hook_ctr32(tag_in, tag_out, 1, &key_r, tag_iv);
@@ -199,14 +212,15 @@ int main(void)
             memset(fake_ctr_plain_out, 0xa5, 16);
             memset(fake_ctr_plain_out, 'f', rem);
             fake_ctr_use_plain_out = 1;
-            uint64_t xi[2] = { 7, 8 };
+            uint64_t xi_store[2] = { 7, 8 }; uint64_t *xi = xi_store;
             uint8_t iv[16] = { 4,4,4,4,5,5,5,5,6,6,6,6, 0,0,0,2 };
             assert(hook_dec(in, 32 * 8, out, xi, iv, &key_r, &ht_r) == 17);
             /* open_finish remainder gmult #1 (before ctr32) */
-            hook_gmult(xi, &ht_r);
+            xi = move_xi(xi); hook_gmult(xi, &ht_r);
             /* open_finish ctr32(next_ctr) */
             hook_ctr32(rem_in, rem_out, 1, &key_r, iv);
             /* pre_finish gmult #2 */
+            xi = move_xi(xi);
             xor_len_block(xi, 13, 32 + rem);
             hook_gmult(xi, &ht_r);
         }
@@ -217,22 +231,22 @@ int main(void)
             uint8_t rem_in[16] = { 0 }, rem_out[16];
             memset(in, 'G', 32);
             memset(rem_in, 'x', 5);
-            uint64_t xi[2] = { 9, 10 };
+            uint64_t xi_store[2] = { 9, 10 }; uint64_t *xi = xi_store;
             uint8_t iv[16] = { 7,7,7,7,7,7,7,7,7,7,7,7, 0,0,0,2 };
             fake_ctr_use_plain_out = 0;
             assert(hook_enc(in, 32 * 8, out, xi, iv, &key_w, &ht_w) == 17);
             hook_ctr32(rem_in, rem_out, 1, &key_w, iv);
-            hook_gmult(xi, &ht_w);
+            xi = move_xi(xi); hook_gmult(xi, &ht_w);
             /* Corrupt low bit (not a multiple of 8 bits) */
             ((uint8_t *)xi)[15] ^= 0x01;
-            hook_gmult(xi, &ht_w);
+            xi = move_xi(xi); hook_gmult(xi, &ht_w);
         }
 
         /* 2f. Review Focus: unclosed previous op flushed defensively by next enc, plus whole_len == CAP */
         {
             uint8_t *in = mem + page - 32, *out = mem + 3 * page - 32;
             memset(in, 'H', 32);
-            uint64_t xi[2] = { 11, 12 };
+            uint64_t xi_store[2] = { 11, 12 }; uint64_t *xi = xi_store;
             uint8_t iv[16] = { 8,8,8,8,8,8,8,8,8,8,8,8, 0,0,0,2 };
             assert(hook_enc(in, 32 * 8, out, xi, iv, &key_w, &ht_w) == 17);
             /* Next call arrives before pre_finish, with whole_len == CAP (> CAP - 16) */
