@@ -1,6 +1,7 @@
-//! Transport-only controls for reader notifications, delivery and cancellation.
+//! Quinn delivery controls and offline replay of this test’s own responses.
 mod common;
 
+use agent_runner::decoders::{http1::Line, http3::Http3Decoder};
 use common::{endpoints, settings};
 use std::{
     pin::pin,
@@ -33,18 +34,43 @@ enum Schedule {
     Split,
 }
 
+const GET: &[u8] = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
+
+// Replay one exchange in isolation. Only the HTTP/3 bytes come from the test
+// endpoints. Stream 0 and the IMMEDIATE_ACK prefix are synthetic framing.
+fn replay_status(bytes: &[u8], expected: Option<u64>) {
+    let mut decoder = Http3Decoder::new("client".into(), "reference".into());
+    let mut spans = Vec::new();
+    for (ts, dir, body) in [(1, 'W', GET), (2, 'R', bytes)] {
+        let mut payload = vec![0x1f, 0x09, 0];
+        payload.extend_from_slice(body);
+        let line = Line {
+            dir,
+            conn: "session:1".into(),
+            ts,
+            wall_ns: u128::from(ts),
+            payload,
+            parent_ctx: None,
+        };
+        decoder.process(&line, &mut spans, &mut |n| "1".repeat(2 * n));
+    }
+    assert_eq!(spans.len(), usize::from(expected.is_some()));
+    if let Some(code) = expected {
+        assert_eq!(spans[0].attributes["http.response.status_code"], code);
+    }
+}
+
 async fn request_stream(
     client: &quinn::Connection,
     server: &quinn::Connection,
 ) -> (quinn::SendStream, quinn::RecvStream) {
     let (mut request, response) = client.open_bi().await.unwrap();
     // HEADERS with GET, https, / and authority localhost.
-    let get = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
-    request.write_all(get).await.unwrap();
+    request.write_all(GET).await.unwrap();
     request.finish().unwrap();
     let (reply, mut incoming) = server.accept_bi().await.unwrap();
     assert_eq!(response.id(), reply.id());
-    assert_eq!(incoming.read_to_end(4096).await.unwrap(), get);
+    assert_eq!(incoming.read_to_end(4096).await.unwrap(), GET);
     (reply, response)
 }
 
@@ -53,6 +79,7 @@ async fn exchange(
     server: &quinn::Connection,
     schedule: Schedule,
     frame: &[u8],
+    status: Option<u64>,
 ) {
     let (mut reply, mut response) = request_stream(client, server).await;
     let reader = Arc::new(Reader::default());
@@ -78,6 +105,7 @@ async fn exchange(
         panic!("read did not finish after ACK for {schedule:?}");
     };
     assert_eq!(bytes, frame);
+    replay_status(&bytes, status);
     let expected = match schedule {
         Schedule::Buffered => 0,
         Schedule::Waiting => 1,
@@ -99,6 +127,7 @@ async fn check_sender_completion(client: &quinn::Connection, server: &quinn::Con
 
     // The final status can be read while stopped() is still pending.
     let mut stopped = pin!(delayed.stopped());
+    let mut received = Vec::new();
     for code in [0xd8, 0xdc] {
         // 103, then 503
         let frame = [1, 3, 0, 0, code];
@@ -106,6 +135,7 @@ async fn check_sender_completion(client: &quinn::Connection, server: &quinn::Con
         let mut data = [0; 5];
         early_reader.read_exact(&mut data).await.unwrap();
         assert_eq!(data, frame);
+        received.extend(data);
         assert!(
             stopped
                 .as_mut()
@@ -113,6 +143,8 @@ async fn check_sender_completion(client: &quinn::Connection, server: &quinn::Con
                 .is_pending()
         );
     }
+
+    replay_status(&received, Some(503));
 
     // An informational response alone and a duplicate status also get ACKs,
     // even before the receiving application polls either stream.
@@ -125,7 +157,9 @@ async fn check_sender_completion(client: &quinn::Connection, server: &quinn::Con
     assert_eq!(malformed.stopped().await.unwrap(), None);
     assert_eq!(hints.stopped().await.unwrap(), None);
     assert_eq!(invalid_reader.read_to_end(4096).await.unwrap(), duplicate);
-    assert_eq!(late_reader.read_to_end(4096).await.unwrap(), interim);
+    let interim_only = late_reader.read_to_end(4096).await.unwrap();
+    assert_eq!(interim_only, interim);
+    replay_status(&interim_only, None);
 
     // H3_REQUEST_CANCELLED is a stream error, even though 0x10c fits in u16.
     let cancelled_code = quinn::VarInt::from_u32(0x10c);
@@ -149,12 +183,11 @@ async fn read_notifications_depend_on_poll_order() {
         let _controls = (settings(&a).await, settings(&b).await);
         check_sender_completion(&a, &b).await;
         for schedule in [Schedule::Buffered, Schedule::Waiting, Schedule::Split] {
-            for code in [0xd9, 0xda, 0xdb, 0xdc] {
-                // 200, 304, 404, 503
-                exchange(&a, &b, schedule, &[1, 3, 0, 0, code]).await;
+            for (code, status) in [(0xd9, 200), (0xda, 304), (0xdb, 404), (0xdc, 503)] {
+                exchange(&a, &b, schedule, &[1, 3, 0, 0, code], Some(status)).await;
             }
             // Same length, but FIN one byte before the declared end of HEADERS.
-            exchange(&a, &b, schedule, &[1, 4, 0, 0, 0xd9]).await;
+            exchange(&a, &b, schedule, &[1, 4, 0, 0, 0xd9], None).await;
         }
     })
     .await

@@ -230,7 +230,7 @@ fn http2_parallel_connections_reuse_stream_ids() {
 }
 
 #[test]
-fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
+fn http3_parallel_rotated_ids_reordered_headers_and_immediate_ack() {
     let (sc, stats) = fixtures::scenario_http3_parallel(BASE_WALL_NS, "parallel-h3");
     assert_eq!(stats["fallback_partial_headers"], 1);
     assert_eq!(stats["handshakes"], 8);
@@ -251,6 +251,7 @@ fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
         assert_eq!(span.trace_id, "77777777777777777777777777777777");
         assert_eq!(span.parent_span_id.as_deref(), Some("1111111111111111"), "lane {id}");
         assert_eq!(span.duration_ns, 8);
+        assert_eq!(span.outcome.as_deref(), Some("response"));
         assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
         assert_eq!(span.attributes["http.response.status_code"], status);
     }

@@ -345,8 +345,8 @@ fn quic_streams<'a>(
     let mut i = 0usize;
     while i < b.len() {
         let ftype = b[i];
-        // PADDING, PING and HANDSHAKE_DONE may precede the stream.
-        if matches!(ftype, 0x00 | 0x01 | 0x1e) {
+        // PADDING, PING, HANDSHAKE_DONE and Quinn IMMEDIATE_ACK have no body.
+        if matches!(ftype, 0x00 | 0x01 | 0x1e | 0x1f) {
             i += 1;
             continue;
         }
@@ -1792,6 +1792,39 @@ mod tests {
     }
 
     #[test]
+    fn immediate_ack_before_stream_preserves_final_headers() {
+        let reply = [0x1f, 0x0b, 0, 5, 1, 3, 0, 0, 0xdc];
+        for end in 0..reply.len() {
+            assert!(quic_streams(&reply[..end], |_| {}, |_, _| {}).is_empty());
+        }
+        assert_eq!(quic_streams(&reply, |_| {}, |_, _| {}), [(0, 0, &reply[4..])]);
+        let mut unknown = reply;
+        unknown[0] = 0x20;
+        let mut truncated = reply;
+        truncated[3] = 6;
+        let mut dec = Http3Decoder::new("client".into(), "reference".into());
+        let mut spans = Vec::new();
+        let mut ids = |n| "1".repeat(2*n);
+        let mut line = Line {
+            dir: 'W', conn: "session:1".into(), ts: 1, wall_ns: 1,
+            payload: quic_stream_h3_headers(0, &[0, 0, 0xd1, 0xd7, 0xc1]), parent_ctx: None,
+        };
+        dec.process(&line, &mut spans, &mut ids);
+        line.dir = 'R';
+        for data in [&reply[..1], &unknown, &truncated] {
+            line.payload = data.to_vec();
+            dec.process(&line, &mut spans, &mut ids);
+            assert!(spans.is_empty());
+            assert_eq!(dec.pending.len(), 1);
+        }
+        line.payload = reply.to_vec();
+        dec.process(&line, &mut spans, &mut ids);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].attributes["http.response.status_code"], 503);
+        assert_eq!(dec.stats.completed, 1);
+    }
+
+    #[test]
     fn control_frames_before_headers_preserve_boundaries() {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         for kind in (0x10..=0x17).chain([0x1a, 0x1b]) {
@@ -1813,7 +1846,7 @@ mod tests {
             let frames = quic_streams(&packet, |_| {}, |_, _| {});
             assert_eq!(frames, [(0, 0, &reply[3..])]);
         }
-        let mut unknown = vec![0x1f];
+        let mut unknown = vec![0x20];
         unknown.extend(reply);
         assert!(quic_streams(&unknown, |_| {}, |_, _| {}).is_empty());
     }
