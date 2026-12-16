@@ -23,6 +23,60 @@ struct Fragment {
     data: Vec<u8>,
 }
 
+// Independent reference path: reconstruct only the test's own messages,
+// then supply the existing request and a status-only completion separately.
+fn verify_status_replay(events: &[Fragment]) {
+    let mut streams = HashMap::new();
+    for event in events {
+        let pair = streams.entry((event.client, event.connection, u64::from(event.stream)))
+            .or_insert_with(|| [Vec::new(), Vec::new()]);
+        let response = event.client == (event.dir == 'R');
+        pair[usize::from(response)].push(event);
+    }
+    let mut decoder = agent_runner::stream::LiveDecoder::new_auto(
+        "reference".into(), "preload_rustls_trampoline".into(), false);
+    let mut spans = Vec::new();
+    let mut completions = Vec::new();
+    for ((client, _, stream), parts) in streams {
+        let [request, reply] = parts.map(|mut chunks| {
+            chunks.sort_by_key(|e| e.offset);
+            let mut bytes = vec![];
+            for chunk in chunks {
+                assert_eq!(bytes.len() as u64, chunk.offset);
+                bytes.extend_from_slice(&chunk.data);
+            }
+            bytes
+        });
+        let code: u16 = match reply.as_slice() {
+            [1, 3, 0, 0, 0xd9] => 200,
+            [1, 3, 0, 0, 0xda] => 304,
+            [1, 3, 0, 0, 0xdb] => 404,
+            [1, 3, 0, 0, 0xdc] => 503,
+            _ => panic!("missing final status"),
+        };
+        let mut status = b"QHS1".to_vec();
+        status.extend(stream.to_be_bytes());
+        status.extend(code.to_be_bytes());
+        status.extend_from_slice(&request[request.len()-55..]);
+        let mut payload = vec![0x08, 0]; // STREAM 0, length implicit
+        payload.extend(request);
+        decoder.push_parsed_into(Line {
+            dir: if client { 'W' } else { 'R' }, conn: format!("0x1{}", completions.len()),
+            payload, ts: 1, wall_ns: 1, parent_ctx: None,
+        }, &mut spans);
+        completions.push(Line {
+            dir: if client { 'R' } else { 'W' }, conn: "0x8".into(),
+            payload: status, ts: 2, wall_ns: 2, parent_ctx: None,
+        });
+    }
+    for event in completions.into_iter().rev() {
+        decoder.push_parsed_into(event, &mut spans);
+    }
+    spans.extend(decoder.finish());
+    assert_eq!(decoder.http3_stats().unwrap()["quinn_statuses"], 8);
+    verify_spans(&spans);
+}
+
 fn verify_replay(events: &[Fragment]) {
     let mut dec = Http3Decoder::new("quinn-reference".into(), "reference".into());
     let mut connections = HashMap::new();
@@ -54,6 +108,10 @@ fn verify_replay(events: &[Fragment]) {
         );
     }
     assert_eq!(connections.len(), 8);
+    verify_spans(&spans);
+}
+
+fn verify_spans(spans: &[agent_runner::stream::SpanRecord]) {
     assert_eq!(spans.len(), 8);
     for (lane, status) in [200, 404, 503, 304].into_iter().enumerate() {
         let tid = format!("{:032x}", lane + 1);
@@ -240,6 +298,7 @@ async fn exchange(aes: bool) {
     }
     assert_eq!(completions.len(), 8);
     assert!(pending.lock().unwrap().is_empty());
+    verify_status_replay(&events.lock().unwrap());
     verify_replay(&events.lock().unwrap());
     println!("QUINN_REFERENCE_REPLAY_OK aes={aes} traces=4 spans=8");
 }

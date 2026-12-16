@@ -271,3 +271,22 @@ fn http3_unobserved_responses_preserve_parent_and_do_not_invent_status() {
     }
     assert_scenario(sc);
 }
+
+#[test]
+fn quinn_final_status_follows_w3c_across_four_stream_zero_pairs() {
+    let sc = fixtures::scenario_quinn_status(BASE_WALL_NS, "quinn-status");
+    for (id, status) in [(1, 200), (2, 404), (3, 503), (4, 304)] {
+        let path = format!("/async/{id}");
+        let pair: Vec<_> = sc.spans.iter()
+            .filter(|s| s.attributes["url.path"] == path).collect();
+        assert_eq!(pair.len(), 2);
+        let client = pair.iter().find(|s| s.kind == "CLIENT").unwrap();
+        let server = pair.iter().find(|s| s.kind == "SERVER").unwrap();
+        assert_eq!(server.parent_span_id.as_ref(), Some(&client.span_id));
+        for s in pair {
+            assert_eq!(s.attributes["http.response.status_code"], status);
+            assert!(s.duration_ns > 0);
+        }
+    }
+    assert_scenario(sc);
+}

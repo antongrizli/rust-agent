@@ -559,6 +559,7 @@ struct Http3Stats {
     routed_qpack_failed: u64,
     requests: u64,
     responses: u64,
+    quinn_statuses: u64,
     ambiguous_responses: u64,
     guarded_responses: u64,
     unmatched_responses: u64,
@@ -619,6 +620,7 @@ impl Http3Decoder {
             "incomplete_prefixes": self.prefixes.partial.len(),
             "requests": s.requests,
             "responses": s.responses,
+            "quinn_statuses": s.quinn_statuses,
             "ambiguous_responses": s.ambiguous_responses,
             "guarded_responses": s.guarded_responses,
             "unmatched_responses": s.unmatched_responses,
@@ -671,6 +673,34 @@ impl Http3Decoder {
         }
     }
 
+    // QHS1 carries only the stream, final status and request traceparent.
+    // Never use the single-outstanding-stream heuristic for this source.
+    fn quinn_status(&mut self, l: &Line, out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String) {
+        let b = &l.payload;
+        if !self.source.ends_with("rustls_trampoline") || !matches!(l.dir, 'W' | 'R')
+            || b.len() != 69 || !b.starts_with(b"QHS1")
+        {
+            return;
+        }
+        let stream = u64::from_be_bytes(b[4..12].try_into().unwrap());
+        let code = u16::from_be_bytes([b[12], b[13]]);
+        if stream >= 1 << 62 || stream % 4 != 0 || !(200..=599).contains(&code) {
+            return;
+        }
+        let Some((trace, span, _)) = std::str::from_utf8(&b[14..]).ok().and_then(parse_traceparent) else {
+            return;
+        };
+        let key = (format!("0x-w3c-{trace}-{span}"), l.dir == 'W', stream);
+        self.stats.responses += 1;
+        if !self.pending.get(&key).is_some_and(|p| p.ts <= l.ts) {
+            self.stats.unmatched_responses += 1;
+            return;
+        }
+        let pending = self.remove_pending(&key).unwrap();
+        self.stats.quinn_statuses += 1;
+        self.emit(pending, Some(code), None, l.ts, out, next_id);
+    }
+
     pub fn process(
         &mut self,
         l: &Line,
@@ -679,6 +709,9 @@ impl Http3Decoder {
     ) {
         if !self.fallback_age.is_empty() {
             self.expire_fallback(l.ts, out, next_id);
+        }
+        if l.conn == "0x8" {
+            return self.quinn_status(l, out, next_id);
         }
         let reverse = if l.dir == 'R' { 'W' } else { 'R' };
         let mut connection = None;
@@ -1282,6 +1315,45 @@ mod tests {
         dec.process(&reply, &mut out, &mut ids);
         assert_eq!(dec.stats.unmatched_responses, 1);
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn quinn_status_requires_exact_identity_and_an_active_request() {
+        let tp = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+        let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+        let mut out = vec![];
+        let mut ids = |n| "2".repeat(2*n);
+        let mut headers = vec![0, 0, 0xd1, 0xd7];
+        qpack_lit_name_ref(&mut headers, 1, "/one?token=TEST_SECRET");
+        qpack_lit(&mut headers, "traceparent", tp);
+        let req = Line { dir: 'R', conn: "0x100".into(), payload: quic_stream_h3_headers(0, &headers),
+            wall_ns: 10, ts: 5, parent_ctx: None };
+        dec.process(&req, &mut out, &mut ids);
+        let mut event = Line { dir: 'W', conn: "0x8".into(), payload: b"QHS1".to_vec(),
+            wall_ns: 20, ts: 15, parent_ctx: None };
+        event.payload.extend(0u64.to_be_bytes());
+        event.payload.extend(503u16.to_be_bytes());
+        event.payload.extend(tp.bytes());
+        for len in 0..event.payload.len() {
+            let mut bad = event.clone();
+            bad.payload.truncate(len);
+            dec.process(&bad, &mut out, &mut ids);
+        }
+        for (i, b) in [(0, 0), (11, 4), (11, 2), (12, 3), (17, b'2'), (50, b'b')] {
+            let mut bad = event.clone();
+            bad.payload[i] = b;
+            dec.process(&bad, &mut out, &mut ids);
+        }
+        for bad in [Line { dir: 'R', ..event.clone() }, Line { ts: 4, ..event.clone() }] {
+            dec.process(&bad, &mut out, &mut ids);
+        }
+        assert!(out.is_empty());
+        dec.process(&event, &mut out, &mut ids);
+        dec.process(&event, &mut out, &mut ids);
+        dec.drain(Some("SIGABRT"), 20, &mut out, &mut ids);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].attributes["http.response.status_code"], 503);
+        assert!(!serde_json::to_string(&out).unwrap().contains("TEST_SECRET"));
     }
 
     #[test]

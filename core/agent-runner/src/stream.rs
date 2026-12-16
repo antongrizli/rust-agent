@@ -3,7 +3,7 @@
 use crate::decoders::tokio_events::{self, TokioCorrelator};
 use crate::{amqp, cql, dns, http1, http2, http3, kafka, memcached, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
 use serde_json::json;
-use span_export::SpanRecord;
+pub use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -940,8 +940,12 @@ impl LiveDecoder {
     pub fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
         // QUIC packets carry directional CIDs and must be applied in
         // capture order, before a subsequent packet uses a newly issued ID.
-        if line.conn == "0x7" {
+        if matches!(line.conn.as_str(), "0x7" | "0x8") {
             if self.http3_enabled {
+                if line.conn == "0x8" {
+                    // A server-side request may still be in the read deduplication queue.
+                    self.flush_pending_reads(out);
+                }
                 self.last_ts = self.last_ts.max(line.ts);
                 self.h3.process(&line, out, &mut |n| gen_id(&mut self.rnd_seq, n));
             }

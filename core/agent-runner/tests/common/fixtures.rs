@@ -1355,6 +1355,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_http2_grpc(base_wall_ns, service),
         scenario_http3(base_wall_ns, service),
         scenario_http3_parallel(base_wall_ns, service).0,
+        scenario_quinn_status(base_wall_ns, service),
         scenario_kafka(base_wall_ns, service),
         scenario_nats_amqp(base_wall_ns, service),
         scenario_databases_and_caches(base_wall_ns, service),
@@ -1493,6 +1494,48 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
         allowed_roots: vec!["SERVER"],
         expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 4])],
     }, dec.http3_stats().unwrap())
+}
+
+pub fn scenario_quinn_status(base: u128, service: &str) -> SensorScenario {
+    let mut spans = vec![];
+    let tid = "ecd947cf878a41348bc1faef26c48835";
+    let root = Some((tid.into(), "1111111111111111".into(), 1));
+    for server in [false, true] {
+        let mut dec = LiveDecoder::new_auto(service.into(), "preload_rustls_trampoline".into(), false);
+        if !server {
+            dec.push_parsed_into(line('R', 1, base, "fd:55",
+                b"GET /parent HTTP/1.1\r\n\r\n".to_vec(), root.clone()), &mut spans);
+        }
+        for id in 1..=4 {
+            let mut headers = vec![0, 0, 0xd1, 0xd7];
+            qpack_lit_name_ref(&mut headers, 1, &format!("/async/{id}?token=TEST_SECRET"));
+            qpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
+            dec.push_parsed_into(line(if server { 'R' } else { 'W' }, 10 + id, base,
+                &format!("0x1{id}"), quic_stream_h3_headers(0, &headers),
+                if server { None } else { root.clone() }), &mut spans);
+        }
+        for (id, status) in [(3, 503u16), (1, 200), (4, 304), (2, 404)] {
+            let mut event = b"QHS1".to_vec();
+            event.extend(0u64.to_be_bytes());
+            event.extend(status.to_be_bytes());
+            event.extend(format!("00-{tid}-{id:016x}-01").bytes());
+            dec.push_parsed_into(line(if server { 'W' } else { 'R' }, 30 + spans.len() as u64,
+                base, "0x8", event, None), &mut spans);
+        }
+        if !server {
+            dec.push_parsed_into(line('W', 60, base, "fd:55",
+                b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);
+        }
+        spans.extend(dec.finish());
+        assert_eq!(dec.http3_stats().unwrap()["completed"], 4);
+    }
+    SensorScenario {
+        name: "quinn_status",
+        spans,
+        allowed_roots: vec!["SERVER"],
+        expected_trees: vec![node("SERVER", "GET",
+            vec![node("CLIENT", "GET", vec![node("SERVER", "GET", vec![])]); 4])],
+    }
 }
 
 pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario {
