@@ -21,7 +21,9 @@ const COVERED_DECODERS: &[&str] = &[
     "kafka_codec",
     "memcached",
     "mongodb",
+    "mqtt",
     "mysql",
+    "tds",
     "nats",
     "postgres",
     "redis",
@@ -82,6 +84,9 @@ fn http1_keep_alive_switches_parent_on_the_same_fd() {
         };
         let server = span(format!("/a/{i}"));
         let client = span(format!("/b/{i}"));
+        for sp in [server, client] {
+            assert_eq!(sp.attributes["http.response.status_code"], if i == 1 { 503 } else { 200 });
+        }
         assert_eq!(client.trace_id, server.trace_id);
         assert_eq!(client.parent_span_id.as_ref(), Some(&server.span_id));
     }
@@ -89,8 +94,22 @@ fn http1_keep_alive_switches_parent_on_the_same_fd() {
 }
 
 #[test]
+fn tonic_loopback_connections_do_not_share_stream_context() {
+    let sc = fixtures::scenario_tonic_loopback(BASE_WALL_NS, "tonic-loopback");
+    assert_eq!(sc.spans.len(), 4);
+    for pair in sc.spans.chunks_exact(2) {
+        assert_eq!(pair[0].parent_span_id.as_ref(), Some(&pair[1].span_id));
+        assert_eq!(pair[0].trace_id, pair[1].trace_id);
+    }
+    assert_scenario(sc);
+}
+
+#[test]
 fn http2_and_grpc_tonic_hierarchy() {
     let sc = fixtures::scenario_http2_grpc(BASE_WALL_NS, "grpc-svc");
+    for span in &sc.spans {
+        assert_eq!(span.attributes.contains_key("rpc.grpc.streaming"), span.kind == "SERVER");
+    }
     assert!(
         sc.spans
             .iter()
@@ -136,20 +155,48 @@ fn kafka_producer_consumer_and_codecs_hierarchy() {
 
 #[test]
 fn nats_and_amqp_messaging_hierarchy() {
-    assert_scenario(fixtures::scenario_nats_amqp(BASE_WALL_NS, "mq-svc"));
+    let sc = fixtures::scenario_nats_amqp(BASE_WALL_NS, "mq-svc");
+    let flags: Vec<_> = sc.spans.iter()
+        .filter_map(|s| s.attributes.get("messaging.rabbitmq.message.redelivered")?.as_bool())
+        .collect();
+    assert_eq!(flags, [false, true]);
+    assert_scenario(sc);
+}
+
+#[test]
+fn shared_cql_out_of_order_hierarchy() {
+    assert_scenario(fixtures::scenario_shared_cql(BASE_WALL_NS, "shared-cql"));
+}
+
+#[test]
+fn libpq_startup_has_a_real_connection_parent() {
+    let sc = fixtures::scenario_libpq_startup(BASE_WALL_NS, "startup");
+    let root = sc.spans.iter().find(|s| s.parent_span_id.is_none()).unwrap();
+    assert_eq!(root.duration_ns, 900);
+    assert_scenario(sc);
 }
 
 #[test]
 fn databases_and_caches_hierarchy() {
-    assert_scenario(fixtures::scenario_databases_and_caches(
-        BASE_WALL_NS,
-        "db-svc",
-    ));
+    let sc = fixtures::scenario_databases_and_caches(BASE_WALL_NS, "db-svc");
+    let ch = sc.spans.iter().find(|s| s.name == "SELECT default").unwrap();
+    assert_eq!(ch.status, "ERROR");
+    assert_eq!(ch.attributes["error.type"], "400");
+    assert!(!ch.attributes["db.query.text"].as_str().unwrap().contains("SECRET_CH"));
+    let busy = sc.spans.iter().find(|s| s.name == "SELECT busy_cache").unwrap();
+    assert_eq!(busy.status, "ERROR");
+    assert_eq!(busy.attributes["error.type"], "SQLITE_BUSY");
+    assert!(!busy.attributes["db.query.text"].as_str().unwrap().contains("SECRET_busy"));
+    assert_scenario(sc);
 }
 
 #[test]
 fn dns_websocket_and_semantic_enrichment_hierarchy() {
     let sc = fixtures::scenario_dns_ws_semantic(BASE_WALL_NS, "ai-svc");
+    let upgrade = sc.spans.iter().find(|s| s.attributes.get("http.response.status_code") == Some(&serde_json::json!(101))).unwrap();
+    for frame in sc.spans.iter().filter(|s| s.name.starts_with("ws ")) {
+        assert_eq!(frame.parent_span_id.as_ref(), Some(&upgrade.span_id));
+    }
     assert!(
         sc.spans
             .iter()
@@ -185,6 +232,8 @@ fn runtime_anomalies_hierarchy() {
 fn crash_draining_preserves_hierarchy() {
     let sc = fixtures::scenario_crash_draining(BASE_WALL_NS, "crash-svc");
     assert!(sc.spans.iter().all(|s| s.status == "ERROR"));
+    let publish = sc.spans.iter().find(|s| s.kind == "PRODUCER").unwrap();
+    assert_eq!(publish.attributes["process.exit.signal"], "SIGSEGV");
     assert_scenario(sc);
 }
 
@@ -309,4 +358,37 @@ fn http3_quinn_final_status_follows_w3c_after_connection_resolution() {
         }
     }
     assert_scenario(sc);
+}
+
+#[test]
+fn jaeger_matrix_has_unique_trace_roots_across_scenarios() {
+    let mut ids = BTreeSet::new();
+    for sc in fixtures::run_all_sensor_scenarios(BASE_WALL_NS, "combined") {
+        for root in sc.spans.iter().filter(|s| s.parent_span_id.is_none()) {
+            assert!(ids.insert(root.trace_id.clone()), "duplicate root {} in {}", root.trace_id, sc.name);
+        }
+    }
+}
+
+#[test]
+fn shared_producers_preserve_each_keep_alive_request() {
+    let sc = fixtures::scenario_shared_producers(BASE_WALL_NS, "broker-reuse");
+    assert_eq!(sc.spans.len(), 16);
+    assert_eq!(sc.spans.iter().filter(|s| s.status == "ERROR").count(), 2);
+    assert_scenario(sc);
+}
+
+#[test]
+fn mqtt_tds_hierarchy() {
+    assert_scenario(fixtures::scenario_mqtt_tds(BASE_WALL_NS, "mqtt-tds"));
+}
+
+#[test]
+fn shared_kafka_reverse_order() {
+    assert_scenario(fixtures::scenario_concurrent_kafka(BASE_WALL_NS, "shared-kafka"));
+}
+
+#[test]
+fn shared_batch_rustls_mqtt5_and_mars() {
+    assert_scenario(fixtures::scenario_multiplexed(BASE_WALL_NS, "multiplexed"));
 }

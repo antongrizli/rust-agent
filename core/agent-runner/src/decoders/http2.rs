@@ -394,7 +394,8 @@ pub(crate) fn extract_data_frames(mut b: &[u8]) -> Vec<H2DataFrame> {
         if kind > 9 || 9 + len > b.len() {
             break;
         }
-        if kind == 0 && stream > 0 {
+        // Tonic may terminate a unary request with an empty END_STREAM frame.
+        if kind == 0 && stream > 0 && len > 0 {
             frames.push(H2DataFrame { stream, end_stream: (flags & 0x01) != 0 });
         }
         b = &b[9 + len..];
@@ -589,6 +590,7 @@ mod tests {
         buf.extend(h2_frame(0, 0, 1, b"\x00\x00\x00\x00\x02hi"));
         buf.extend(h2_frame(0, 1, 1, b"\x00\x00\x00\x00\x03bye"));
         buf.extend(h2_frame(0, 0, 3, b"other"));
+        buf.extend(h2_frame(0, 1, 3, b""));
         let frames = extract_data_frames(&buf);
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].stream, 1);

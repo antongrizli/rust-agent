@@ -1,4 +1,4 @@
-"""Verify zero-code JSONL spans & inside-process Tokio correlation across all 5 runtime matrix apps."""
+"""Verify zero-code JSONL spans & inside-process Tokio correlation across all runtime matrix apps."""
 import json
 import sys
 
@@ -22,6 +22,19 @@ def assert_http(spans, path):
     assert len(tid) == 32 and tid != "0" * 32, tid
     assert srv[0]["trace_id"] == tid and srv[0].get("parent_span_id") == cli[0]["span_id"], (srv[0], cli[0])
     return srv[0], cli[0]
+
+
+def assert_ureq(spans):
+    assert len(spans) == 4, spans
+    traces = set()
+    for status in (200, 503):
+        server, client = assert_http(spans, f"/ureq/{status}")
+        assert not client.get("parent_span_id"), client
+        assert server["span_id"] != client["span_id"], spans
+        for span in (server, client):
+            assert span["attributes"]["http.response.status_code"] == status, span
+        traces.add(client["trace_id"])
+    assert len(traces) == 2, traces
 
 
 def assert_messaging(spans, system, dest, trace_id=None, expected_pub_parent=None, require_pub_cons_link=False):
@@ -58,7 +71,9 @@ def main():
     app = sys.argv[1]
     spans, meta = load(app)
     tc = meta["sensors"].get("tokio_corr")
-    if app == "tokio-modern":
+    if app == "ureq-app":
+        assert_ureq(spans)
+    elif app == "tokio-modern":
         assert tc == "enabled", meta["sensors"]
         srv, cli = assert_http(spans, "/modern/42")
         assert_db(spans, "redis", "GET", expected_trace=cli["trace_id"], expected_parent=srv["span_id"])

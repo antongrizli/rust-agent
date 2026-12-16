@@ -160,12 +160,13 @@ fn cases() -> Vec<Case> {
             "fd:61",
             &["SELECT products", "SELECT orders"][..],
         ),
+        ("clickhouse", "fd:69", &["SELECT default"]),
         ("redis", "fd:62", &["SET", "GET"]),
         ("mysql", "fd:63", &["SELECT accounts"]),
         ("mongodb", "fd:64", &["find reviews"]),
-        ("cql", "fd:65", &["SELECT metrics"]),
+        ("cql", "fd:65", &["SELECT metrics", "SELECT system.local"]),
         ("memcached", "fd:66", &["MEMCACHED GET"]),
-        ("sqlite", "0x4", &["SELECT local_cache"]),
+        ("sqlite", "0x4", &["SELECT local_cache", "SELECT busy_cache"]),
     ] {
         cases.push(full[6].subset(name, children, |l| l.conn == fd));
     }
@@ -176,11 +177,8 @@ fn cases() -> Vec<Case> {
             &["DNS api.openai.com", "DNS missing.invalid"][..],
         ),
         ("genai", "fd:71", &["chat gpt-4o"]),
-        (
-            "websocket",
-            "fd:72",
-            &["GET", "ws send /ws/stream", "ws receive /ws/stream"],
-        ),
+        // The upgrade subtree includes both message spans.
+        ("websocket", "fd:72", &["GET"]),
         ("s3", "fd:73", &["S3.PutObject"]),
         ("pubsub", "fd:74", &["PubSub.publish"]),
         ("azure", "fd:75", &["AzureBlob.PUT"]),
@@ -283,7 +281,7 @@ fn isolated_and_combined() {
         let n = c.check();
         assert!(n > 0);
         if c.name == "all" {
-            assert_eq!(n, 59);
+            assert_eq!(n, 65);
         }
     }
 }

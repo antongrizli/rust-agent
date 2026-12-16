@@ -13,6 +13,7 @@ const MAX_PENDING: usize = 4096;
 
 struct PendingAmqp {
     is_producer: bool,
+    redelivered: bool,
     exchange: String,
     routing_key: String,
     wall_ns: u128,
@@ -96,7 +97,7 @@ impl AmqpDecoder {
                 i += 2;
                 let Some(exchange) = read_shortstr(frame, &mut i) else { return };
                 let Some(routing_key) = read_shortstr(frame, &mut i) else { return };
-                Some((true, exchange, routing_key))
+                Some((true, false, exchange, routing_key))
             }
             // Basic.Deliver: consumer_tag(shortstr) + delivery_tag(8) + redelivered(1) + exchange + routing_key
             ('R', 60) => {
@@ -104,24 +105,26 @@ impl AmqpDecoder {
                 if i + 9 > frame.len() {
                     return;
                 }
+                let redelivered = frame[i + 8] & 1 != 0;
                 i += 9;
                 let Some(exchange) = read_shortstr(frame, &mut i) else { return };
                 let Some(routing_key) = read_shortstr(frame, &mut i) else { return };
-                Some((false, exchange, routing_key))
+                Some((false, redelivered, exchange, routing_key))
             }
             // Basic.Get-Ok: delivery_tag(8) + redelivered(1) + exchange + routing_key + message_count(4)
             ('R', 71) => {
                 if i + 9 > frame.len() {
                     return;
                 }
+                let redelivered = frame[i + 8] & 1 != 0;
                 i += 9;
                 let Some(exchange) = read_shortstr(frame, &mut i) else { return };
                 let Some(routing_key) = read_shortstr(frame, &mut i) else { return };
-                Some((false, exchange, routing_key))
+                Some((false, redelivered, exchange, routing_key))
             }
             _ => None,
         };
-        if let Some((is_producer, exchange, routing_key)) = parsed {
+        if let Some((is_producer, redelivered, exchange, routing_key)) = parsed {
             if self.pending.len() >= MAX_PENDING {
                 self.pending.clear();
             }
@@ -129,6 +132,7 @@ impl AmqpDecoder {
                 (l.conn.clone(), channel, l.dir),
                 PendingAmqp {
                     is_producer,
+                    redelivered,
                     exchange,
                     routing_key,
                     wall_ns: l.wall_ns,
@@ -182,6 +186,9 @@ impl AmqpDecoder {
         let op = if p.is_producer { "publish" } else { "receive" };
 
         let mut attributes = BTreeMap::new();
+        if !p.is_producer {
+            attributes.insert("messaging.rabbitmq.message.redelivered".into(), json!(p.redelivered));
+        }
         attributes.insert("messaging.system".into(), json!("rabbitmq"));
         attributes.insert("messaging.destination.name".into(), json!(destination));
         attributes.insert("messaging.operation.type".into(), json!(op));
@@ -371,7 +378,7 @@ mod tests {
         m_del.extend_from_slice(&60u16.to_be_bytes());
         m_del.extend(shortstr("ctag-1"));
         m_del.extend_from_slice(&1u64.to_be_bytes());
-        m_del.push(0); // redelivered
+        m_del.push(1); // redelivered
         m_del.extend(shortstr("orders.ex"));
         m_del.extend(shortstr("orders.created"));
         let mut wire_del = amqp_frame(1, 1, &m_del);
@@ -400,6 +407,7 @@ mod tests {
         assert_eq!(p.attributes["messaging.message.body.size"], secret.len());
 
         assert_eq!(c.kind, "CONSUMER");
+        assert_eq!(c.attributes["messaging.rabbitmq.message.redelivered"], true);
         assert_eq!(c.name, "orders.ex receive");
         assert_eq!(c.trace_id, tid);
         assert_eq!(c.parent_span_id.as_deref(), Some(pub_sid));

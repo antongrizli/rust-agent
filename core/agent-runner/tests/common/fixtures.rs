@@ -196,6 +196,44 @@ fn kafka_produce_res_v3(corr_id: i32, topic: &str, error_code: i16) -> Vec<u8> {
     kafka_frame(&b)
 }
 
+fn kafka_flexible_header(api: i16, version: i16, corr: i32) -> Vec<u8> {
+    let mut req = api.to_be_bytes().to_vec();
+    req.extend(version.to_be_bytes());
+    req.extend(corr.to_be_bytes());
+    req.extend([0, 0, 0]); // empty client id, no tagged fields
+    req
+}
+
+fn kafka_metadata_v12(topic: &str, uuid: [u8; 16]) -> Vec<u8> {
+    let mut res = 6i32.to_be_bytes().to_vec();
+    res.extend([0; 5]); // header tags and throttle
+    res.extend([1, 0]); // empty broker array and null cluster id
+    res.extend([0; 4]); // controller
+    res.extend([2, 0, 0, (topic.len() + 1) as u8]);
+    res.extend(topic.as_bytes());
+    res.extend(uuid);
+    res.extend([0, 1]); // external topic, no partitions
+    res.extend([0; 6]); // authorized operations, topic tags and response tags
+    kafka_frame(&res)
+}
+
+fn kafka_fetch_v16(uuid: [u8; 16], batch: &[u8]) -> Vec<u8> {
+    let mut res = 8i32.to_be_bytes().to_vec();
+    res.extend([0; 11]); // header tags, throttle, error and session
+    res.push(2);
+    res.extend(uuid);
+    res.push(2);
+    res.extend([0; 30]); // partition, error, watermark, stable and start offsets
+    res.push(1); // no aborted transactions
+    res.extend((-1i32).to_be_bytes());
+    let n = batch.len() + 1;
+    assert!((128..16384).contains(&n));
+    res.extend([(n as u8) | 128, (n >> 7) as u8]);
+    res.extend(batch);
+    res.extend([0; 3]); // partition, topic and response tags
+    kafka_frame(&res)
+}
+
 fn kafka_fetch_req_v4(corr_id: i32, client_id: &str) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&1i16.to_be_bytes()); // api_key = Fetch
@@ -495,13 +533,13 @@ pub fn scenario_http1_pool(base_wall_ns: u128, service: &str) -> SensorScenario 
                 'R',
                 base + 20000,
                 "fd:71",
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+                if i == 1 { "HTTP/1.1 503".into() } else { "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into() },
             ),
             (
                 'W',
                 base + 30000,
                 "fd:70",
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+                if i == 1 { "HTTP/1.1 503".into() } else { "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into() },
             ),
         ] {
             dec.push_parsed_into(
@@ -549,6 +587,49 @@ pub fn grpc_correlator() -> Arc<Mutex<TokioCorrelator>> {
     corr
 }
 
+pub fn scenario_tonic_loopback(base_wall_ns: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    let mut headers = vec![0x83];
+    hpack_lit(&mut headers, ":path", "/grpc.health.v1.Health/Check");
+    hpack_lit(&mut headers, "content-type", "application/grpc");
+    let mut response = vec![0x88];
+    hpack_lit(&mut response, "grpc-status", "0");
+    // Two simultaneous connections reuse the same stream number and path.
+    for i in [1, 2] {
+        let fd = format!("fd:{}", 100 + i);
+        let peer = format!("PEER 127.0.0.1 9000 127.0.0.1 800{i}");
+        let mut req = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        req.extend(h2_frame(1, 5, 1, &headers));
+        for (ts, payload) in [(100, peer.into_bytes()), (200, req)] {
+            spans.extend(dec.push_parsed_line(line('W', ts, base_wall_ns, &fd, payload, None)));
+        }
+    }
+    for i in [2, 1] {
+        let fd = format!("fd:{}", 200 + i);
+        let client = format!("fd:{}", 100 + i);
+        let peer = format!("PEER 127.0.0.1 800{i} 127.0.0.1 9000");
+        let mut req = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        req.extend(h2_frame(1, 5, 1, &headers));
+        for (dir, ts, key, payload) in [
+            ('W', 300, &fd, peer.into_bytes()),
+            ('R', 400, &fd, req),
+            ('W', 500, &fd, h2_frame(1, 5, 1, &response)),
+            ('R', 600, &client, h2_frame(1, 5, 1, &response)),
+        ] {
+            spans.extend(dec.push_parsed_line(line(dir, ts, base_wall_ns, key, payload, None)));
+        }
+    }
+    spans.extend(dec.finish());
+    let name = "grpc.health.v1.Health/Check";
+    SensorScenario {
+        name: "tonic_loopback",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", name, vec![node("SERVER", name, vec![])]); 2],
+        spans,
+    }
+}
+
 pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario {
     let corr = grpc_correlator();
     let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false)
@@ -571,7 +652,8 @@ pub fn scenario_http2_grpc(base_wall_ns: u128, service: &str) -> SensorScenario 
     hpack_lit(&mut cli_req_h, "content-type", "application/grpc");
     let mut cli_out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     cli_out.extend_from_slice(&h2_frame(1, 0x04, 1, &cli_req_h));
-    cli_out.extend_from_slice(&h2_frame(0, 0x01, 1, &[0, 0, 0, 0, 1, 42]));
+    cli_out.extend_from_slice(&h2_frame(0, 0x00, 1, &[0, 0, 0, 0, 1, 42]));
+    cli_out.extend_from_slice(&h2_frame(0, 0x01, 1, &[]));
     spans.extend(dec.push_parsed_line(line('W', 20_000, base_wall_ns, "fd:21", cli_out, None)));
 
     let mut cli_res_h = vec![0x88]; // :status 200
@@ -713,22 +795,20 @@ pub fn scenario_kafka(base_wall_ns: u128, service: &str) -> SensorScenario {
         None,
     )));
 
-    spans.extend(dec.push_parsed_line(line(
-        'W',
-        30_000,
-        base_wall_ns,
-        "fd:42",
-        kafka_fetch_req_v4(8, "orders-cons"),
-        None,
-    )));
-    spans.extend(dec.push_parsed_line(line(
-        'R',
-        35_000,
-        base_wall_ns,
-        "fd:42",
-        kafka_fetch_res_v4(8, "orders.events", &batch),
-        srv_ctx.clone(),
-    )));
+    // Current librdkafka uses metadata v12 and identifies Fetch v16 topics by UUID.
+    let uuid = [0x42; 16];
+    spans.extend(dec.push_parsed_line(line('W', 26_000, base_wall_ns, "fd:41",
+        kafka_frame(&kafka_flexible_header(3, 12, 6)), None)));
+    spans.extend(dec.push_parsed_line(line('R', 27_000, base_wall_ns, "fd:41",
+        kafka_metadata_v12("orders.events", uuid), None)));
+    spans.extend(dec.push_parsed_line(line('W', 30_000, base_wall_ns, "fd:42",
+        kafka_frame(&kafka_flexible_header(1, 16, 8)), None)));
+    let fetch = kafka_fetch_v16(uuid, &batch);
+    for chunk in [&fetch[..8], &fetch[8..]] {
+        spans.extend(dec.push_parsed_line(line(
+            'R', 35_000, base_wall_ns, "fd:42", chunk.to_vec(), srv_ctx.clone(),
+        )));
+    }
 
     // Each fetch must recover the producer context from the encoded record alone.
     let records = &batch[61..];
@@ -852,11 +932,13 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
         25_000,
         base_wall_ns,
         "fd:52",
-        hmsg.into_bytes(),
+        hmsg.as_bytes().to_vec(),
         srv_ctx.clone(),
     )));
 
-    // AMQP Basic.Publish -> Basic.Deliver
+    spans.extend(dec.push_parsed_line(line('R', 26_000, base_wall_ns, "fd:52", hmsg.into_bytes(), None)));
+
+    // AMQP Basic.Publish -> Basic.Deliver followed by redelivery
     let amqp_tp = format!("00-{tid}-{amqp_pub_sid}-01");
     let mut m_pub = Vec::new();
     m_pub.extend_from_slice(&60u16.to_be_bytes());
@@ -874,6 +956,7 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
     m_del.extend_from_slice(&60u16.to_be_bytes());
     m_del.extend(amqp_shortstr("ctag"));
     m_del.extend_from_slice(&1u64.to_be_bytes());
+    let redelivery = m_del.len();
     m_del.push(0);
     m_del.extend(amqp_shortstr("jobs.ex"));
     m_del.extend(amqp_shortstr("jobs.run"));
@@ -882,7 +965,9 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
     del_wire.extend(amqp_frame(3, 1, b"data"));
 
     spans.extend(dec.push_parsed_line(line('W', 30_000, base_wall_ns, "fd:53", pub_wire, srv_ctx.clone())));
-    spans.extend(dec.push_parsed_line(line('R', 35_000, base_wall_ns, "fd:54", del_wire, srv_ctx.clone())));
+    spans.extend(dec.push_parsed_line(line('R', 35_000, base_wall_ns, "fd:54", del_wire.clone(), srv_ctx.clone())));
+    del_wire[7 + redelivery] = 1;
+    spans.extend(dec.push_parsed_line(line('R', 36_000, base_wall_ns, "fd:54", del_wire, None)));
 
     spans.extend(dec.push_parsed_line(line(
         'W',
@@ -904,15 +989,38 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
                 node(
                     "PRODUCER",
                     "alerts.new publish",
-                    vec![node("CONSUMER", "alerts.new receive", vec![])],
+                    vec![node("CONSUMER", "alerts.new receive", vec![]); 2],
                 ),
                 node(
                     "PRODUCER",
                     "jobs.ex publish",
-                    vec![node("CONSUMER", "jobs.ex receive", vec![])],
+                    vec![node("CONSUMER", "jobs.ex receive", vec![]); 2],
                 ),
             ],
         )],
+        spans,
+    }
+}
+
+pub fn scenario_libpq_startup(base_wall_ns: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    for (ts, dir, payload) in [
+        (1000, 'W', b"PGOPEN 900".to_vec()),
+        (1100, 'W', pg_msg(b'Q', b"SET TIME ZONE 'UTC'\0")),
+        (1200, 'R', pg_msg(b'C', b"SET\0")),
+        (1300, 'W', pg_msg(b'Q', b"SET CLIENT_ENCODING TO 'UTF8'\0")),
+        (1400, 'R', pg_msg(b'C', b"SET\0")),
+    ] {
+        spans.extend(dec.push_parsed_line(line(dir, ts, base_wall_ns, "fd:99", payload, None)));
+    }
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "libpq_startup",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "postgresql.connect", vec![
+            node("CLIENT", "SET", vec![]), node("CLIENT", "SET", vec![]),
+        ])],
         spans,
     }
 }
@@ -931,6 +1039,16 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
         "fd:60",
         b"GET /catalog HTTP/1.1\r\nHost: api.local\r\n\r\n".to_vec(),
         srv_ctx.clone(),
+    )));
+
+    spans.extend(dec.push_parsed_line(line(
+        'W', 11_000, base_wall_ns, "fd:69",
+        b"GET /?database=default&query=SELECT%20%27SECRET_CH%27 HTTP/1.1\r\nHost: db\r\nX-ClickHouse-User: default\r\n\r\n".to_vec(),
+        srv_ctx.clone(),
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'R', 12_000, base_wall_ns, "fd:69",
+        b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), None,
     )));
 
     // 1. PostgreSQL Simple Query
@@ -1026,8 +1144,11 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
     spans.extend(dec.push_parsed_line(line('R', 30_000, base_wall_ns, "fd:64", mg_rep, None)));
 
     // 5. CQL/Scylla QUERY
-    let cql_req = cql_frame(0x04, 1, 0x07, &cql_long_str("SELECT * FROM metrics"));
-    let cql_res = cql_frame(0x84, 1, 0x08, &1u32.to_be_bytes()); // Void result
+    let mut cql_req = cql_frame(0x04, 1, 0x07, &cql_long_str("SELECT * FROM metrics"));
+    cql_req.extend(cql_frame(0x04, 2, 0x07, &cql_long_str("SELECT * FROM system.local")));
+    // Compact Rows frames arrive together, in reverse stream order.
+    let mut cql_res = cql_frame(0x84, 2, 0x08, &2u32.to_be_bytes());
+    cql_res.extend(cql_frame(0x84, 1, 0x08, &2u32.to_be_bytes()));
     spans.extend(dec.push_parsed_line(line(
         'W',
         32_000,
@@ -1063,6 +1184,14 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
         base_wall_ns,
         "0x4",
         b"SQLI 15000 101 SELECT * FROM local_cache WHERE k = 'a'".to_vec(),
+        srv_ctx.clone(),
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'W',
+        42_000,
+        base_wall_ns,
+        "0x4",
+        b"SQLI 500 5 SELECT * FROM busy_cache WHERE k = 'SECRET_busy'".to_vec(),
         srv_ctx,
     )));
 
@@ -1083,6 +1212,7 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
             "SERVER",
             "GET",
             vec![
+                node("CLIENT", "SELECT default", vec![]),
                 node("CLIENT", "SELECT products", vec![]),
                 node("CLIENT", "SELECT orders", vec![]),
                 node("CLIENT", "SET", vec![]),
@@ -1090,8 +1220,10 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
                 node("CLIENT", "SELECT accounts", vec![]),
                 node("CLIENT", "find reviews", vec![]),
                 node("CLIENT", "SELECT metrics", vec![]),
+                node("CLIENT", "SELECT system.local", vec![]),
                 node("CLIENT", "MEMCACHED GET", vec![]),
                 node("CLIENT", "SELECT local_cache", vec![]),
+                node("CLIENT", "SELECT busy_cache", vec![]),
             ],
         )],
         spans,
@@ -1165,7 +1297,7 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
         base_wall_ns,
         "fd:72",
         ws_frame(0x1, Some([1, 2, 3, 4]), b"hi"),
-        srv_ctx.clone(),
+        None,
     )));
     spans.extend(dec.push_parsed_line(line(
         'R',
@@ -1173,7 +1305,7 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
         base_wall_ns,
         "fd:72",
         ws_frame(1, None, b"reply"),
-        srv_ctx.clone(),
+        None,
     )));
     spans.extend(dec.push_parsed_line(line(
         'W',
@@ -1214,9 +1346,10 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
             vec![
                 node("CLIENT", "DNS api.openai.com", vec![]),
                 node("CLIENT", "chat gpt-4o", vec![]),
-                node("CLIENT", "GET", vec![]),
-                node("PRODUCER", "ws send /ws/stream", vec![]),
-                node("CONSUMER", "ws receive /ws/stream", vec![]),
+                node("CLIENT", "GET", vec![
+                    node("PRODUCER", "ws send /ws/stream", vec![]),
+                    node("CONSUMER", "ws receive /ws/stream", vec![]),
+                ]),
                 node("CLIENT", "DNS missing.invalid", vec![]),
                 node("CLIENT", "S3.PutObject", vec![]),
                 node("PRODUCER", "PubSub.publish", vec![]),
@@ -1332,8 +1465,14 @@ pub fn scenario_crash_draining(base_wall_ns: u128, service: &str) -> SensorScena
         base_wall_ns,
         "fd:91",
         pg_msg(b'Q', b"UPDATE orders SET status = 'paid'\0"),
-        srv_ctx,
+        srv_ctx.clone(),
     )));
+    let batch = kafka_record_batch_v2(b"key", b"TEST_SECRET", &format!("00-{tid}-8888888888880002-01"));
+    spans.extend(dec.push_parsed_line(line('W', 21_000, base_wall_ns, "fd:92",
+        kafka_produce_req_v3(42, "worker", "jobs", &batch), srv_ctx)));
+    let ack = kafka_produce_res_v3(42, "jobs", 0);
+    spans.extend(dec.push_parsed_line(line('R', 22_000, base_wall_ns, "fd:92",
+        ack[..8].to_vec(), None)));
     spans.extend(dec.drain_in_flight_on_crash("SIGSEGV"));
 
     SensorScenario {
@@ -1342,7 +1481,7 @@ pub fn scenario_crash_draining(base_wall_ns: u128, service: &str) -> SensorScena
         expected_trees: vec![node(
             "SERVER",
             "POST",
-            vec![node("CLIENT", "UPDATE orders", vec![])],
+            vec![node("CLIENT", "UPDATE orders", vec![]), node("PRODUCER", "jobs publish", vec![])],
         )],
         spans,
     }
@@ -1353,6 +1492,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_http1(base_wall_ns, service),
         scenario_http1_pool(base_wall_ns, service),
         scenario_http2_grpc(base_wall_ns, service),
+        scenario_tonic_loopback(base_wall_ns, service),
         scenario_http3(base_wall_ns, service),
         scenario_http3_parallel(base_wall_ns, service).0,
         scenario_http3_request_only(base_wall_ns, service),
@@ -1361,6 +1501,12 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_kafka(base_wall_ns, service),
         scenario_nats_amqp(base_wall_ns, service),
         scenario_databases_and_caches(base_wall_ns, service),
+        scenario_libpq_startup(base_wall_ns, service),
+        scenario_multiplexed(base_wall_ns, service),
+        scenario_concurrent_kafka(base_wall_ns, service),
+        scenario_mqtt_tds(base_wall_ns, service),
+        scenario_shared_cql(base_wall_ns, service),
+        scenario_shared_producers(base_wall_ns, service),
         scenario_dns_ws_semantic(base_wall_ns, service),
         scenario_runtime_anomalies(base_wall_ns, service),
         scenario_crash_draining(base_wall_ns, service),
@@ -1630,5 +1776,347 @@ pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario 
         spans,
         allowed_roots: vec!["SERVER"],
         expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 4])],
+    }
+}
+
+pub fn scenario_shared_cql(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    let mut expected_trees = Vec::new();
+    for (stream, method, table) in [(1, "GET", "alpha"), (2, "POST", "beta")] {
+        let ctx = Some((format!("{:032x}", 1800 + stream), format!("{:016x}", 1800 + stream), 1));
+        spans.extend(dec.push_parsed_line(line('R', 1000, base, &format!("fd:{stream}"),
+            format!("{method} /shared HTTP/1.1\r\nHost: local\r\n\r\n").into_bytes(), ctx.clone())));
+        let query = cql_long_str(&format!("SELECT * FROM {table}"));
+        spans.extend(dec.push_parsed_line(line('W', 2000, base, "fd:90",
+            cql_frame(4, stream, 7, &query), ctx)));
+        expected_trees.push(node("SERVER", method, vec![node("CLIENT", &format!("SELECT {table}"), vec![])]));
+    }
+    for stream in [2, 1] {
+        spans.extend(dec.push_parsed_line(line('R', 3000, base, "fd:90",
+            cql_frame(0x84, stream, 8, &2u32.to_be_bytes()), None)));
+        spans.extend(dec.push_parsed_line(line('W', 4000, base, &format!("fd:{stream}"),
+            b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), None)));
+    }
+    spans.extend(dec.finish());
+    SensorScenario { name: "shared_cql", allowed_roots: vec!["SERVER"], expected_trees, spans }
+}
+
+/// Replay two sequential HTTP requests over the same connections, including
+/// the W3C IDs emitted after the broker transport adds a publication header.
+pub fn scenario_shared_producers(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    let mut expected_trees = Vec::new();
+    for request in 1..=2u64 {
+        let tid = format!("abcd{request:028x}");
+        let client = format!("b001{request:012x}");
+        let server = format!("b002{request:012x}");
+        let owner = Some((tid.clone(), server, 1));
+        let mut ts = 100_000 * request;
+        let mut push = |dir, fd: &str, data: Vec<u8>, ctx| {
+            ts += 1000;
+            spans.extend(dec.push_parsed_line(line(dir, ts, base, fd, data, ctx)));
+        };
+        let req = format!("GET /orders HTTP/1.1\r\nHost: local\r\ntraceparent: 00-{tid}-{client}-01\r\n\r\n");
+        push('W', "fd:201", req.as_bytes().to_vec(), None);
+        push('R', "fd:202", req.into_bytes(), owner.clone());
+        let mut children = Vec::new();
+        for (i, topic) in ["events", "work", "updates"].iter().enumerate() {
+            let tp = format!("00-{tid}-b1{i:02x}{request:012x}-01");
+            let body = "TEST_SECRET_012345";
+            match i {
+                0 => {
+                    let batch = kafka_record_batch_v2(b"", body.as_bytes(), &tp);
+                    push('W', "fd:203", kafka_produce_req_v3(1, "pub", topic, &batch), owner.clone());
+                    push('R', "fd:203", kafka_produce_res_v3(1, topic, 0), None);
+                    push('W', "fd:204", kafka_fetch_req_v4(2, "sub"), None);
+                    push('R', "fd:204", kafka_fetch_res_v4(2, topic, &batch), None);
+                }
+                1 => {
+                    for (dir, method) in [('W', 40), ('R', 60)] {
+                        let mut payload = vec![0, 60, 0, method];
+                        if dir == 'W' {
+                            payload.extend([0, 0]);
+                        } else {
+                            payload.extend([0; 10]);
+                        }
+                        payload.extend(amqp_shortstr(""));
+                        payload.extend(amqp_shortstr(topic));
+                        if dir == 'W' {
+                            payload.push(0);
+                        }
+                        let mut frame = amqp_frame(1, 1, &payload);
+                        frame.extend(amqp_header_frame(1, body.len() as u64, &tp));
+                        frame.extend(amqp_frame(3, 1, body.as_bytes()));
+                        push(dir, "fd:205", frame, if dir == 'W' { owner.clone() } else { None });
+                    }
+                }
+                _ => {
+                    let h = format!("NATS/1.0\r\ntraceparent: {tp}\r\n\r\n");
+                    let tail = format!("{} {}\r\n{h}{body}\r\n", h.len(), h.len() + body.len());
+                    push('W', "fd:206", format!("HPUB {topic} {tail}").into_bytes(), owner.clone());
+                    push('R', "fd:206", format!("HMSG {topic} 1 {tail}").into_bytes(), None);
+                }
+            }
+            children.push(node("PRODUCER", &format!("{topic} publish"),
+                vec![node("CONSUMER", &format!("{topic} receive"), vec![])]));
+        }
+        let status = if request == 1 { "200 OK" } else { "503 Service Unavailable" };
+        let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+        push('W', "fd:202", response.as_bytes().to_vec(), None);
+        push('R', "fd:201", response.into_bytes(), None);
+        expected_trees.push(node("CLIENT", "GET", vec![node("SERVER", "GET", children)]));
+    }
+    spans.extend(dec.finish());
+    SensorScenario { name: "shared_producers", allowed_roots: vec!["CLIENT"], expected_trees, spans }
+}
+
+pub fn scenario_mqtt_tds(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    let mut ts = 0;
+    let mut push = |dir, fd: &str, data: &[u8]| {
+        ts += 1000;
+        let ctx = Some((
+            "acde0000000000000000000000000001".into(),
+            "acde000000000002".into(),
+            1,
+        ));
+        spans.extend(dec.push_parsed_line(line(dir, ts, base, fd, data.to_vec(), ctx)));
+    };
+    push('R', "fd:302", b"GET /run HTTP/1.1\r\nHost: local\r\n\r\n");
+    let mqtt = "0x4d51000000000001";
+    let tds = "0x5444000000000001";
+    push('W', mqtt, b"2\x0a\0\x06ord");
+    push('W', mqtt, b"ers\0\x01");
+    push('R', mqtt, b"0\x08\0\x06orders@\x02\0\x01");
+    push('W', tds, b"\x01\x01\0\x14\0\0\x01\0S\0E\0L\0E\0C\0T\0");
+    push(
+        'R',
+        tds,
+        &[
+            4, 1, 0, 21, 0, 0, 1, 0, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    );
+    push('W', "fd:302", b"HTTP/1.1 204 No Content\r\n\r\n");
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "mqtt_tds",
+        allowed_roots: vec!["SERVER"],
+        spans,
+        expected_trees: vec![node(
+            "SERVER",
+            "GET",
+            vec![
+                node("PRODUCER", "orders publish", vec![]),
+                node("CONSUMER", "orders receive", vec![]),
+                node("CLIENT", "SELECT", vec![]),
+            ],
+        )],
+    }
+}
+
+pub fn scenario_concurrent_kafka(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    let mut expected_trees = Vec::new();
+    let mut ts = 0;
+    let mut push = |dir, fd: &str, data: Vec<u8>, ctx| {
+        ts += 1000;
+        spans.extend(dec.push_parsed_line(line(dir, ts, base, fd, data, ctx)));
+    };
+    let mut inflight = vec![];
+    for (id, method, topic) in [(1, "GET", "alpha"), (2, "POST", "beta")] {
+        let tid = format!("bcde{id:028x}");
+        let ctx = Some((tid.clone(), format!("b001{id:012x}"), 1));
+        let fd = format!("fd:{id}");
+        push(
+            'R',
+            &fd,
+            format!("{method} /orders HTTP/1.1\r\nHost: local\r\n\r\n").into_bytes(),
+            ctx.clone(),
+        );
+        let tp = format!("00-{tid}-b002{id:012x}-01");
+        let batch = kafka_record_batch_v2(b"", b"TEST_SECRET_012345", &tp);
+        push(
+            'W',
+            "fd:310",
+            kafka_produce_req_v3(id, "pub", topic, &batch),
+            ctx,
+        );
+        inflight.push((id, topic, batch, fd));
+        expected_trees.push(node(
+            "SERVER",
+            method,
+            vec![node(
+                "PRODUCER",
+                &format!("{topic} publish"),
+                vec![node("CONSUMER", &format!("{topic} receive"), vec![])],
+            )],
+        ));
+    }
+    for (id, topic, batch, fd) in inflight.into_iter().rev() {
+        push('R', "fd:310", kafka_produce_res_v3(id, topic, 0), None);
+        push('W', "fd:311", kafka_fetch_req_v4(id, "sub"), None);
+        push('R', "fd:311", kafka_fetch_res_v4(id, topic, &batch), None);
+        push('W', &fd, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(), None);
+    }
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "concurrent_kafka",
+        allowed_roots: vec!["SERVER"],
+        spans,
+        expected_trees,
+    }
+}
+pub fn scenario_multiplexed(base: u128, service: &str) -> SensorScenario {
+    fn smp(sid: u8, body: &[u8]) -> Vec<u8> {
+        let mut p = vec![
+            83,
+            8,
+            sid,
+            0,
+            (16 + body.len()) as u8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+        ];
+        p.extend(body);
+        p
+    }
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = vec![];
+    let mut expected_trees = vec![];
+    let mut ts = 0;
+    let mut push = |dir, fd: &str, data: Vec<u8>, ctx| {
+        ts += 1000;
+        spans.extend(dec.push_parsed_line(line(dir, ts, base, fd, data, ctx)));
+    };
+    let mut records = vec![];
+    let mut writes = vec![];
+    let mut reads = vec![];
+    let tds = "0x5444000000000031";
+    for (id, method, topic, op) in [(1, "GET", "alpha", "SELECT"), (2, "POST", "beta", "RPC")] {
+        let tid = format!("cdef{id:028x}");
+        let ctx = Some((tid.clone(), format!("c001{id:012x}"), 1));
+        push(
+            'R',
+            &format!("fd:{id}"),
+            format!("{method} /orders HTTP/1.1\r\nHost: local\r\n\r\n").into_bytes(),
+            ctx.clone(),
+        );
+        let sql = if id == 1 {
+            b"\x01\x01\0\x14\0\0\x01\0S\0E\0L\0E\0C\0T\0".as_slice()
+        } else {
+            b"\x03\x01\0\x08\0\0\x01\0"
+        };
+        push('W', tds, smp(id, sql), ctx.clone());
+        let ksid = format!("c002{id:012x}");
+        push(
+            'W',
+            "0x4b46000000000001",
+            ksid.as_bytes().to_vec(),
+            ctx.clone(),
+        );
+        let mut batch = kafka_record_batch_v2(b"", b"TEST_SECRET", &format!("00-{tid}-{ksid}-01"));
+        if id == 1 {
+            records = batch;
+            records[60] = 2;
+        } else {
+            batch[65] = 2;
+            records.extend_from_slice(&batch[61..]);
+        }
+        let nsid = format!("c003{id:012x}");
+        push(
+            'W',
+            "0x4e41000000000001",
+            nsid.as_bytes().to_vec(),
+            ctx.clone(),
+        );
+        let hdr = format!("NATS/1.0\r\ntraceparent: 00-{tid}-{nsid}-01\r\n\r\n");
+        writes.extend(
+            format!(
+                "HPUB {topic} {} {}\r\n{hdr}TEST_SECRET\r\n",
+                hdr.len(),
+                hdr.len() + 11
+            )
+            .bytes(),
+        );
+        reads.extend(
+            format!(
+                "HMSG {topic} {id} {} {}\r\n{hdr}TEST_SECRET\r\n",
+                hdr.len(),
+                hdr.len() + 11
+            )
+            .bytes(),
+        );
+        let mqtt = format!("0x4d3500000000000{id}");
+        push('W', &mqtt, b"4\x06\0\x01q\0\x01\0".to_vec(), ctx);
+        push('R', &mqtt, b"P\x02\0\x01".to_vec(), None);
+        push('W', &mqtt, b"b\x02\0\x01".to_vec(), None);
+        push('R', &mqtt, b"p\x02\0\x01".to_vec(), None);
+        let pair = |name: &str| {
+            node(
+                "PRODUCER",
+                &format!("{name} publish"),
+                vec![node("CONSUMER", &format!("{name} receive"), vec![])],
+            )
+        };
+        expected_trees.push(node(
+            "SERVER",
+            method,
+            vec![
+                pair("jobs"),
+                pair(topic),
+                node("CLIENT", op, vec![]),
+                node("PRODUCER", "q publish", vec![]),
+            ],
+        ));
+    }
+    push(
+        'W',
+        "fd:410",
+        kafka_produce_req_v3(1, "pub", "jobs", &records),
+        None,
+    );
+    push('R', "fd:410", kafka_produce_res_v3(1, "jobs", 0), None);
+    push('W', "fd:411", kafka_fetch_req_v4(2, "sub"), None);
+    push('R', "fd:411", kafka_fetch_res_v4(2, "jobs", &records), None);
+    push('W', "fd:412", writes, None);
+    push('R', "fd:412", reads, None);
+    for id in [2, 1] {
+        push(
+            'R',
+            tds,
+            smp(
+                id,
+                &[
+                    4, 1, 0, 21, 0, 0, 1, 0, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            None,
+        );
+        push(
+            'W',
+            &format!("fd:{id}"),
+            b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+            None,
+        );
+    }
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "multiplexed",
+        allowed_roots: vec!["SERVER"],
+        spans,
+        expected_trees,
     }
 }

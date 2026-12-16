@@ -180,6 +180,13 @@ impl WebSocketDecoder {
         })
     }
 
+    /// Frames without their own task context belong to this side of the handshake.
+    pub(crate) fn bind_upgrade(&mut self, conn: &str, span: &SpanRecord) {
+        if let Some(session) = self.sessions.get_mut(conn) {
+            session.parent_ctx = Some((span.trace_id.clone(), span.span_id.clone(), span.trace_flags));
+        }
+    }
+
     pub fn process(
         &mut self,
         l: &Line,

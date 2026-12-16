@@ -3,6 +3,7 @@
 #define TOKIO_CORR_UNIT_TEST
 #include <assert.h>
 #include "tokio_corr.c"
+#include "sqlite_dispatch.h"
 
 /* Stub libtls_preload.so C ABI symbols in the same process for unit testing. */
 static int stub_active;
@@ -230,7 +231,37 @@ static void test_pool_parent(void) {
   hooks[0] = (typeof(*hooks)){0};
 }
 
+static void test_sqlite_dispatch(void) {
+  struct task_ctx a = {.valid = 1, .flags = 1, .trace_id = "a", .span_id = "1"};
+  struct task_ctx b = {.valid = 1, .trace_id = "b", .span_id = "2"};
+  struct task_ctx got = {0};
+  assert(sqlite_wait_begin(8));
+  assert(sqlite_wait_begin(16));
+  sqlite_deliver(16, &b);
+  sqlite_deliver(8, &a);
+  assert(sqlite_wait_end(8, &got) && got.trace_id[0] == 'a' && got.flags == 1);
+  assert(!sqlite_wait_end(8, &got));
+  assert(sqlite_wait_end(16, &got) && got.trace_id[0] == 'b');
+  assert(sqlite_wait_begin(8));
+  assert(!sqlite_wait_end(8, &got));
+}
+
 int main(void) {
+  test_sqlite_dispatch();
+#if defined(__aarch64__)
+  /* Direct poll entry from the stripped SQLx/SeaORM runtime matrix. */
+  uint32_t direct[32] = {0xa9bd7bfd, 0xf9000bfc, 0xa9024ff4, 0x910003fd,
+                         0xd11083ff, 0xf94003ff, 0xaa0003f3, 0x9402f1f9,
+                         0x12001c08, 0x7100051f, 0x5400034c, 0x35000448};
+  word pc = (word)direct;
+  assert(poll_shape(pc, pc, pc + sizeof direct) == SHAPE_OUTLINED);
+  assert(poll_shape(pc, pc, pc + 40) == SHAPE_UNKNOWN);
+  direct[10] ^= 1;
+  assert(poll_shape(pc, pc, pc + sizeof direct) == SHAPE_UNKNOWN);
+  direct[10] ^= 1;
+  direct[0] = 0;
+  assert(poll_shape(pc, pc, pc + sizeof direct) == SHAPE_UNKNOWN);
+#endif
   test_task_bucket_hole();
   test_pool_parent();
   test_hint_collision();

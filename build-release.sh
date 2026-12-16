@@ -56,7 +56,7 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
 stage="$PWD/target/dist/rust-agent-linux-$arch"
 rm -rf "$stage"
 mkdir -p "$stage/musl"
-for f in rust-agent-run sensor-probe tower-events libtls_preload.so libtokio_corr.so librust_agent_preload.so static-sensor.bin; do
+for f in rust-agent-run sensor-probe tower-events libtls_preload.so libtokio_corr.so libcql_copy.so librust_agent_preload.so static-sensor.bin; do
     cp "$PWD/target/linux-$arch/$f" "$stage/$f"
 done
 for f in libtls_preload.so libtokio_corr.so; do
@@ -64,7 +64,7 @@ for f in libtls_preload.so libtokio_corr.so; do
 done
 (cd "$stage" && shasum -a 256 \
     rust-agent-run sensor-probe tower-events \
-    libtls_preload.so libtokio_corr.so librust_agent_preload.so static-sensor.bin \
+    libtls_preload.so libtokio_corr.so libcql_copy.so librust_agent_preload.so static-sensor.bin \
     musl/libtls_preload.so musl/libtokio_corr.so > SHA256SUMS)
 COPYFILE_DISABLE=1 tar --format ustar -czf "$PWD/target/dist/rust-agent-linux-$arch.tar.gz" -C "$PWD/target/dist" "rust-agent-linux-$arch"
 echo "==> Packaged target/dist/rust-agent-linux-$arch.tar.gz"

@@ -109,7 +109,15 @@ struct PendingQuery {
     last_data_ts: Option<u64>,
 }
 
+struct LibpqStartup {
+    opened: u64,
+    wall_ns: u64,
+    duration: u64,
+    root: Option<(String, String)>,
+}
+
 pub struct PgDecoder {
+    startup: HashMap<String, LibpqStartup>,
     service: String,
     source: String,
     prepared: HashMap<(String, String), String>,
@@ -124,6 +132,7 @@ impl PgDecoder {
         Self {
             service,
             source,
+            startup: HashMap::new(),
             prepared: HashMap::new(),
             portals: HashMap::new(),
             pending: HashMap::new(),
@@ -217,6 +226,72 @@ impl PgDecoder {
 
     /// Processes a raw `'R'` or `'W'` event line; pushes any completed PostgreSQL spans into `out`.
     pub fn process(
+        &mut self,
+        l: &Line,
+        out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        if l.dir == 'W' && let Some(raw) = l.payload.strip_prefix(b"PGOPEN ") {
+            self.startup.remove(&l.conn);
+            if l.parent_ctx.is_none()
+                && let Some(duration) = std::str::from_utf8(raw).ok().and_then(|v| v.parse::<u64>().ok())
+            {
+                if self.startup.len() >= MAX_CONNS {
+                    self.startup.clear();
+                }
+                self.startup.insert(l.conn.clone(), LibpqStartup {
+                    opened: l.ts,
+                    wall_ns: (l.wall_ns as u64).saturating_sub(duration),
+                    duration,
+                    root: None,
+                });
+            }
+            return;
+        }
+        let start = out.len();
+        self.process_frames(l, out, next_id);
+        if out.len() == start || self.startup.is_empty() {
+            return;
+        }
+        let Some(mut startup) = self.startup.remove(&l.conn) else { return };
+        // A libpq connection may be opened before any HTTP request. Only
+        // Diesel's immediate setup pair can inherit this connection span.
+        let child = &mut out[start];
+        let expected = if startup.root.is_none() {
+            "SET TIME ZONE "
+        } else {
+            "SET CLIENT_ENCODING TO "
+        };
+        if child.parent_span_id.is_some() || child.name != "SET"
+            || !child.attributes["db.query.text"].as_str().is_some_and(|q| q.starts_with(expected))
+            || l.ts.saturating_sub(startup.opened) > 5_000_000_000
+        {
+            return;
+        }
+        let first = startup.root.is_none();
+        let (trace, parent) = startup.root.get_or_insert_with(|| (next_id(16), next_id(8)));
+        child.trace_id.clone_from(trace);
+        child.parent_span_id = Some(parent.clone());
+        if !first {
+            return;
+        }
+        let root = SpanRecord {
+            service_name: self.service.clone(),
+            trace_id: trace.clone(), span_id: parent.clone(), parent_span_id: None, trace_flags: 1,
+            kind: "CLIENT".into(), name: "postgresql.connect".into(),
+            start_unix_ns: startup.wall_ns, duration_ns: startup.duration,
+            status: "UNSET".into(), outcome: Some("ok".into()),
+            attributes: BTreeMap::from([
+                ("network.transport".into(), json!("tcp")),
+                ("network.protocol.name".into(), json!("postgresql")),
+                ("agent.connection.source".into(), json!("PQconnectdb")),
+            ]),
+        };
+        out.push(root);
+        self.startup.insert(l.conn.clone(), startup);
+    }
+
+    fn process_frames(
         &mut self,
         l: &Line,
         out: &mut Vec<SpanRecord>,
@@ -568,6 +643,29 @@ mod tests {
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(body);
         out
+    }
+
+    #[test]
+    fn libpq_setup_does_not_claim_user_queries_or_stale_connections() {
+        for (marker, ts, sql) in [
+            ("PGOPEN invalid", 2, "SET TIME ZONE 'SECRET'"),
+            ("PGOPEN 1", 6_000_000_002, "SET TIME ZONE 'SECRET'"),
+            ("PGOPEN 1", 2, "SELECT 'SECRET'"),
+        ] {
+            let mut pg = PgDecoder::new("svc".into(), "plain".into());
+            let mut spans = Vec::new();
+            for (dir, time, payload) in [
+                ('W', 1, marker.as_bytes().to_vec()),
+                ('W', ts, pg_msg(b'Q', format!("{sql}\0").as_bytes())),
+                ('R', ts + 1, pg_msg(b'C', b"OK\0")),
+            ] {
+                pg.process(&Line { dir, ts: time, wall_ns: time as u128, conn: "fd:5".into(),
+                    payload, parent_ctx: None }, &mut spans, &mut |n| "1".repeat(2*n));
+            }
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].parent_span_id.is_none());
+            assert!(!format!("{spans:?}").contains("SECRET"));
+        }
     }
 
     #[test]

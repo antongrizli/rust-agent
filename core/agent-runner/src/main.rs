@@ -368,6 +368,8 @@ fn main() -> ExitCode {
         rabbitmq: sensors.rabbitmq && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         mongodb: sensors.mongodb && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         cql: sensors.cql && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        mqtt: sensors.mqtt && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
+        tds: sensors.tds && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         websocket: sensors.websocket && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         grpc: sensors.grpc && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
@@ -428,7 +430,7 @@ fn main() -> ExitCode {
             if !sensors.tls_openssl {
                 cmd.env("RUST_AGENT_DISABLE_OPENSSL", "1");
             }
-            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.kafka && !sensors.rabbitmq && !sensors.mongodb && !sensors.cql && !sensors.websocket && !sensors.grpc {
+            if !sensors.http_plain && !sensors.postgres && !sensors.redis && !sensors.mysql && !sensors.nats && !sensors.kafka && !sensors.rabbitmq && !sensors.mongodb && !sensors.mqtt && !sensors.tds && !sensors.cql && !sensors.websocket && !sensors.grpc {
                 cmd.env("RUST_AGENT_DISABLE_PLAIN", "1");
             }
             if !sensors.postgres {
@@ -452,6 +454,8 @@ fn main() -> ExitCode {
             if !sensors.mongodb {
                 cmd.env("RUST_AGENT_DISABLE_MONGODB", "1");
             }
+            if !sensors.mqtt { cmd.env("RUST_AGENT_DISABLE_MQTT", "1"); }
+            if !sensors.tds { cmd.env("RUST_AGENT_DISABLE_TDS", "1"); }
             if !sensors.cql {
                 cmd.env("RUST_AGENT_DISABLE_CQL", "1");
             }
@@ -473,7 +477,7 @@ fn main() -> ExitCode {
             let b_tls = batcher.clone();
             let so_tls = sampled_out.clone();
             let (svc, is_rustls) = (svc_name.clone(), !facts.libssl && facts.rustls_ring);
-            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_cql, s_ws, s_sq, s_q) = (
+            let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_mqtt, s_tds, s_cql, s_ws, s_sq, s_q) = (
                 sensors.http_server,
                 sensors.http_client,
                 sensors.traceparent_extract,
@@ -484,7 +488,7 @@ fn main() -> ExitCode {
                 sensors.kafka,
                 sensors.rabbitmq,
                 sensors.mongodb,
-                sensors.cql,
+                sensors.mqtt, sensors.tds, sensors.cql,
                 sensors.websocket,
                 sensors.sqlite,
                 sensors.quic,
@@ -503,7 +507,7 @@ fn main() -> ExitCode {
                 .with_kafka(s_kf)
                 .with_rabbitmq(s_rmq)
                 .with_mongodb(s_mongo)
-                .with_cql(s_cql)
+                .with_mqtt(s_mqtt).with_tds(s_tds).with_cql(s_cql)
                 .with_websocket(s_ws)
                 .with_sqlite(s_sq)
                 .with_http3(s_q)
@@ -584,7 +588,7 @@ fn main() -> ExitCode {
             sflags |= memfd_inject::FLAG_INJECT_W3C;
         }
         if sensors.http_plain || sensors.postgres || sensors.redis || sensors.mysql || sensors.nats
-            || sensors.kafka || sensors.rabbitmq || sensors.mongodb || sensors.cql || sensors.websocket || sensors.grpc
+            || sensors.kafka || sensors.rabbitmq || sensors.mongodb || sensors.mqtt || sensors.tds || sensors.cql || sensors.websocket || sensors.grpc
         {
             sflags |= memfd_inject::FLAG_PLAIN_HTTP;
         }
@@ -627,10 +631,10 @@ fn main() -> ExitCode {
                         let b_tls = batcher.clone();
                         let so_tls = sampled_out.clone();
                         let (svc, is_rustls) = (svc_name.clone(), facts.rustls_ring);
-                        let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_cql, s_ws, s_sq, s_q) = (
+                        let (s_srv, s_cli, s_tp, s_pg, s_rd, s_my, s_na, s_kf, s_rmq, s_mongo, s_mqtt, s_tds, s_cql, s_ws, s_sq, s_q) = (
                             sensors.http_server, sensors.http_client, sensors.traceparent_extract,
                             sensors.postgres, sensors.redis, sensors.mysql, sensors.nats,
-                            sensors.kafka, sensors.rabbitmq, sensors.mongodb, sensors.cql,
+                            sensors.kafka, sensors.rabbitmq, sensors.mongodb, sensors.mqtt, sensors.tds, sensors.cql,
                             sensors.websocket, sensors.sqlite, sensors.quic,
                         );
                         let handle = thread::spawn(move || {
@@ -642,7 +646,7 @@ fn main() -> ExitCode {
                             .with_sensors(s_srv, s_cli, s_tp)
                             .with_postgres(s_pg).with_redis(s_rd).with_mysql(s_my)
                             .with_nats(s_na).with_kafka(s_kf).with_rabbitmq(s_rmq)
-                            .with_mongodb(s_mongo).with_cql(s_cql).with_websocket(s_ws)
+                            .with_mongodb(s_mongo).with_mqtt(s_mqtt).with_tds(s_tds).with_cql(s_cql).with_websocket(s_ws)
                             .with_sqlite(s_sq).with_http3(s_q);
                             let mut capture = CaptureStats::default();
                             let mut r = BufReader::with_capacity(65536, pipe_read);
@@ -689,6 +693,15 @@ fn main() -> ExitCode {
     }
     if use_tokio_corr {
         preload_libs.push(tokio_corr_lib.display().to_string());
+        let broker_copy = sensors.traceparent_inject && env::var("RUST_AGENT_BROKER_W3C").as_deref() == Ok("1");
+        if !is_musl && (broker_copy || (sensors.cql && env::var("RUST_AGENT_CQL_COPY").as_deref() == Ok("1"))) {
+            let copy = bin_dir.join("libcql_copy.so");
+            if copy.is_file() {
+                preload_libs.push(copy.display().to_string());
+            } else {
+                eprintln!("Copy correlation requested but {} is missing", copy.display());
+            }
+        }
         if sensors.metrics && o.cfg.otlp.metrics_endpoint.is_some() {
             cmd.env("RUST_AGENT_RUNTIME_METRICS_MS", "5000");
         }
@@ -844,7 +857,7 @@ fn main() -> ExitCode {
             "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
-            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "cql": sensors.cql, "websocket": sensors.websocket, "sqlite": sensors.sqlite, "quic": sensors.quic, "grpc": sensors.grpc,
+            "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "mqtt": sensors.mqtt, "tds": sensors.tds, "cql": sensors.cql, "websocket": sensors.websocket, "sqlite": sensors.sqlite, "quic": sensors.quic, "grpc": sensors.grpc,
             "tokio_corr": if use_tokio_corr || has(Strategy::StaticMemfd) && sensors.tokio_corr != "off" { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
             "static_memfd": sensors.static_memfd,
             "tower_events": sensors.tower_events,

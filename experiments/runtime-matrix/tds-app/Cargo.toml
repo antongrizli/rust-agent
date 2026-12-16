@@ -1,0 +1,9 @@
+[package]
+name = "tds-app"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tiberius = {version="0.12",default-features=false,features=["tds73","native-tls"]}
+tokio-util={version="0.7",features=["compat"]}

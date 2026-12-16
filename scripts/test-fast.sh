@@ -17,9 +17,15 @@ echo "==> [1/5] C unit tests: sensors/tokio-corr"
 gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -pthread -o /target/http-events/release/test_tokio_corr
 /target/http-events/release/test_tokio_corr
 
+gcc -O2 -Wall -Wextra -Werror -fno-builtin sensors/tokio-corr/src/test_cql_copy.c -o /tmp/test_cql_copy
+/tmp/test_cql_copy
+
 echo "==> [2/5] C unit tests: sensors/tls-preload (tls_rings)"
 gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /target/http-events/release/test_rings
 /target/http-events/release/test_rings
+
+gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_broker.c -o /tmp/test_broker
+/tmp/test_broker
 
 if [ "$(uname -m)" = aarch64 ]; then
     # Both ARM64 consumers must build with the shared state machine.
@@ -40,4 +46,11 @@ cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release
 echo "==> [5/5] Python unit tests: scripts/e2e/verify_jaeger_v2.py"
 python3 -m unittest scripts/e2e/test_verify_jaeger_v2.py scripts/e2e/test_check_pair.py scripts/e2e/test_check_h3_edge.py
 
+python3 -m unittest discover -s experiments/runtime-matrix -p test_verify.py
+python3 -m unittest discover -s experiments/runtime-matrix/sqlite-app -p test_check.py
+python3 -m unittest discover -s experiments/runtime-matrix/pg-app -p test_check.py
+python3 -m unittest discover -s experiments/runtime-matrix/redis-app -p test_check.py
+for app in mysql-app mongo-app scylla-app clickhouse-app broker-app web-app; do
+    python3 -m unittest discover -s "experiments/runtime-matrix/$app" -p "test_*.py"
+done
 echo "FAST_REGRESSION_SUITE_OK"

@@ -1,11 +1,12 @@
 //! Bounded-memory incremental HTTP/1.1 + HTTP/2 streaming decoder with crash span closing.
 //! Never retains completed raw lines; caps in-flight state for long-running services.
 use crate::decoders::tokio_events::{self, TokioCorrelator};
-use crate::{amqp, cql, dns, http1, http2, http3, kafka, memcached, mongodb, mysql, nats, postgres, redis, runtime, semantic, sqlite, websocket};
+use crate::{amqp, cql, dns, http1, http2, http3, kafka, memcached, mongodb, mqtt, mysql, nats, tds, postgres, redis, runtime, semantic, sqlite, websocket};
 use serde_json::json;
 pub use span_export::SpanRecord;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
 
 const MAX_PENDING: usize = 4096;
 const MAX_CONNS: usize = 1024;
@@ -96,12 +97,15 @@ pub struct LiveDecoder {
     mysql: mysql::MysqlDecoder,
     nats_enabled: bool,
     nats: nats::NatsDecoder,
+    nats_owners: HashMap<(String,String),(u64,String)>,
     kafka_enabled: bool,
     kafka: kafka::KafkaDecoder,
     rabbitmq_enabled: bool,
     amqp: amqp::AmqpDecoder,
     mongodb_enabled: bool,
     mongo: mongodb::MongoDecoder,
+    mqtt: Option<mqtt::Decoder>,
+    tds: Option<tds::Decoder>,
     cql_enabled: bool,
     cql: cql::CqlDecoder,
     websocket_enabled: bool,
@@ -114,6 +118,8 @@ pub struct LiveDecoder {
     dns: dns::DnsDecoder,
     memcached: memcached::MemcachedDecoder,
     peers: HashMap<String, (String, u16)>,
+    loopback: HashMap<String, (SocketAddr, SocketAddr)>,
+    loopback_fd: HashMap<(SocketAddr, SocketAddr), String>,
     emitted_sdk: HashSet<(String, String)>,
     pending_r: HashMap<String, http1::Line>,
     h1_partial_req: HashMap<String, http1::Line>,
@@ -140,6 +146,8 @@ impl LiveDecoder {
         let kafka = kafka::KafkaDecoder::new(service.clone(), source.clone());
         let amqp = amqp::AmqpDecoder::new(service.clone(), source.clone());
         let mongo = mongodb::MongoDecoder::new(service.clone(), source.clone());
+        let mqtt = Some(mqtt::Decoder::new(service.clone()));
+        let tds = Some(tds::Decoder::new(service.clone()));
         let cql = cql::CqlDecoder::new(service.clone(), source.clone());
         let ws = websocket::WebSocketDecoder::new(service.clone(), source.clone());
         let sqlite = sqlite::SqliteDecoder::new(service.clone(), source.clone());
@@ -162,12 +170,14 @@ impl LiveDecoder {
             mysql,
             nats_enabled: true,
             nats,
+            nats_owners: HashMap::new(),
             kafka_enabled: true,
             kafka,
             rabbitmq_enabled: true,
             amqp,
             mongodb_enabled: true,
             mongo,
+            mqtt, tds,
             cql_enabled: true,
             cql,
             websocket_enabled: true,
@@ -180,6 +190,8 @@ impl LiveDecoder {
             dns,
             memcached,
             peers: HashMap::new(),
+            loopback: HashMap::new(),
+            loopback_fd: HashMap::new(),
             emitted_sdk: HashSet::new(),
             pending_r: HashMap::new(),
             h1_partial_req: HashMap::new(),
@@ -241,6 +253,16 @@ impl LiveDecoder {
 
     pub fn with_mongodb(mut self, enabled: bool) -> Self {
         self.mongodb_enabled = enabled;
+        self
+    }
+
+    pub fn with_mqtt(mut self, enabled: bool) -> Self {
+        self.mqtt = enabled.then(|| mqtt::Decoder::new(self.service.clone()));
+        self
+    }
+
+    pub fn with_tds(mut self, enabled: bool) -> Self {
+        self.tds = enabled.then(|| tds::Decoder::new(self.service.clone()));
         self
     }
 
@@ -402,7 +424,11 @@ impl LiveDecoder {
                 ("UNSET".into(), Some("response".into()))
             }
         } else {
-            let err = status_code.is_some_and(|c| c >= 500);
+            let clickhouse = attributes.get("db.system").and_then(|v| v.as_str()) == Some("clickhouse");
+            let err = status_code.is_some_and(|c| c >= 500 || (clickhouse && c >= 400));
+            if clickhouse && let Some(code) = status_code.filter(|c| *c >= 400) {
+                attributes.insert("error.type".into(), json!(code.to_string()));
+            }
             (if err { "ERROR" } else { "UNSET" }.into(), Some("response".into()))
         };
         SpanRecord {
@@ -550,6 +576,9 @@ impl LiveDecoder {
                 }
             }
         } else if let Some(code) = http1::status(&l.payload) {
+            if (100..200).contains(&code) && code != 101 {
+                return;
+            }
             let is_server = l.dir == 'W';
             let p = if self.fifo_h1 {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
@@ -714,6 +743,22 @@ impl LiveDecoder {
                     }
                     let conn_fd = tokio_events::parse_conn_fd(&l.conn);
                     let mut parent_ctx = if is_server { None } else { l.parent_ctx.clone() };
+                    // On h2c loopback, both sides can be observed without changing
+                    // a vectored write. Match a live stream on the exact reverse
+                    // socket pair. Never override an explicit W3C context.
+                    if is_server && is_grpc && ctx.is_none() && self.traceparent_extract
+                        && let Some(&(local, remote)) = self.loopback.get(&l.conn)
+                        && let Some(client_fd) = self.loopback_fd.get(&(remote, local))
+                        && let Some(client) = self.h2_pending.get_mut(&(client_fd.clone(), false, stream_id))
+                        && client.is_grpc && client.path == path && client.method == method
+                        && client.ts <= l.ts && client.ctx.is_none()
+                    {
+                        let (tid, flags) = client.parent_ctx.as_ref()
+                            .map(|(tid, _, flags)| (tid.clone(), *flags))
+                            .unwrap_or_else(|| (gen_id(&mut self.rnd_seq, 16), 1));
+                        ctx = Some((tid, gen_id(&mut self.rnd_seq, 8), flags));
+                        client.ctx = ctx.clone();
+                    }
                     // The preload scanner can bind the first traceparent in
                     // this read. Never reuse that ID for another stream.
                     let mut assigned_server_ctx = match (&l.parent_ctx, &ctx) {
@@ -830,6 +875,22 @@ impl LiveDecoder {
             if let (Some(addr), Some(port)) = (parts.next(), parts.next().and_then(|p| p.parse::<u16>().ok())) {
                 if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&line.conn) {
                     self.peers.clear();
+                    self.loopback.clear();
+                    self.loopback_fd.clear();
+                }
+                if let Some(old) = self.loopback.remove(&line.conn)
+                    && self.loopback_fd.get(&old) == Some(&line.conn)
+                {
+                    self.loopback_fd.remove(&old);
+                }
+                if let (Ok(remote), Some(local), Some(local_port)) = (
+                    addr.parse::<std::net::IpAddr>(),
+                    parts.next().and_then(|v| v.parse::<std::net::IpAddr>().ok()),
+                    parts.next().and_then(|v| v.parse::<u16>().ok()),
+                ) && remote.is_loopback() && local.is_loopback() && local_port != 0 && port != 0 {
+                    let endpoints = (SocketAddr::new(local, local_port), SocketAddr::new(remote, port));
+                    self.loopback.insert(line.conn.clone(), endpoints);
+                    self.loopback_fd.insert(endpoints, line.conn.clone());
                 }
                 self.peers.insert(line.conn, (addr.to_owned(), port));
             }
@@ -864,7 +925,17 @@ impl LiveDecoder {
                 self.mysql.process(&line, out, &mut next_id);
             }
             if self.nats_enabled {
+                let start=out.len();
                 self.nats.process_with_binding(&line, out, &mut next_id, &mut bound);
+                if line.dir=='W' && !self.nats_owners.is_empty() {
+                    for span in &mut out[start..] {
+                        let key=(span.trace_id.clone(),span.span_id.clone());
+                        if let Some((ts,parent))=self.nats_owners.remove(&key)
+                            && line.ts.saturating_sub(ts)<5_000_000_000 {
+                            span.parent_span_id=Some(parent);
+                        }
+                    }
+                }
             }
             if self.kafka_enabled {
                 self.kafka.process_with_binding(&line, out, &mut next_id, &mut bound);
@@ -880,6 +951,11 @@ impl LiveDecoder {
             }
             if self.websocket_enabled {
                 self.ws.process(&line, out, &mut next_id);
+                if let Some(upgrade) = out[start_out..].iter().find(|sp| {
+                    sp.attributes.get("http.response.status_code").and_then(|v| v.as_u64()) == Some(101)
+                }) {
+                    self.ws.bind_upgrade(&line.conn, upgrade);
+                }
             }
             if self.sqlite_enabled {
                 self.sqlite.process(&line, out, &mut next_id);
@@ -938,6 +1014,35 @@ impl LiveDecoder {
 
     /// Append completed spans to a caller-owned buffer for reuse between events.
     pub fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+        // Static rustls may encrypt publications from multiple tasks together.
+        // Consume the local ownership event by exact generated wire ID.
+        if line.conn=="0x4e41000000000001" && line.dir=='W' {
+            if self.nats_enabled && line.payload.len()==16 && line.payload.iter().all(u8::is_ascii_hexdigit)
+                && let Some((tid,parent,_))=line.parent_ctx {
+                if self.nats_owners.len()>=MAX_PENDING {
+                    self.nats_owners.retain(|_,(ts,_)|line.ts.saturating_sub(*ts)<5_000_000_000);
+                }
+                if self.nats_owners.len()<MAX_PENDING {
+                    self.nats_owners.insert((tid,String::from_utf8_lossy(&line.payload).into_owned()),(line.ts,parent));
+                }
+            }
+            return;
+        }
+        if line.conn == "0x4b46000000000001" && line.dir=='W' {
+            if self.kafka_enabled { self.kafka.bind_owner(&line); }
+            return;
+        }
+        // Dedicated sensor keys keep binary fragments out of HTTP deduplication
+        // and prevent other protocol classifiers from interpreting row data.
+        if line.conn.len() == 18 && (line.conn.starts_with("0x4d51") || line.conn.starts_with("0x4d35") || line.conn.starts_with("0x5444")) {
+            self.flush_pending_reads(out);
+            self.last_ts = self.last_ts.max(line.ts);
+            let mut next = |bytes| gen_id(&mut self.rnd_seq, bytes);
+            if line.conn.starts_with("0x4d51") || line.conn.starts_with("0x4d35") {
+                if let Some(d) = &mut self.mqtt { d.process(&line, out, &mut next); }
+            } else if let Some(d) = &mut self.tds { d.process(&line, out, &mut next); }
+            return;
+        }
         // QUIC packets carry directional CIDs and must be applied in
         // capture order, before a subsequent packet uses a newly issued ID.
         if matches!(line.conn.as_str(), "0x7" | "0x8") {
@@ -954,7 +1059,11 @@ impl LiveDecoder {
         if matches!(line.dir, 'R' | 'B') {
             let body = line.payload.len().saturating_sub(15);
             if let Some(prev) = self.pending_r.remove(&line.conn) {
-                let is_dup = prev.payload.len() == line.payload.len()
+                // Consecutive NATS deliveries may be byte-identical, including
+                // the producer traceparent. Each delivery gets its own span.
+                let delivery = self.nats_enabled &&
+                    (line.payload.starts_with(b"HMSG ") || line.payload.starts_with(b"MSG "));
+                let is_dup = !delivery && prev.payload.len() == line.payload.len()
                     && line.ts.saturating_sub(prev.ts) < 500_000
                     && body >= 16
                     && prev.payload[..body] == line.payload[..body];
@@ -1003,6 +1112,9 @@ impl LiveDecoder {
     pub fn drain_in_flight_on_crash(&mut self, sig_name: &str) -> Vec<SpanRecord> {
         let mut out = self.finish_capture(Some(sig_name));
         let end_ts = self.last_ts;
+        let mut next = |bytes| gen_id(&mut self.rnd_seq, bytes);
+        if let Some(d) = &mut self.mqtt { d.crash(end_ts, sig_name, &mut out, &mut next); }
+        if let Some(d) = &mut self.tds { d.crash(end_ts, sig_name, &mut out, &mut next); }
         let h1_c: Vec<_> = self.h1_by_conn.drain().map(|(_, v)| v).collect();
         let h1_fs: Vec<_> = self.h1_fifo_srv.drain(..).collect();
         let h1_fc: Vec<_> = self.h1_fifo_cli.drain(..).collect();
@@ -1010,9 +1122,12 @@ impl LiveDecoder {
         for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
             out.push(self.build_span(p, end_ts, None, None, Some(sig_name)));
         }
-        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.mongodb_enabled || self.cql_enabled {
+        if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.mongodb_enabled || self.cql_enabled || self.kafka_enabled {
             let mut rnd_seq = self.rnd_seq;
             let mut next_id = |bytes| gen_id(&mut rnd_seq, bytes);
+            if self.kafka_enabled {
+                self.kafka.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
+            }
             if self.postgres_enabled {
                 self.pg.drain_on_crash(end_ts, sig_name, &mut out, &mut next_id);
             }
@@ -1075,6 +1190,41 @@ pub fn read_tls1_frame(r: &mut impl std::io::Read, wall_ns: u128) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_mapping_expires_on_fd_reuse_and_ignores_remote_peers() {
+        let mut dec = LiveDecoder::new_auto("svc".into(), "plain".into(), false);
+        dec.push_line(1, "W 1 1 fd:7 35 PEER 127.0.0.1 9000 127.0.0.1 8001");
+        assert_eq!(dec.loopback.len(), 1);
+        dec.push_line(2, "W 2 1 fd:7 35 PEER 10.1.1.1 9000 127.0.0.1 8001");
+        assert!(dec.loopback.is_empty() && dec.loopback_fd.is_empty());
+        dec.push_line(3, "W 3 1 fd:8 23 PEER ::1 9000 ::1 8002");
+        assert_eq!(dec.loopback_fd.len(), 1);
+        dec.push_line(4, "W 4 1 fd:8 15 PEER ::1 9000");
+        assert!(dec.loopback.is_empty() && dec.loopback_fd.is_empty());
+    }
+
+    #[test]
+    fn clickhouse_bad_request_is_an_error_without_recording_literals() {
+        let mut dec = LiveDecoder::new_auto("svc".into(), "plain".into(), false);
+        dec.push_line(1, r"W 1 1 0x1 80 GET /?query=SELECT%20%27SECRET%27 HTTP/1.1\x0d\x0aX-ClickHouse-User: default\x0d\x0a\x0d\x0a");
+        dec.push_line(2, "R 2 1 0x1 12 HTTP/1.1 400");
+        let spans = dec.finish();
+        assert_eq!(spans[0].status, "ERROR");
+        assert_eq!(spans[0].attributes["error.type"], "400");
+        assert!(!format!("{spans:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn informational_status_does_not_consume_request() {
+        for fifo in [false, true] {
+            let mut dec = LiveDecoder::new_auto("svc".into(), "plain".into(), fifo);
+            dec.push_line(1, "R 1 1 0x1 24 POST /ok HTTP/1.1\\x0d\\x0a\\x0d\\x0a");
+            assert!(dec.push_line(2, "W 2 1 0x1 12 HTTP/1.1 100").is_empty());
+            let spans = dec.push_line(3, "W 3 1 0x1 12 HTTP/1.1 200");
+            assert_eq!(spans[0].attributes["http.response.status_code"], 200);
+        }
+    }
 
     #[test]
     fn bounded_memory_over_many_requests() {

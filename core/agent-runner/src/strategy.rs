@@ -40,6 +40,8 @@ pub struct Facts {
     pub rabbitmq: bool,
     pub mongodb: bool,
     pub cql: bool,
+    pub mqtt: bool,
+    pub tds: bool,
     pub websocket: bool,
     pub grpc: bool,
     pub tower_markers: bool,
@@ -64,6 +66,8 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
             || f.rabbitmq
             || f.mongodb
             || f.cql
+            || f.mqtt
+            || f.tds
             || f.websocket
             || f.grpc);
     let static_memfd = !f.pt_interp && f.static_sensor_blob;

@@ -10,6 +10,6 @@ pub mod strategy;
 pub mod stream;
 
 pub(crate) use decoders::{
-    amqp, cql, dns, http1, http2, http3, kafka, memcached, mongodb, mysql, nats, postgres, redis,
+    amqp, cql, dns, http1, http2, http3, kafka, memcached, mongodb, mqtt, mysql, nats, tds, postgres, redis,
     runtime, semantic, sqlite, websocket,
 };

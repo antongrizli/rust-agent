@@ -1,0 +1,11 @@
+[package]
+name = "sqlite-app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+rusqlite = "0.32.1"
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }

@@ -33,6 +33,17 @@ static inline enum tokio_shape poll_shape(word pc, word lo, word hi) {
   if (pc < lo || pc >= hi || hi - pc < sizeof code)
     return SHAPE_UNKNOWN;
   memcpy(code, (void *)pc, sizeof code);
+  /* Large futures can enter the outlined poll directly, without a B
+   * thunk. Require the observed stack probe, saved task register and
+   * both discriminant branches. Only branch displacements may vary. */
+  static const uint32_t direct[] = {0xa9bd7bfd, 0xf9000bfc, 0xa9024ff4,
+                                    0x910003fd, 0xd11083ff, 0xf94003ff,
+                                    0xaa0003f3};
+  if (!thunk && !memcmp(code, direct, sizeof direct) &&
+      code[7] >> 26 == 0x25 && code[8] == 0x12001c08 &&
+      code[9] == 0x7100051f && (code[10] & 0xff00001f) == 0x5400000c &&
+      (code[11] & 0xff00001f) == 0x35000008)
+    return SHAPE_OUTLINED;
   for (unsigned i = 0; i + 3 < 32; ++i) {
     /* Call state transition, truncate result and compare discriminant. */
     if (thunk && code[i] >> 26 == 0x25 && code[i + 1] == 0x12001c08 &&

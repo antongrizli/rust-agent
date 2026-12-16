@@ -10,16 +10,23 @@ use std::collections::{BTreeMap, HashMap};
 
 const MAX_PENDING: usize = 4096;
 
+type Context = (String, String, u8);
+type Record = (Option<Context>, usize);
+struct Publication {
+    wire_ctx: Option<Context>,
+    parent_ctx: Option<Context>,
+    body_size: usize,
+}
+
 enum PendingKafka {
+    Metadata,
     Produce {
         api_ver: i16,
         topic: String,
         client_id: Option<String>,
-        body_size: usize,
+        records: Vec<Publication>,
         wall_ns: u128,
         ts: u64,
-        wire_ctx: Option<(String, String, u8)>,
-        parent_ctx: Option<(String, String, u8)>,
     },
     Fetch {
         api_ver: i16,
@@ -33,6 +40,10 @@ pub struct KafkaDecoder {
     service: String,
     source: String,
     pending: HashMap<(String, i32), PendingKafka>,
+    requests: HashMap<String, Line>,
+    responses: HashMap<String, (u64, Vec<u8>)>,
+    owners: HashMap<(String, String), (u64, Context)>,
+    topics: HashMap<[u8; 16], String>,
 }
 
 impl KafkaDecoder {
@@ -41,6 +52,32 @@ impl KafkaDecoder {
             service,
             source,
             pending: HashMap::new(),
+            requests: HashMap::new(),
+            responses: HashMap::new(),
+            owners: HashMap::new(),
+            topics: HashMap::new(),
+        }
+    }
+
+    // One allocation owner per generated wire ID. Metadata is local only.
+    pub(crate) fn bind_owner(&mut self, l: &Line) {
+        if let Some(ctx) = &l.parent_ctx
+            && l.payload.len() == 16
+            && l.payload.iter().all(u8::is_ascii_hexdigit)
+        {
+            if self.owners.len() >= MAX_PENDING {
+                self.owners
+                    .retain(|_, (ts, _)| l.ts.saturating_sub(*ts) < 5_000_000_000);
+            }
+            if self.owners.len() < MAX_PENDING {
+                self.owners.insert(
+                    (
+                        ctx.0.clone(),
+                        String::from_utf8_lossy(&l.payload).into_owned(),
+                    ),
+                    (l.ts, ctx.clone()),
+                );
+            }
         }
     }
 
@@ -64,10 +101,18 @@ impl KafkaDecoder {
             let text = String::from_utf8_lossy(&l.payload[5..]);
             let mut parts = text.splitn(6, ' ');
             let Some(op) = parts.next() else { return };
-            let Some(rc) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { return };
-            let Some(partition) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { return };
-            let Some(offset) = parts.next().and_then(|s| s.parse::<i64>().ok()) else { return };
-            let Some(body_size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else { return };
+            let Some(rc) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+                return;
+            };
+            let Some(partition) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+                return;
+            };
+            let Some(offset) = parts.next().and_then(|s| s.parse::<i64>().ok()) else {
+                return;
+            };
+            let Some(body_size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+                return;
+            };
             let topic = parts.next().unwrap_or("").trim();
             if topic.is_empty() {
                 return;
@@ -80,11 +125,17 @@ impl KafkaDecoder {
             let mut attributes = BTreeMap::new();
             attributes.insert("messaging.system".into(), json!("kafka"));
             attributes.insert("messaging.destination.name".into(), json!(topic));
-            attributes.insert("messaging.operation.type".into(), json!(if is_pub { "publish" } else { "receive" }));
+            attributes.insert(
+                "messaging.operation.type".into(),
+                json!(if is_pub { "publish" } else { "receive" }),
+            );
             attributes.insert("messaging.client.id".into(), json!("rdkafka"));
             attributes.insert("messaging.message.body.size".into(), json!(body_size));
             if partition >= 0 {
-                attributes.insert("messaging.kafka.destination.partition".into(), json!(partition));
+                attributes.insert(
+                    "messaging.kafka.destination.partition".into(),
+                    json!(partition),
+                );
             }
             if offset >= 0 {
                 attributes.insert("messaging.kafka.message.offset".into(), json!(offset));
@@ -113,10 +164,39 @@ impl KafkaDecoder {
             });
             return;
         }
-        let buf = &l.payload;
+        // Retain the initial write's context when a Produce crosses capture
+        // boundaries. Other protocols also pass through this classifier.
+        let mut request;
+        let l = if l.dir == 'W'
+            && !self.requests.is_empty()
+            && let Some(partial) = self.requests.remove(&l.conn)
+            && l.ts.saturating_sub(partial.ts) < 5_000_000_000
+            && partial.payload.len() + l.payload.len() <= 65536
+        {
+            request = partial;
+            request.payload.extend_from_slice(&l.payload);
+            &request
+        } else {
+            l
+        };
+        // librdkafka reads size + correlation id separately from the body.
+        // Buffer only recognized responses, with a bounded lifetime and size.
+        let mut joined;
+        let mut buf = l.payload.as_slice();
+        if l.dir == 'R'
+            && !self.responses.is_empty()
+            && let Some((ts, partial)) = self.responses.remove(&l.conn)
+            && l.ts.saturating_sub(ts) < 5_000_000_000
+            && partial.len() + buf.len() <= 65536
+        {
+            joined = partial;
+            joined.extend_from_slice(buf);
+            buf = &joined;
+        }
         let mut pos = 0;
         while pos + 8 <= buf.len() {
-            let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let size =
+                u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
             if size < 4 || size > 16 * 1024 * 1024 {
                 break;
             }
@@ -124,8 +204,29 @@ impl KafkaDecoder {
             let frame_end = frame_start.saturating_add(size).min(buf.len());
             let frame = &buf[frame_start..frame_end];
             if l.dir == 'W' {
+                if frame.len() < size
+                    && size <= 65532
+                    && frame[..3] == [0, 0, 0]
+                    && (3..=11).contains(&frame[3])
+                    && self.requests.len() < 128
+                {
+                    let mut partial = l.clone();
+                    partial.payload.drain(..pos);
+                    self.requests.insert(l.conn.clone(), partial);
+                    break;
+                }
                 self.handle_request(l, frame, out, next_id);
             } else if l.dir == 'R' {
+                if frame.len() < size && size <= 65532 {
+                    let corr = i32::from_be_bytes(frame[..4].try_into().unwrap());
+                    if self.responses.len() < 128
+                        && self.pending.contains_key(&(l.conn.clone(), corr))
+                    {
+                        self.responses
+                            .insert(l.conn.clone(), (l.ts, buf[pos..].to_vec()));
+                    }
+                    break;
+                }
                 self.handle_response(l, frame, out, next_id, bound);
             }
             if frame_start.saturating_add(size) > buf.len() {
@@ -173,26 +274,57 @@ impl KafkaDecoder {
                 }
                 let acks = i16::from_be_bytes([frame[i], frame[i + 1]]);
                 i += 6; // acks(2) + timeout_ms(4)
-                let Some(topic_count) = read_array_len(frame, &mut i, flexible) else { return };
+                let Some(topic_count) = read_array_len(frame, &mut i, flexible) else {
+                    return;
+                };
                 if topic_count == 0 {
                     return;
                 }
-                let Some(topic) = read_string_flex(frame, &mut i, flexible) else { return };
-                let (wire_ctx, body_size) = extract_produce_batch_info(frame, &mut i, flexible);
-
+                let Some(topic) = read_string_flex(frame, &mut i, flexible) else {
+                    return;
+                };
+                // HTTP/2 control frames can resemble a zero-acks Produce header.
+                if topic.is_empty() {
+                    return;
+                }
+                let records: Vec<_> = extract_produce_batch_info(frame, &mut i, flexible)
+                    .into_iter()
+                    .map(|(wire_ctx, body_size)| {
+                        let parent_ctx = wire_ctx
+                            .as_ref()
+                            .and_then(|(t, s, _)| self.owners.remove(&(t.clone(), s.clone())))
+                            .filter(|(ts, _)| l.ts.saturating_sub(*ts) < 5_000_000_000)
+                            .map(|(_, ctx)| ctx)
+                            .or_else(|| l.parent_ctx.clone());
+                        Publication {
+                            wire_ctx,
+                            body_size,
+                            parent_ctx,
+                        }
+                    })
+                    .collect();
+                if records.is_empty() {
+                    return;
+                }
                 if acks == 0 {
-                    // Fire-and-forget Produce has no broker response.
-                    out.push(self.build_producer_span(
-                        &topic,
-                        client_id.as_deref(),
-                        body_size,
-                        l.wall_ns,
-                        0,
-                        0,
+                    for Publication {
                         wire_ctx,
-                        l.parent_ctx.as_ref(),
-                        next_id,
-                    ));
+                        body_size,
+                        parent_ctx,
+                    } in records
+                    {
+                        out.push(self.build_producer_span(
+                            &topic,
+                            client_id.as_deref(),
+                            body_size,
+                            l.wall_ns,
+                            0,
+                            0,
+                            wire_ctx,
+                            parent_ctx.as_ref(),
+                            next_id,
+                        ));
+                    }
                     return;
                 }
                 if self.pending.len() >= MAX_PENDING {
@@ -204,13 +336,15 @@ impl KafkaDecoder {
                         api_ver,
                         topic,
                         client_id,
-                        body_size,
+                        records,
                         wall_ns: l.wall_ns,
                         ts: l.ts,
-                        wire_ctx,
-                        parent_ctx: l.parent_ctx.clone(),
                     },
                 );
+            }
+            3 if (10..=12).contains(&api_ver) && self.pending.len() < MAX_PENDING => {
+                self.pending
+                    .insert((l.conn.clone(), corr_id), PendingKafka::Metadata);
             }
             // Fetch (API key 1)
             1 => {
@@ -248,32 +382,47 @@ impl KafkaDecoder {
         };
         let mut i = 4;
         match p {
+            PendingKafka::Metadata => {
+                if let Some(topics) = metadata_topics(frame, i) {
+                    for (id, name) in topics {
+                        if self.topics.len() >= MAX_PENDING {
+                            self.topics.clear();
+                        }
+                        self.topics.insert(id, name);
+                    }
+                }
+            }
             PendingKafka::Produce {
                 api_ver,
                 topic,
                 client_id,
-                body_size,
+                records,
                 wall_ns,
                 ts,
-                wire_ctx,
-                parent_ctx,
             } => {
                 let flexible = api_ver >= 9;
                 if flexible {
                     let _ = skip_tagged_fields(frame, &mut i);
                 }
                 let error_code = parse_produce_response_error(frame, i, flexible).unwrap_or(0);
-                out.push(self.build_producer_span(
-                    &topic,
-                    client_id.as_deref(),
-                    body_size,
-                    wall_ns,
-                    l.ts.saturating_sub(ts),
-                    error_code,
+                for Publication {
                     wire_ctx,
-                    parent_ctx.as_ref(),
-                    next_id,
-                ));
+                    body_size,
+                    parent_ctx,
+                } in records
+                {
+                    out.push(self.build_producer_span(
+                        &topic,
+                        client_id.as_deref(),
+                        body_size,
+                        wall_ns,
+                        l.ts.saturating_sub(ts),
+                        error_code,
+                        wire_ctx,
+                        parent_ctx.as_ref(),
+                        next_id,
+                    ));
+                }
             }
             PendingKafka::Fetch {
                 api_ver,
@@ -293,31 +442,96 @@ impl KafkaDecoder {
                 if api_ver >= 7 {
                     i = i.saturating_add(6);
                 }
-                if let Some((topic, wire_ctx, body_size)) = parse_fetch_response_first_batch(frame, i, api_ver, flexible) {
-                    let (trace_id, span_id, parent_span_id, trace_flags) = super::consumer_context(wire_ctx, l.parent_ctx.as_ref(), bound, next_id);
-                    let mut attributes = BTreeMap::new();
-                    attributes.insert("messaging.system".into(), json!("kafka"));
-                    attributes.insert("messaging.destination.name".into(), json!(topic));
-                    attributes.insert("messaging.operation.type".into(), json!("receive"));
-                    if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
-                        attributes.insert("messaging.client.id".into(), json!(cid));
+                if let Some((topic, records)) =
+                    parse_fetch_response_first_batch(frame, i, api_ver, flexible, &self.topics)
+                {
+                    let record_count = records.len();
+                    for (wire_ctx, body_size) in records {
+                        let (trace_id, span_id, parent_span_id, trace_flags) =
+                            super::consumer_context(
+                                wire_ctx,
+                                l.parent_ctx.as_ref(),
+                                bound,
+                                next_id,
+                            );
+                        let mut attributes = BTreeMap::new();
+                        attributes.insert("messaging.system".into(), json!("kafka"));
+                        attributes.insert(
+                            "messaging.kafka.batch.record_count".into(),
+                            json!(record_count),
+                        );
+                        attributes.insert("messaging.destination.name".into(), json!(topic));
+                        attributes.insert("messaging.operation.type".into(), json!("receive"));
+                        if let Some(cid) = client_id.as_deref().filter(|s| !s.is_empty()) {
+                            attributes.insert("messaging.client.id".into(), json!(cid));
+                        }
+                        attributes.insert("messaging.message.body.size".into(), json!(body_size));
+                        attributes.insert("agent.messaging.source".into(), json!(self.source));
+                        out.push(SpanRecord {
+                            service_name: self.service.clone(),
+                            trace_id,
+                            span_id,
+                            parent_span_id,
+                            trace_flags,
+                            kind: "CONSUMER".into(),
+                            name: format!("{topic} receive"),
+                            start_unix_ns: wall_ns as u64,
+                            duration_ns: l.ts.saturating_sub(ts),
+                            status: "UNSET".into(),
+                            outcome: Some("ok".into()),
+                            attributes,
+                        });
                     }
-                    attributes.insert("messaging.message.body.size".into(), json!(body_size));
-                    attributes.insert("agent.messaging.source".into(), json!(self.source));
-                    out.push(SpanRecord {
-                        service_name: self.service.clone(),
-                        trace_id,
-                        span_id,
-                        parent_span_id,
-                        trace_flags,
-                        kind: "CONSUMER".into(),
-                        name: format!("{topic} receive"),
-                        start_unix_ns: wall_ns as u64,
-                        duration_ns: l.ts.saturating_sub(ts),
-                        status: "UNSET".into(),
-                        outcome: Some("ok".into()),
-                        attributes,
-                    });
+                }
+            }
+        }
+    }
+
+    pub fn drain_on_crash(
+        &mut self,
+        end: u64,
+        signal: &str,
+        out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        self.requests.clear();
+        self.responses.clear();
+        self.owners.clear();
+        // An outstanding Fetch is a poll, not proof of a delivered record.
+        for pending in std::mem::take(&mut self.pending).into_values() {
+            if let PendingKafka::Produce {
+                topic,
+                client_id,
+                records,
+                wall_ns,
+                ts,
+                ..
+            } = pending
+            {
+                for Publication {
+                    wire_ctx,
+                    body_size,
+                    parent_ctx,
+                } in records
+                {
+                    let mut span = self.build_producer_span(
+                        &topic,
+                        client_id.as_deref(),
+                        body_size,
+                        wall_ns,
+                        end.saturating_sub(ts),
+                        0,
+                        wire_ctx,
+                        parent_ctx.as_ref(),
+                        next_id,
+                    );
+                    span.status = "ERROR".into();
+                    span.outcome = Some("crash".into());
+                    span.attributes
+                        .insert("error.type".into(), json!("process_crash"));
+                    span.attributes
+                        .insert("process.exit.signal".into(), json!(signal));
+                    out.push(span);
                 }
             }
         }
@@ -346,13 +560,16 @@ impl KafkaDecoder {
         attributes.insert("messaging.system".into(), json!("kafka"));
         attributes.insert("messaging.destination.name".into(), json!(topic));
         attributes.insert("messaging.operation.type".into(), json!("publish"));
-        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
+        if let Some(cid) = client_id.as_deref().filter(|s| !s.is_empty()) {
             attributes.insert("messaging.client.id".into(), json!(cid));
         }
         attributes.insert("messaging.message.body.size".into(), json!(body_size));
         attributes.insert("agent.messaging.source".into(), json!(self.source));
         let (status, outcome) = if error_code != 0 {
-            attributes.insert("error.type".into(), json!(format!("KAFKA_ERROR_{error_code}")));
+            attributes.insert(
+                "error.type".into(),
+                json!(format!("KAFKA_ERROR_{error_code}")),
+            );
             ("ERROR".into(), Some("error".into()))
         } else {
             ("UNSET".into(), Some("ok".into()))
@@ -380,6 +597,9 @@ fn read_uvarint(buf: &[u8], i: &mut usize) -> Option<u64> {
     while *i < buf.len() && shift < 64 {
         let b = buf[*i];
         *i += 1;
+        if shift == 63 && b > 1 {
+            return None;
+        }
         val |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Some(val);
@@ -395,13 +615,22 @@ fn read_varint(buf: &[u8], i: &mut usize) -> Option<i64> {
 }
 
 fn skip_tagged_fields(buf: &[u8], i: &mut usize) -> bool {
-    let Some(count) = read_uvarint(buf, i) else { return false };
-    for _ in 0..count.min(32) {
+    let Some(count) = read_uvarint(buf, i) else {
+        return false;
+    };
+    if count > 32 {
+        return false;
+    }
+    for _ in 0..count {
         if read_uvarint(buf, i).is_none() {
             return false;
         }
-        let Some(len) = read_uvarint(buf, i) else { return false };
-        let Some(next) = i.checked_add(len as usize) else { return false };
+        let Some(len) = read_uvarint(buf, i) else {
+            return false;
+        };
+        let Some(next) = i.checked_add(len as usize) else {
+            return false;
+        };
         if next > buf.len() {
             return false;
         }
@@ -434,7 +663,7 @@ fn read_compact_nullable_string(buf: &[u8], i: &mut usize) -> Option<String> {
         return None;
     }
     let len = n - 1;
-    if *i + len > buf.len() {
+    if len > buf.len().saturating_sub(*i) {
         return None;
     }
     let s = std::str::from_utf8(&buf[*i..*i + len]).ok()?.to_owned();
@@ -464,16 +693,12 @@ fn read_array_len(buf: &[u8], i: &mut usize, flexible: bool) -> Option<usize> {
     }
 }
 
-fn extract_produce_batch_info(
-    frame: &[u8],
-    i: &mut usize,
-    flexible: bool,
-) -> (Option<(String, String, u8)>, usize) {
+fn extract_produce_batch_info(frame: &[u8], i: &mut usize, flexible: bool) -> Vec<Record> {
     let Some(pcount) = read_array_len(frame, i, flexible) else {
-        return (None, 0);
+        return vec![];
     };
     if pcount == 0 || *i + 4 > frame.len() {
-        return (None, 0);
+        return vec![];
     }
     *i += 4; // partition index
     let batch_len = if flexible {
@@ -486,16 +711,20 @@ fn extract_produce_batch_info(
         None
     };
     let Some(blen) = batch_len else {
-        return (None, 0);
+        return vec![];
     };
-    let end = i.saturating_add(blen).min(frame.len());
-    let ctx = extract_traceparent_from_record_batch(&frame[*i..end]);
-    (ctx, blen)
+    let Some(batch) = frame.get(*i..i.saturating_add(blen)) else {
+        return vec![];
+    };
+    batch_records(batch).unwrap_or_default()
 }
 
-/// Extract W3C `traceparent` from the first record in a Kafka RecordBatch v2.
-/// Never reads or logs record key or value bytes.
-fn extract_traceparent_from_record_batch(batch: &[u8]) -> Option<(String, String, u8)> {
+#[cfg(test)]
+fn extract_traceparent_from_record_batch(batch: &[u8]) -> Option<Context> {
+    batch_records(batch)?.into_iter().next()?.0
+}
+
+fn batch_records(batch: &[u8]) -> Option<Vec<Record>> {
     // RecordBatch v2 fixed header is 61 bytes; magic byte at offset 16 must be 2.
     if batch.len() < 62 || batch[16] != 2 {
         return None;
@@ -505,7 +734,7 @@ fn extract_traceparent_from_record_batch(batch: &[u8]) -> Option<(String, String
     let attrs = i16::from_be_bytes([batch[21], batch[22]]);
     let codec = attrs & 0x07;
     let rec_count = i32::from_be_bytes([batch[57], batch[58], batch[59], batch[60]]);
-    if rec_count <= 0 {
+    if !(1..=1024).contains(&rec_count) {
         return None;
     }
     let decompressed;
@@ -515,55 +744,47 @@ fn extract_traceparent_from_record_batch(batch: &[u8]) -> Option<(String, String
         decompressed = crate::decoders::kafka_codec::decompress_kafka_records(codec, &batch[61..])?;
         &decompressed
     };
-    let mut i = 0;
-    // Record: length(varint), attributes(1), timestampDelta(varint), offsetDelta(varint),
-    // keyLength(varint), key, valueLength(varint), value, headersCount(varint), headers...
-    let _rec_len = read_varint(records, &mut i)?;
-    if i >= records.len() {
-        return None;
-    }
-    i += 1; // record attributes
-    let _ts_delta = read_varint(records, &mut i)?;
-    let _off_delta = read_varint(records, &mut i)?;
-    let key_len = read_varint(records, &mut i)?;
-    if key_len > 0 {
-        i = i.checked_add(key_len as usize)?;
-    }
-    if i > records.len() {
-        return None;
-    }
-    let val_len = read_varint(records, &mut i)?;
-    if val_len > 0 {
-        i = i.checked_add(val_len as usize)?;
-    }
-    if i > records.len() {
-        return None;
-    }
-    let hdr_count = read_varint(records, &mut i)?;
-    for _ in 0..hdr_count.clamp(0, 64) {
-        let klen = read_varint(records, &mut i)?;
-        if klen < 0 || i + (klen as usize) > records.len() {
+    let mut result = Vec::new();
+    let mut pos = 0;
+    for _ in 0..rec_count {
+        let n = usize::try_from(read_varint(records, &mut pos)?).ok()?;
+        let end = pos.checked_add(n)?;
+        let record = records.get(pos..end)?;
+        pos = end;
+        let mut i = 1;
+        read_varint(record, &mut i)?;
+        read_varint(record, &mut i)?;
+        field(record, &mut i, true)?;
+        let size = field(record, &mut i, true)?.len();
+        let count = read_varint(record, &mut i)?;
+        if !(0..=128).contains(&count) {
             return None;
         }
-        let k = std::str::from_utf8(&records[i..i + klen as usize]).ok()?;
-        i += klen as usize;
-        let vlen = read_varint(records, &mut i)?;
-        if vlen < 0 {
-            continue;
+        let mut ctx = None;
+        for _ in 0..count {
+            let k = field(record, &mut i, false)?;
+            let v = field(record, &mut i, true)?;
+            if k.eq_ignore_ascii_case(b"traceparent") {
+                ctx = std::str::from_utf8(v).ok().and_then(parse_traceparent);
+            }
         }
-        let vlen = vlen as usize;
-        if i + vlen > records.len() {
+        if i != record.len() {
             return None;
         }
-        if k.eq_ignore_ascii_case("traceparent")
-            && let Ok(v) = std::str::from_utf8(&records[i..i + vlen])
-            && let Some(ctx) = parse_traceparent(v)
-        {
-            return Some(ctx);
-        }
-        i += vlen;
+        result.push((ctx, size));
     }
-    None
+    Some(result)
+}
+
+fn field<'a>(record: &'a [u8], i: &mut usize, nullable: bool) -> Option<&'a [u8]> {
+    let n = read_varint(record, i)?;
+    if nullable && n == -1 {
+        return Some(&[]);
+    }
+    let end = i.checked_add(usize::try_from(n).ok()?)?;
+    let data = record.get(*i..end)?;
+    *i = end;
+    Some(data)
 }
 
 fn parse_produce_response_error(frame: &[u8], mut i: usize, flexible: bool) -> Option<i16> {
@@ -580,17 +801,85 @@ fn parse_produce_response_error(frame: &[u8], mut i: usize, flexible: bool) -> O
     Some(i16::from_be_bytes([frame[i + 4], frame[i + 5]]))
 }
 
+// Metadata v10-12 associates topic names with the UUIDs used by Fetch v13+.
+// Do not publish a partial map from a truncated response.
+fn metadata_topics(frame: &[u8], mut i: usize) -> Option<Vec<([u8; 16], String)>> {
+    fn skip_string(frame: &[u8], i: &mut usize) -> Option<()> {
+        let n = read_uvarint(frame, i)?.saturating_sub(1) as usize;
+        *i = i.checked_add(n)?;
+        frame.get(*i..).map(|_| ())
+    }
+    skip_tagged_fields(frame, &mut i).then_some(())?;
+    i += 4; // throttle
+    let brokers = read_array_len(frame, &mut i, true)?;
+    if brokers > 1024 {
+        return None;
+    }
+    for _ in 0..brokers {
+        i += 4;
+        skip_string(frame, &mut i)?; // host
+        i += 4;
+        skip_string(frame, &mut i)?; // rack
+        skip_tagged_fields(frame, &mut i).then_some(())?;
+    }
+    skip_string(frame, &mut i)?; // cluster id
+    i += 4; // controller
+    let count = read_array_len(frame, &mut i, true)?;
+    if count > MAX_PENDING {
+        return None;
+    }
+    let mut topics = Vec::new();
+    for _ in 0..count {
+        let ok = frame.get(i..i + 2)? == [0, 0];
+        i += 2;
+        let name = read_compact_nullable_string(frame, &mut i)?;
+        let id: [u8; 16] = frame.get(i..i + 16)?.try_into().ok()?;
+        i += 17; // UUID and is_internal
+        let partitions = read_array_len(frame, &mut i, true)?;
+        if partitions > MAX_PENDING {
+            return None;
+        }
+        for _ in 0..partitions {
+            i += 14; // error, partition, leader and epoch
+            for _ in 0..3 {
+                let nodes = read_array_len(frame, &mut i, true)?;
+                if nodes > 4096 {
+                    return None;
+                }
+                i += 4 * nodes;
+            }
+            skip_tagged_fields(frame, &mut i).then_some(())?;
+        }
+        i += 4; // topic authorized operations
+        skip_tagged_fields(frame, &mut i).then_some(())?;
+        if ok && id != [0; 16] && !name.is_empty() && name.len() <= 249 {
+            topics.push((id, name));
+        }
+    }
+    Some(topics)
+}
+
 fn parse_fetch_response_first_batch(
     frame: &[u8],
     mut i: usize,
     api_ver: i16,
     flexible: bool,
-) -> Option<(String, Option<(String, String, u8)>, usize)> {
+    topics: &HashMap<[u8; 16], String>,
+) -> Option<(String, Vec<Record>)> {
     let tcount = read_array_len(frame, &mut i, flexible)?;
     if tcount == 0 {
         return None;
     }
-    let topic = read_string_flex(frame, &mut i, flexible)?;
+    let topic = if api_ver >= 13 {
+        let id: [u8; 16] = frame.get(i..i + 16)?.try_into().ok()?;
+        i += 16;
+        topics
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("topic-{:032x}", u128::from_be_bytes(id)))
+    } else {
+        read_string_flex(frame, &mut i, flexible)?
+    };
     let pcount = read_array_len(frame, &mut i, flexible)?;
     if pcount == 0 {
         return None;
@@ -639,8 +928,7 @@ fn parse_fetch_response_first_batch(
         return None;
     }
     let end = i.saturating_add(blen).min(frame.len());
-    let ctx = extract_traceparent_from_record_batch(&frame[i..end]);
-    Some((topic, ctx, blen))
+    Some((topic, batch_records(&frame[i..end])?))
 }
 
 #[cfg(test)]
@@ -695,10 +983,56 @@ mod tests {
     }
 
     #[test]
+    fn metadata_ignores_failed_topics_and_rejects_truncation() {
+        let mut frame = vec![0; 5];
+        frame.extend([1, 0, 0, 0, 0, 0, 3]); // brokers, cluster, controller, two topics
+        for error in [0, 3] {
+            frame.extend([0, error, 4]);
+            frame.extend(b"log");
+            frame.extend([error + 1; 16]);
+            frame.extend([0, 2]); // one partition
+            frame.extend([0; 14]);
+            frame.extend([1, 1, 1, 0]);
+            frame.extend([0; 5]);
+        }
+        assert_eq!(
+            metadata_topics(&frame, 0).unwrap(),
+            vec![([1; 16], "log".into())]
+        );
+        for split in 0..frame.len() {
+            assert!(metadata_topics(&frame[..split], 0).is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_empty_topic_in_fire_and_forget_produce() {
+        let mut dec = KafkaDecoder::new("svc".into(), "plain".into());
+        let mut body = vec![0; 22];
+        body[19] = 1; // Produce v0, acks=0, one topic of length zero
+        let mut spans = vec![];
+        dec.process(
+            &Line {
+                dir: 'W',
+                ts: 1,
+                conn: "fd:1".into(),
+                payload: frame_kafka(&body),
+                wall_ns: 1,
+                parent_ctx: None,
+            },
+            &mut spans,
+            &mut |n| "1".repeat(2 * n),
+        );
+        assert!(spans.is_empty());
+    }
+
+    #[test]
     fn correlates_kafka_produce_and_fetch_without_leaking_payload() {
         let mut dec = KafkaDecoder::new("orders-svc".into(), "preload_plain_kafka".into());
         let mut seq = 0u64;
-        let mut next_id = |n: usize| { seq += 1; format!("{:0w$x}", seq, w = n * 2) };
+        let mut next_id = |n: usize| {
+            seq += 1;
+            format!("{:0w$x}", seq, w = n * 2)
+        };
 
         let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
         let srv_sid = "1111111111111111";
@@ -737,20 +1071,65 @@ mod tests {
         let mut spans = vec![];
         dec.process(
             &Line {
-                dir: 'W', ts: 100, conn: "fd:7".into(), payload: frame_kafka(&req), wall_ns: 100,
+                dir: 'W',
+                ts: 100,
+                conn: "fd:7".into(),
+                payload: frame_kafka(&req),
+                wall_ns: 100,
                 parent_ctx: Some((tid.into(), srv_sid.into(), 1)),
             },
             &mut spans,
             &mut next_id,
         );
-        dec.process(
-            &Line {
-                dir: 'R', ts: 150, conn: "fd:7".into(), payload: frame_kafka(&resp), wall_ns: 150,
-                parent_ctx: None,
-            },
-            &mut spans,
-            &mut next_id,
-        );
+        let wire = frame_kafka(&resp);
+        for (i, chunk) in [&wire[..8], &wire[8..11], &wire[11..]]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(spans.is_empty());
+            dec.process(
+                &Line {
+                    dir: 'R',
+                    ts: 148 + i as u64,
+                    conn: "fd:7".into(),
+                    payload: chunk.to_vec(),
+                    wall_ns: 150,
+                    parent_ctx: None,
+                },
+                &mut spans,
+                &mut next_id,
+            );
+        }
+        assert!(dec.responses.is_empty());
+
+        // A broker rejection must survive the same header/body split.
+        let mut rejected = KafkaDecoder::new("svc".into(), "plain".into());
+        let mut errors = Vec::new();
+        let mut failure = wire.clone();
+        let end = failure.len();
+        failure[end - 2..].copy_from_slice(&7i16.to_be_bytes());
+        for (dir, payload) in [
+            ('W', frame_kafka(&req)[..14].to_vec()),
+            ('W', frame_kafka(&req)[14..].to_vec()),
+            ('R', failure[..8].to_vec()),
+            ('R', failure[8..].to_vec()),
+        ] {
+            rejected.process(
+                &Line {
+                    dir,
+                    ts: 1,
+                    conn: "fd:9".into(),
+                    payload,
+                    wall_ns: 1,
+                    parent_ctx: Some((tid.into(), srv_sid.into(), 1)),
+                },
+                &mut errors,
+                &mut next_id,
+            );
+        }
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].attributes["error.type"], "KAFKA_ERROR_7");
+        assert_eq!(errors[0].status, "ERROR");
 
         // Fetch v7 request + response (corr_id = 43)
         let mut freq = Vec::new();
@@ -780,7 +1159,11 @@ mod tests {
 
         dec.process(
             &Line {
-                dir: 'W', ts: 200, conn: "fd:8".into(), payload: frame_kafka(&freq), wall_ns: 200,
+                dir: 'W',
+                ts: 200,
+                conn: "fd:8".into(),
+                payload: frame_kafka(&freq),
+                wall_ns: 200,
                 parent_ctx: None,
             },
             &mut spans,
@@ -788,7 +1171,11 @@ mod tests {
         );
         dec.process(
             &Line {
-                dir: 'R', ts: 260, conn: "fd:8".into(), payload: frame_kafka(&fresp), wall_ns: 260,
+                dir: 'R',
+                ts: 260,
+                conn: "fd:8".into(),
+                payload: frame_kafka(&fresp),
+                wall_ns: 260,
                 parent_ctx: None,
             },
             &mut spans,
@@ -822,9 +1209,16 @@ mod tests {
     fn decodes_rdkafka_ffi_produce_and_consume_with_tokio_parent_ctx() {
         let mut dec = KafkaDecoder::new("ingest-svc".into(), "preload_ffi".into());
         let mut seq = 0u64;
-        let mut next_id = |n: usize| { seq += 1; format!("{:0w$x}", seq, w = n * 2) };
+        let mut next_id = |n: usize| {
+            seq += 1;
+            format!("{:0w$x}", seq, w = n * 2)
+        };
         let mut spans = vec![];
-        let ctx = Some(("ffffffffffffffffffffffffffffffff".into(), "6666666666666666".into(), 1));
+        let ctx = Some((
+            "ffffffffffffffffffffffffffffffff".into(),
+            "6666666666666666".into(),
+            1,
+        ));
 
         dec.process(
             &Line {
@@ -855,12 +1249,61 @@ mod tests {
         assert_eq!(spans[0].kind, "PRODUCER");
         assert_eq!(spans[0].name, "payments.events publish");
         assert_eq!(spans[0].parent_span_id.as_deref(), Some("6666666666666666"));
-        assert_eq!(spans[0].attributes["messaging.kafka.destination.partition"], 2);
+        assert_eq!(
+            spans[0].attributes["messaging.kafka.destination.partition"],
+            2
+        );
         assert_eq!(spans[0].attributes["agent.messaging.driver"], "librdkafka");
 
         assert_eq!(spans[1].kind, "CONSUMER");
         assert_eq!(spans[1].name, "payments.events receive");
         assert_eq!(spans[1].attributes["messaging.kafka.message.offset"], 9042);
+    }
+
+    #[test]
+    fn record_boundaries_and_partial_batch_crash() {
+        let tp = "00-11111111111111111111111111111111-2222222222222222-01";
+        let mut batch = record_batch_v2(b"secret", b"SECRET", tp);
+        let mut other = record_batch_v2(b"", b"B", &tp.replace('2', "3"));
+        other[65] = 2;
+        batch.extend_from_slice(&other[61..]);
+        batch[60] = 2;
+        let records = batch_records(&batch).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].0, records[1].0);
+        assert_eq!((records[0].1, records[1].1), (6, 1));
+        for n in 0..batch.len() {
+            assert!(batch_records(&batch[..n]).is_none());
+        }
+        batch[61] = 2;
+        assert!(batch_records(&batch).is_none());
+        let mut d = KafkaDecoder::new("test".into(), "test".into());
+        d.pending.insert(
+            ("socket".into(), 1),
+            PendingKafka::Produce {
+                topic: "work".into(),
+                api_ver: 7,
+                client_id: None,
+                wall_ns: 1,
+                ts: 2,
+                records: records
+                    .into_iter()
+                    .map(|(wire_ctx, body_size)| Publication {
+                        wire_ctx,
+                        body_size,
+                        parent_ctx: Some(("1".repeat(32), "a".repeat(16), 1)),
+                    })
+                    .collect(),
+            },
+        );
+        let mut out = vec![];
+        d.drain_on_crash(10, "SIGTERM", &mut out, &mut |n| "f".repeat(2 * n));
+        assert_eq!(out.len(), 2);
+        assert!(
+            out.iter()
+                .all(|s| s.status == "ERROR" && s.parent_span_id.is_some())
+        );
+        assert!(!serde_json::to_string(&out).unwrap().contains("SECRET"));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+[package]
+name = "clickhouse-app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+clickhouse = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["rt", "net", "macros", "io-util"] }

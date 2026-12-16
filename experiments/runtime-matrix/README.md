@@ -1,6 +1,6 @@
 # Матрица тестовых приложений (рантаймы и версии библиотек)
 
-Пять независимых zero-code приложений (без зависимости от `rust-agent`),
+Девять независимых zero-code приложений (без зависимости от `rust-agent`),
 собираемых в `--release` + `strip` и проверяемых через реальный `rust-agent-run`
 с контролем неизменности SHA-256 бинарников и отсутствия утечки секретов в спанах.
 
@@ -13,6 +13,10 @@
 | [actix-app](actix-app/Cargo.toml) | `actix-rt` `2.16` (`LocalSet`, `!Send`) | Actix-web `4.23` | HTTP/1.1 (`SERVER` + `CLIENT`), RabbitMQ AMQP 0-9-1 (`Basic.Publish` → `Basic.Deliver`) |
 | [smol-app](smol-app/Cargo.toml) | `smol` `2.0` (`async-io`/`async-executor`, без Tokio) | `smol::net` | HTTP/1.1 (`SERVER` + `CLIENT`), MySQL v10 (`COM_QUERY`, санитизация) |
 | [std-blocking](std-blocking/Cargo.toml) | `std::thread` / `std::net` (без async-рантайма) | `std::net` | HTTP/1.1 (`SERVER` + `CLIENT`), Kafka (`Produce` → `Fetch`) |
+| [ureq-app](ureq-app/Cargo.toml) | std::thread | ureq 3.6 | HTTP/1.1 без TLS, два GET с явным traceparent, 200 и 503, проверка Authorization на утечку |
+| [ws-app](ws-app/Cargo.toml) | Tokio | tokio-tungstenite | HTTP 101, текстовый и бинарный кадры, CLOSE, привязка сообщений к соответствующей стороне upgrade |
+| [tonic-app](tonic-app/Cargo.toml) | Tokio | tonic, tonic-health | gRPC Health/Check по h2c с автоматической корреляцией или явным traceparent, один unary RPC, без лишних спанов |
+| [sqlite-app](sqlite-app/Cargo.toml) | Tokio | rusqlite, sqlx | Динамическая libsqlite3, два SELECT внутри HTTP-обработчика, проверка родителей и санитизации |
 
 ## Запуск
 
@@ -20,6 +24,8 @@
 
 ```sh
 sh experiments/runtime-matrix/run.sh
+# Подмножество по имени каталога
+sh experiments/runtime-matrix/run.sh ws-app tonic-app sqlite-app ureq-app
 # Повторный полностью офлайн-прогон после прогрева rust-agent-registry:
 OFFLINE=1 sh experiments/runtime-matrix/run.sh
 # Проверка под x86_64:
@@ -31,3 +37,94 @@ RUST_AGENT_ARCH=amd64 OFFLINE=1 sh experiments/runtime-matrix/run.sh
 - неизменность SHA-256 `strip`-бинарника;
 - наличие ожидаемых спанов (`SERVER`, `CLIENT`, `PRODUCER`, `CONSUMER`) и W3C-корреляции `trace_id`/`parent_span_id`;
 - отсутствие строк `SECRET_*` (payload сообщений и SQL-литералов) в итоговом JSONL.
+
+### Диагностика фрагментации HTTP/1.1
+
+`OFFLINE=1 UREQ_SPLIT_STATUS=1 sh experiments/runtime-matrix/run.sh` разделяет
+строку статуса сразу после пробела в `HTTP/1.1 `. Ожидания остаются строгими,
+по два спана на запрос. Сенсор собирает первые 12 байт статуса отдельно для чтения и записи.
+В обычном режиме стенд отправляет весь ответ одним вызовом write_all.
+
+
+### Расширенный прогон с Redis и PostgreSQL
+
+```sh
+sh experiments/runtime-matrix/run-coverage.sh
+# После загрузки образов и зависимостей
+OFFLINE=1 sh experiments/runtime-matrix/run-coverage.sh
+```
+
+Скрипт проверяет девять основных приложений, дополнительные режимы tonic, SQLite и ureq,
+затем [Redis](redis-app/README.md) и [PostgreSQL](pg-app/README.md). Для БД создаются
+изолированные контейнеры без публикации портов. Существующие экземпляры не используются.
+
+- Для tonic по умолчанию клиент не задаёт traceparent. В пределах одного процесса агент сопоставляет активный h2c-поток с обратной парой loopback-адресов и портов, тем же номером потока, методом и путём. При включённой инъекции W3C агент может дополнить первый полный HEADERS в writev заголовком traceparent. Вариант `TONIC_AUTO_CONTEXT=0` проверяет явный W3C-контекст.
+- `SQLITE_BLOCKING=1` запускает два обработчика на разных потоках с барьером. Строка запроса и заголовки читаются раздельно. Каждый поток выполняет запросы обоих драйверов.
+- `REDIS_BLOCKING=1 sh experiments/runtime-matrix/redis-app/run.sh` проверяет блокирующие чтения HTTP и повторное использование одного подключения к Redis.
+
+Межпроцессный тест `sh experiments/runtime-matrix/tonic-app/run-pair.sh` запускает два агента.
+Автоматическая вставка проверена для первого unary POST по h2c в одном элементе writev.
+В режиме `TONIC_AUTO_CONTEXT=0` проверяются исходные идентификаторы W3C.
+Режим `SQLITE_REUSE=1` проверяет три последовательных запроса на одном соединении SQLx.
+Оба теста входят в run-coverage.sh. Проверено на Linux ARM64 с glibc без TLS.
+
+## Отдельная матрица баз данных
+
+`sh experiments/runtime-matrix/run-databases.sh` последовательно запускает
+[MySQL](mysql-app/README.md), [MongoDB](mongo-app/README.md),
+[ScyllaDB](scylla-app/README.md) и [ClickHouse](clickhouse-app/README.md).
+Для первого запуска нужны место для четырёх образов и доступ к сети.
+Для запуска одного сервиса используйте run.sh соответствующего каталога.
+Для ScyllaDB выполняются оба варианта, с отдельными сессиями и с одной общей.
+Режим SCYLLA_SHARED=1 включает дополнительный перехват копирования буферов CQL.
+
+## Брокеры сообщений
+
+`sh experiments/runtime-matrix/broker-app/run.sh` проверяет Apache Kafka, RabbitMQ и
+NATS JetStream. В режиме `BROKER_AUTO=1` два HTTP-запроса используют общий
+producer без явного traceparent в приложении. [Команды запуска и ограничения](broker-app/README.md).
+
+## HTTP-фреймворки и клиенты
+
+[web-app](web-app/README.md) проверяет warp, Rocket, Salvo, Poem и Tide с isahc и Surf.
+Клиент выполняет два запроса по одному соединению. В режиме WEB_TLS=1 локальный
+прокси завершает TLS и передаёт HTTP/1.1 приложению.
+
+`sh experiments/runtime-matrix/run-web-brokers.sh` выполняет обе матрицы в двух
+режимах. Для полностью автономного повтора после загрузки образов и зависимостей
+задайте `OFFLINE=1`.
+
+## Конкурентные публикации, MQTT и SQL Server
+
+После сборки агента и сенсоров выполните из корня проекта
+
+```sh
+sh experiments/runtime-matrix/run-broker-data.sh
+DATA_TLS=1 sh experiments/runtime-matrix/run-data.sh mqtt-app
+sh experiments/runtime-matrix/run-data.sh tds-app
+```
+
+Первый скрипт запускает [конкурентные сценарии брокеров](broker-app/README.md),
+Mosquitto по TCP и через локальный TLS-прокси, затем тестовый сервер TDS.
+При принятой лицензии SQL Server Developer переменная `ACCEPT_EULA=Y`
+добавляет реальный SQL Server 2022 в общую матрицу или выбирает его при
+отдельном запуске tds-app. Контейнер linux/amd64 запускается без сети
+хоста со случайным паролем. Только для этого стенда tiberius доверяет
+самоподписанному сертификату SQL Server. Обычный сценарий требует TLS для всего соединения. При `ACCEPT_EULA=Y`
+матрица дополнительно запускает `MARS=1`. В этом изолированном тесте
+tiberius 0.12.3 шифрует вход, а тестовый адаптер включает MARS при PRELOGIN
+и отправляет два SQL Batch по разным SMP-сессиям открытым текстом. Публичный
+API tiberius 0.12.3 не предоставляет MARS. Агент разбирает трафик пассивно
+и не изменяет настройки шифрования приложения.
+
+Сенсоры `mqtt` и `tds` включены по умолчанию. Для распознавания нужен
+начальный пакет соединения. Для MQTT 3.1.1 и 5 проверены PUBLISH с QoS 0, 1 и 2,
+PUBACK, повторы DUP, PUBREC, PUBREL и PUBCOMP. В MQTT 5 длина свойств
+исключается из размера сообщения, код отказа экспортируется числом.
+Поддерживаются публикации с явным именем темы. Лимит пакета 64 КиБ. В тесте rumqttc опрашивает
+event loop в задаче HTTP-обработчика. Обе стороны MQTT наследуют локальный
+контекст. Агент не меняет тело сообщения для передачи контекста между
+процессами. Декодер TDS отслеживает один запрос на соединение или на каждую
+логическую сессию MARS. FIN закрывает незавершённый запрос с ошибкой.
+В спаны попадают разрешённая операция и, когда распознан ERROR, номер ошибки.
+Проверки отклоняют спаны с тестовыми паролями, параметрами или телом сообщения.

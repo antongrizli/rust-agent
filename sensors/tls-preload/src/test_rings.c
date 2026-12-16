@@ -14,6 +14,9 @@ static inline ssize_t raw_write(int fd, const void *buf, size_t len)
 
 #include "tls_rings.h"
 #include "peer_cache.h"
+#include "http_status.h"
+#include "h2_vectored.h"
+#include "cql_rows.h"
 #include "quic_ids.h"
 
 struct worker_arg {
@@ -106,8 +109,67 @@ static void test_quic_ids(void)
     assert(!quic_ids(dst, (uint8_t[]){0x17,3,3,0,40}, 5));
 }
 
+static void test_split_status(void)
+{
+    const uint8_t response[] = "HTTP/1.1 503 Busy\r\nSECRET";
+    uint8_t out[12];
+    for (size_t split = 1; split < 12; split++) {
+        unsigned state = 0;
+        assert(status_fragment(&state, response, split, out) == 1);
+        assert(status_fragment(&state, response + split, sizeof(response) - split, out) == 2);
+        assert(!memcmp(out, response, 12) && !state);
+    }
+    unsigned state = 0;
+    assert(!status_fragment(&state, response, 12, out));
+    assert(status_fragment(&state, response, 9, out) == 1);
+    assert(status_fragment(&state, response + 9, 1, out) == 1);
+    assert(!status_fragment(&state, (const uint8_t *)"xx", 2, out) && !state);
+}
+
+static void test_cql_rows(void)
+{
+    uint8_t frames[6401] = {0x84, 0, 0, 1, 8, 0, 0, 0x18, 0x57, 0, 0, 0, 2};
+    memcpy(frames + 13, "SECRET_row", 10);
+    memcpy(frames + 6240, (uint8_t[]){0x84, 0, 0, 0, 8, 0, 0, 0, 152, 0, 0, 0, 2}, 13);
+    uint8_t out[CAP];
+    assert(compact_cql_rows(frames, sizeof(frames), out, CAP) == 26);
+    assert(out[3] == 1 && out[8] == 4 && out[12] == 2 && out[16] == 0 && out[21] == 4);
+    assert(!memmem(out, 26, "SECRET", 6));
+    assert(!compact_cql_rows(frames, sizeof(frames) - 1, out, CAP));
+    assert(!compact_cql_rows(frames, sizeof(frames), out, 25));
+    frames[1] = 1;
+    assert(!compact_cql_rows(frames, sizeof(frames), out, CAP));
+}
+
+static void test_h2_retry(void)
+{
+    uint8_t frame[] = {0,0,17,1,4,0,0,0,1,0x83};
+    uint8_t buf[CAP] = {0};
+    memcpy(buf, frame, 10);
+    memcpy(buf + 10, "application/grpc", 16);
+    assert(tonic_headers(buf, 26));
+    assert(!tonic_headers(buf, 25));
+    memcpy(buf + 26, "traceparent", 11);
+    buf[2] = 28;
+    assert(!tonic_headers(buf, 37));
+    for (size_t split = 1; split < 95; split++) {
+        struct h2_retry s = {.cookie = 1, .original = 26, .length = {0,0,86}};
+        memset(s.field, 'X', 69);
+        uint8_t full[CAP], retry[CAP];
+        assert(h2_retry_data(&s, buf, 26, full) == 95);
+        ssize_t used = h2_progress(&s, split);
+        assert(used > 0 && used < 26);
+        size_t n = h2_retry_data(&s, buf + used, 26 - used, retry);
+        assert(n == 95 - split && !memcmp(retry, full + split, n));
+        assert(h2_progress(&s, n) + used == 26 && !s.cookie);
+    }
+}
+
 int main(void)
 {
+    test_h2_retry();
+    test_cql_rows();
+    test_split_status();
     test_quic_ids();
     test_peer_identity();
     int pfd[2];

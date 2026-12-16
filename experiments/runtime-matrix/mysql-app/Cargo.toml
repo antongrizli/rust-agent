@@ -1,0 +1,11 @@
+[package]
+name = "mysql-app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+mysql = { version = "26", default-features = false, features = ["minimal-rust"] }
+mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync"] }

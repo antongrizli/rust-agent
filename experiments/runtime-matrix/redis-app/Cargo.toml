@@ -1,0 +1,10 @@
+[package]
+name = "redis-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
+redis = { version = "0.29", default-features = false, features = ["disable-client-setinfo"] }
+
+[workspace]

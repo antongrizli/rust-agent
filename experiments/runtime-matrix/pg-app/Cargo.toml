@@ -1,0 +1,12 @@
+[package]
+name = "pg-app"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+diesel = { version = "2", default-features = false, features = ["postgres", "r2d2"] }
+sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }

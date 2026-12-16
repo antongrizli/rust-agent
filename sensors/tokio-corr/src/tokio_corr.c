@@ -325,6 +325,33 @@ static void drop_task(word p) {
 
 #include "http1_pool.h"
 
+/* A payload can be copied more than once. Do not consume a Tokio task
+ * hint and do not block inside a libc copy. */
+int rust_agent_peek_owner(const void *p, char *tid, char *sid, uint8_t *flags) {
+  uint32_t i = hint_idx((word)p);
+  if (!p || __atomic_load_n(&spawn_hints[i].key, __ATOMIC_ACQUIRE) != (word)p ||
+      pthread_mutex_trylock(&hint_stripes[i & 63]))
+    return 0;
+  struct task_ctx ctx = spawn_hints[i].ctx;
+  int hit = __atomic_load_n(&spawn_hints[i].key, __ATOMIC_RELAXED) == (word)p;
+  pthread_mutex_unlock(&hint_stripes[i & 63]);
+  if (!hit || ctx.valid != 1) return 0;
+  memmove(tid, ctx.trace_id, 33);
+  memmove(sid, ctx.span_id, 17);
+  *flags = ctx.flags;
+  return 1;
+}
+
+int rust_agent_buffer_owner(const void *p, char *tid, char *sid, uint8_t *flags) {
+  struct task_ctx ctx;
+  if (!take_spawn_hint((word)p, &ctx) || ctx.valid != 1)
+    return 0;
+  memcpy(tid, ctx.trace_id, 33);
+  memcpy(sid, ctx.span_id, 17);
+  *flags = ctx.flags;
+  return 1;
+}
+
 /* -1: conventional TLS, 0: unresolved driver, 1: per-request context. */
 __attribute__((visibility("default"))) int
 rust_agent_http1_parent(char *tid, char *sid, uint8_t *flags, int consume) {
@@ -438,6 +465,7 @@ static void observed_poll(word *task) {
  * malloc/free wrapping (exporting malloc sets musl's malloc_replaced flag and makes RTLD_NEXT NULL). */
 static int (*real_align)(void **, size_t, size_t);
 #ifdef __GLIBC__
+static void *(*real_realloc)(void *, size_t);
 static void *(*real_malloc)(size_t);
 static void (*real_free)(void *);
 #endif
@@ -448,6 +476,7 @@ static int alloc_ready;
 static void resolve_alloc(void) {
   real_align = dlsym(RTLD_NEXT, "posix_memalign");
 #ifdef __GLIBC__
+  real_realloc = dlsym(RTLD_NEXT, "realloc");
   real_malloc = dlsym(RTLD_NEXT, "malloc");
   real_free = dlsym(RTLD_NEXT, "free");
 #endif
@@ -479,11 +508,13 @@ int posix_memalign(void **out, size_t align, size_t size) {
 }
 
 #if defined(__GLIBC__) && !defined(TOKIO_CORR_UNIT_TEST)
+extern void rust_agent_forget_message(const void *) __attribute__((weak));
 void *malloc(size_t size) {
   ensure_alloc();
   if (!real_malloc)
     return NULL;
   void *p = real_malloc(size);
+  if (rust_agent_forget_message && size >= 16) rust_agent_forget_message(p);
   if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
                        size >= 16 && size <= 16384, 0)) {
     record_spawn_hint((word)p, &current.ctx);
@@ -491,6 +522,22 @@ void *malloc(size_t size) {
                               size >= large_alloc_threshold_bytes, 0)) {
     record_large_alloc(size);
   }
+  return p;
+}
+
+/* Serialized CQL requests may grow while still on the submitting task. */
+void *realloc(void *ptr, size_t size) {
+  ensure_alloc();
+  if (!real_realloc) { errno = ENOMEM; return NULL; }
+  struct task_ctx owner = {0};
+  int had = ptr && active_mask && take_spawn_hint((word)ptr, &owner);
+  void *p = real_realloc(ptr, size);
+  if (rust_agent_forget_message && p != ptr) rust_agent_forget_message(p);
+  if (!p && size && had)
+    record_spawn_hint((word)ptr, &owner);
+  if (p && active_mask && size >= 16 && size <= 16384 &&
+      (had || current.ctx.valid == 1))
+    record_spawn_hint((word)p, had ? &owner : &current.ctx);
   return p;
 }
 
@@ -524,6 +571,8 @@ static void resolve_pthread(void) {
   real_syscall = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
 }
 
+#include "sqlite_dispatch.h"
+
 /* Intercepts contended futex waits used by modern Rust std::sync::Mutex (1.62+) and parking_lot.
  * Uncontended locks stay in userspace CAS and never invoke SYS_futex (0% fast-path overhead).
  * Filters timeout == NULL to ignore timed condvar/park sleeps and capture genuine lock waits. */
@@ -549,6 +598,30 @@ long syscall(long number, ...) {
     in_lock_hook = 0;
     errno = ENOSYS;
     return -1;
+  }
+  if (active_mask && number == SYS_futex && a1) {
+    if (a2 == (FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG) &&
+        (uint32_t)a3 == UINT32_MAX && !a4 && !current.task) {
+      char name[16] = {0};
+      if (!pthread_getname_np(pthread_self(), name, sizeof(name)) &&
+          !strcmp(name, "sqlx-sqlite-wor") && sqlite_wait_begin((word)a1)) {
+        long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
+        int saved = errno;
+        struct task_ctx next = {0};
+        /* A missed wake must invalidate the previous request too. */
+        sqlite_wait_end((word)a1, &next);
+        thread_ctx = next;
+        apply_tls_ctx(&thread_ctx);
+        in_lock_hook = 0;
+        errno = saved;
+        return rc;
+      }
+    } else if (a2 == (FUTEX_WAKE | FUTEX_PRIVATE_FLAG) && a3 == 1 &&
+               __atomic_load_n(&sqlite_wait_count, __ATOMIC_ACQUIRE)) {
+      struct task_ctx sender = {0};
+      capture_active_ctx(&sender);
+      sqlite_deliver((word)a1, &sender);
+    }
   }
   int is_futex_lock_wait = 0;
   if (number == SYS_futex && lock_wait_threshold_ns && a4 == 0 /* timeout == NULL */) {
@@ -631,6 +704,41 @@ int fdatasync(int fd) {
   record_blocking_fsync(fd, tc_now_mono_ns() - t0);
   return rc;
 }
+
+#ifdef __GLIBC__
+#include <threads.h>
+/* glibc's C11 entrypoint bypasses the public pthread_create symbol. */
+struct c11_start {
+  thrd_start_t fn;
+  void *arg;
+  struct task_ctx ctx;
+};
+
+static int start_c11(void *data) {
+  struct c11_start start = *(struct c11_start *)data;
+  free(data);
+  thread_ctx = start.ctx;
+  apply_tls_ctx(&thread_ctx);
+  int result = start.fn(start.arg);
+  thread_ctx = (struct task_ctx){0};
+  apply_tls_ctx(NULL);
+  return result;
+}
+
+int thrd_create(thrd_t *thread, thrd_start_t fn, void *arg) {
+  int (*create)(thrd_t *, thrd_start_t, void *) = dlsym(RTLD_NEXT, "thrd_create");
+  if (!create) return thrd_error;
+  struct task_ctx ctx = {0};
+  if (!active_mask || !capture_active_ctx(&ctx))
+    return create(thread, fn, arg);
+  struct c11_start *start = malloc(sizeof(*start));
+  if (!start) return create(thread, fn, arg);
+  *start = (struct c11_start){fn, arg, ctx};
+  int rc = create(thread, start_c11, start);
+  if (rc != thrd_success) free(start);
+  return rc;
+}
+#endif
 
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                    void *(*start_routine)(void *), void *arg) {

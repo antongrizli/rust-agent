@@ -30,12 +30,17 @@
 #include <unistd.h>
 
 #include "peer_cache.h"
+#include "cql_rows.h"
 #include "quic_ids.h"
 
 #define CAP 4096
+#include "h2_vectored.h"
+static struct h2_retry h2_retries[4096];
 
 static int out_fd = -1;
 static int inject_w3c = 0;
+static int broker_w3c;
+static uint64_t nats_cookies[4096];
 static int enable_openssl = 1;
 static int enable_plain = 1;
 static int capture_plain_http = 0;
@@ -46,7 +51,11 @@ static int enable_nats = 1;
 static int enable_kafka = 1;
 static int enable_rabbitmq = 1;
 static int enable_mongodb = 1;
+static int enable_mqtt=1,enable_tds=1;
+static uint64_t data_keys[4096];
+static unsigned char tds_ready[4096];
 static int enable_cql = 1;
+extern int rust_agent_cql_owner(const void *, size_t, char *, char *, uint8_t *) __attribute__((weak));
 static int enable_websocket = 1;
 static int enable_sqlite = 1;
 static int enable_quic = 1;
@@ -66,6 +75,8 @@ static uint8_t ws_fds[4096];
 static uint8_t mc_fds[4096];
 static uint8_t pg_fds[4096];
 static uint8_t redis_fds[4096];
+#include "http_status.h"
+static unsigned http_status_fds[2][4096];
 static uint8_t http_hdr_fds[4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
@@ -77,6 +88,25 @@ struct agent_tls_ctx {
 };
 
 static __thread struct agent_tls_ctx tls_ctx;
+
+/* A synchronous HTTP handler owns its thread until the final response.
+ * Keep this separate from Tokio poll state, which may be cleared while
+ * block_on starts its executor. Never infer ownership from a process-wide
+ * "last request". Validate the cookie even if another thread closed the fd. */
+static __thread struct agent_tls_ctx blocking_ctx;
+static __thread int blocking_fd = -1;
+static __thread uint64_t blocking_cookie;
+static __thread int blocking_has_traceparent;
+
+static int blocking_active(void)
+{
+    if (blocking_fd < 0)
+        return 0;
+    if (peer_socket_cookie(blocking_fd) == blocking_cookie)
+        return 1;
+    blocking_fd = -1;
+    return 0;
+}
 
 static inline ssize_t raw_write(int fd, const void *buf, size_t len)
 {
@@ -105,16 +135,20 @@ void rust_agent_clear_context(void)
 __attribute__((visibility("default")))
 int rust_agent_get_context(char *trace_id_out, char *span_id_out, uint8_t *flags_out)
 {
-    if (!tls_ctx.active)
-        return 0;
+    const struct agent_tls_ctx *ctx = &tls_ctx;
+    if (!ctx->active) {
+        if (!blocking_active())
+            return 0;
+        ctx = &blocking_ctx;
+    }
     if (trace_id_out) {
-        memcpy(trace_id_out, tls_ctx.trace_id, 33);
+        memcpy(trace_id_out, ctx->trace_id, 33);
     }
     if (span_id_out) {
-        memcpy(span_id_out, tls_ctx.span_id, 17);
+        memcpy(span_id_out, ctx->span_id, 17);
     }
     if (flags_out) {
-        *flags_out = tls_ctx.flags;
+        *flags_out = ctx->flags;
     }
     return 1;
 }
@@ -317,9 +351,11 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     char one_tid[33], one_sid[17];
     uint8_t one_flags = 1;
     int use_one = 0;
-    int parent = dir == 'W' && http1_parent && is_http1_request(buf, len)
+    uintptr_t tag = (uintptr_t)key >> 48;
+    int data = tag == 0x4d35 || tag == 0x4d51 || tag == 0x5444;
+    int parent = !data && dir == 'W' && http1_parent && is_http1_request(buf, len)
         ? http1_parent(one_tid, one_sid, &one_flags, 1) : -1;
-    if (dir == 'R' && key != (const void *)0x7 && tokio_active && tokio_bind && tokio_active() != 0) {
+    if (!data && dir == 'R' && key != (const void *)0x7 && tokio_active && tokio_bind && tokio_active() != 0) {
         if (is_http1_request(buf, len)) {
             char tid[33], sid[17];
             uint8_t fl = 1;
@@ -360,6 +396,15 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
         use_one = 1;
     }
     int use_tls = tls_ctx.active && parent < 0;
+    if (!use_tls && !use_one && blocking_fd >= 0 &&
+        ((dir == 'R' && (uintptr_t)key == (0x100000000ULL | (uint32_t)blocking_fd)) ||
+         (dir == 'W' && ((len >= 5 && !memcmp(buf, "SQLI ", 5)) ||
+                         ((uintptr_t)key >> 32 == 1 && (uint32_t)(uintptr_t)key != (uint32_t)blocking_fd)))) && blocking_active()) {
+        memcpy(one_tid, blocking_ctx.trace_id, sizeof(one_tid));
+        memcpy(one_sid, blocking_ctx.span_id, sizeof(one_sid));
+        one_flags = blocking_ctx.flags;
+        use_one = 1;
+    }
     if (enable_binary_events) {
         int has_ctx = use_tls ? 1 : (use_one ? 1 : 0);
         const char *ctid = use_tls ? tls_ctx.trace_id : one_tid;
@@ -602,8 +647,7 @@ static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t 
 }
 
 /* ---------- 1. Standard LD_PRELOAD interposition for OpenSSL / native-tls ---------- */
-typedef int (*ssl_write_fn)(void *, const void *, int);
-typedef int (*ssl_write_ex_fn)(void *, const void *, size_t, size_t *);
+#include "ssl_retry.h"
 typedef int (*ssl_read_fn)(void *, void *, int);
 typedef int (*ssl_read_ex_fn)(void *, void *, size_t, size_t *);
 
@@ -612,6 +656,8 @@ static ssl_write_ex_fn real_ssl_write_ex;
 static ssl_read_fn real_ssl_read;
 static ssl_read_ex_fn real_ssl_read_ex;
 
+#include "ssl_data.h"
+
 int SSL_write(void *ssl, const void *buf, int num)
 {
     if (!real_ssl_write)
@@ -619,15 +665,14 @@ int SSL_write(void *ssl, const void *buf, int num)
     if (!real_ssl_write)
         return -1;
     if (enable_openssl && num > 0) {
-        size_t mod_len = 0;
-        uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, (size_t)num, &mod_len);
-        if (mod) {
-            emit_event('W', mod, mod_len, ssl);
-            int r = real_ssl_write(ssl, mod, (int)mod_len);
-            free(mod);
-            return (r == (int)mod_len) ? num : r;
+        struct ssl_data *s = ssl_prepare(ssl, buf, num);
+        if (s) {
+            int r = ssl_flush(ssl, &s->tx, real_ssl_write, NULL);
+            return r == 1 ? (int)ssl_complete(ssl, s) : r;
         }
-        emit_event('W', (const uint8_t *)buf, (size_t)num, ssl);
+        int r = real_ssl_write(ssl,buf,num);
+        if (r > 0) ssl_capture(ssl,'W',buf,r);
+        return r;
     }
     return real_ssl_write(ssl, buf, num);
 }
@@ -639,18 +684,15 @@ int SSL_write_ex(void *ssl, const void *buf, size_t num, size_t *written)
     if (!real_ssl_write_ex)
         return 0;
     if (enable_openssl && num > 0) {
-        size_t mod_len = 0;
-        uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, num, &mod_len);
-        if (mod) {
-            emit_event('W', mod, mod_len, ssl);
-            size_t w = 0;
-            int r = real_ssl_write_ex(ssl, mod, mod_len, &w);
-            free(mod);
-            if (written)
-                *written = (r == 1 && w == mod_len) ? num : w;
+        struct ssl_data *s = ssl_prepare(ssl, buf, num);
+        if (s) {
+            int r = ssl_flush(ssl, &s->tx, NULL, real_ssl_write_ex);
+            if (r == 1) *written = ssl_complete(ssl, s);
             return r;
         }
-        emit_event('W', (const uint8_t *)buf, num, ssl);
+        int r = real_ssl_write_ex(ssl,buf,num,written);
+        if (r == 1 && written) ssl_capture(ssl,'W',buf,*written);
+        return r;
     }
     return real_ssl_write_ex(ssl, buf, num, written);
 }
@@ -661,7 +703,7 @@ int SSL_read(void *ssl, void *buf, int num)
         real_ssl_read = (ssl_read_fn)dlsym(RTLD_NEXT, "SSL_read");
     int r = real_ssl_read ? real_ssl_read(ssl, buf, num) : -1;
     if (enable_openssl && r > 0)
-        emit_event('R', (const uint8_t *)buf, (size_t)r, ssl);
+        ssl_capture(ssl,'R',buf,r);
     return r;
 }
 
@@ -671,7 +713,7 @@ int SSL_read_ex(void *ssl, void *buf, size_t num, size_t *readbytes)
         real_ssl_read_ex = (ssl_read_ex_fn)dlsym(RTLD_NEXT, "SSL_read_ex");
     int r = real_ssl_read_ex ? real_ssl_read_ex(ssl, buf, num, readbytes) : 0;
     if (enable_openssl && r == 1 && readbytes && *readbytes > 0)
-        emit_event('R', (const uint8_t *)buf, *readbytes, ssl);
+        ssl_capture(ssl,'R',buf,*readbytes);
     return r;
 }
 
@@ -917,6 +959,21 @@ static void maybe_emit_peer(int fd, uint64_t cookie)
         return;
     char rec[128];
     int n = snprintf(rec, sizeof(rec), "PEER %s %u", ip, (unsigned)port);
+    /* Only a loopback h2c socket needs a local endpoint. No on-wire changes. */
+    if (h2c_fds[fd] && (!strncmp(ip, "127.", 4) || !strcmp(ip, "::1"))) {
+        struct sockaddr_storage local;
+        socklen_t size = sizeof(local);
+        char host[INET6_ADDRSTRLEN];
+        if (!getsockname(fd, (struct sockaddr *)&local, &size) && local.ss_family == ss.ss_family) {
+            struct sockaddr_in *v4 = (struct sockaddr_in *)&local;
+            struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&local;
+            int ipv4 = local.ss_family == AF_INET;
+            if (inet_ntop(local.ss_family, ipv4 ? (void *)&v4->sin_addr : (void *)&v6->sin6_addr,
+                          host, sizeof(host)))
+                n = snprintf(rec, sizeof(rec), "PEER %s %u %s %u", ip, (unsigned)port, host,
+                             (unsigned)ntohs(ipv4 ? v4->sin_port : v6->sin6_port));
+        }
+    }
     if (n > 0) {
         /* Retry on the next I/O if the ring was full during publication. */
         unsigned long before = atomic_load_explicit(&tls_ring_dropped, memory_order_relaxed);
@@ -926,10 +983,48 @@ static void maybe_emit_peer(int fd, uint64_t cookie)
     }
 }
 
+/* Identify MQTT 3.1.1 and TDS once, without exporting the handshake.
+ * Keep fragments on a per-socket key across fd reuse. */
+static int data_protocol(char dir,int fd,const uint8_t *buf,size_t len) {
+    if(fd>=4096) return 0;
+    uint64_t key=data_keys[fd];
+    if(!key){
+        if(dir!='W' || len<8) return 0;
+        uint64_t tag;
+        if(enable_mqtt && mqtt_connect(buf,len)){
+            tag=mqtt_connect(buf,len)=='V' ? 0x4d35 : 0x4d51;
+        }else if(enable_tds && buf[0]==0x12 && buf[1]==1 && len>=14 &&
+                 buf[8]==0 && buf[11]==0 && buf[12]==6){
+            tag=0x5444;
+        }else return 0;
+        if(!is_tcp_socket(fd)) return 0;
+        uint64_t cookie=peer_socket_cookie(fd);
+        if(!cookie) return 0;
+        data_keys[fd]=(tag<<48)|(cookie&0xffffffffffffULL);
+        tds_ready[fd]=0;
+        return 1;
+    }
+    if((key>>48)==0x5444 && !tds_ready[fd]){
+        if(dir!='W' || (buf[0]!=1 && buf[0]!=3 && buf[0]!=0x53)) return 1;
+        tds_ready[fd]=1;
+    }
+    while(len){
+        size_t used=len>CAP?CAP:len;
+        emit_event(dir,buf,used,(const void *)(uintptr_t)key);
+        buf+=used;
+        len-=used;
+    }
+    return 1;
+}
+
 static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
 {
     if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len == 0)
         return;
+    if (data_protocol(dir,fd,buf,len)) return;
+    if (broker_w3c && enable_nats && dir == 'R' && fd < 4096 && len >= 6 &&
+        !memcmp(buf, "INFO {", 6) && memmem(buf, len, "\"headers\":true", 14))
+        nats_cookies[fd] = peer_socket_cookie(fd);
     if (enable_websocket && fd < 4096 && ws_fds[fd]) {
         emit_event(dir, buf, len, plain_fd_key(fd));
         return;
@@ -944,6 +1039,7 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             is_h2c = 1;
         } else if (len >= 24 && memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0 && is_tcp_socket(fd)) {
             h2c_fds[fd] = 1;
+            maybe_emit_peer(fd, peer_socket_cookie(fd));
             emit_event(dir, buf, len, plain_fd_key(fd));
             return;
         }
@@ -991,6 +1087,32 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     int is_cql = 0;
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && enable_cql && fd < 4096) {
         if (cql_fds[fd]) {
+            if (dir == 'W' && rust_agent_cql_owner && len <= CAP) {
+                size_t off = 0;
+                while (len - off >= 9 && (buf[off] == 4 || buf[off] == 5)) {
+                    const uint8_t *p = buf + off;
+                    size_t n = 9ULL + ((size_t)p[5]<<24) + (p[6]<<16) + (p[7]<<8) + p[8];
+                    if (n > len - off) break;
+                    struct agent_tls_ctx prev = tls_ctx, owner = {0};
+                    if (rust_agent_cql_owner(p,n,owner.trace_id,owner.span_id,&owner.flags)) {
+                        owner.active = 1;
+                        tls_ctx = owner;
+                    }
+                    emit_event(dir, p, n, plain_fd_key(fd));
+                    tls_ctx = prev;
+                    off += n;
+                }
+                if (off < len) emit_event(dir, buf+off, len-off, plain_fd_key(fd));
+                return;
+            }
+            if (dir == 'R' && len > CAP) {
+                uint8_t compact[CAP];
+                size_t used = compact_cql_rows(buf, len, compact, sizeof(compact));
+                if (used) {
+                    emit_event(dir, compact, used, plain_fd_key(fd));
+                    return;
+                }
+            }
             is_cql = 1;
         } else if (dir == 'W' && looks_like_cql_req(buf, len) && is_tcp_socket(fd)) {
             cql_fds[fd] = 1;
@@ -1026,6 +1148,22 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
         emit_event(dir, buf, len, plain_fd_key(fd));
         return;
     }
+    uint8_t status[12];
+    if (capture_plain_http && fd < 4096 && !is_h2c && !is_mysql && !is_amqp &&
+        !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis) {
+        unsigned *slot = &http_status_fds[dir == 'W'][fd];
+        unsigned pending = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        if (pending || (len < 12 && buf[0] == 'H')) {
+            int result = status_fragment(&pending, buf, len, status);
+            __atomic_store_n(slot, pending, __ATOMIC_RELAXED);
+            if (result == 1)
+                return;
+            if (result == 2) {
+                buf = status;
+                len = sizeof(status);
+            }
+        }
+    }
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && len < 4)
         return;
     int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
@@ -1051,7 +1189,22 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
         if (tcp && fd < 4096)
             maybe_emit_peer(fd, cookie);
     }
+    if (is_http && dir == 'R' && is_http1_request(buf, len) && cookie &&
+        !tls_ctx.active && !(fcntl(fd, F_GETFL) & O_NONBLOCK)) {
+        blocking_fd = fd;
+        blocking_cookie = cookie;
+        blocking_ctx.flags = 1;
+        blocking_has_traceparent = parse_http1_traceparent(buf, len, blocking_ctx.trace_id, &blocking_ctx.flags);
+        if (!blocking_has_traceparent)
+            fast_rand_hex(blocking_ctx.trace_id, 16);
+        fast_rand_hex(blocking_ctx.span_id, 8);
+    } else if (is_http_cont && fd == blocking_fd && cookie == blocking_cookie && !blocking_has_traceparent) {
+        blocking_has_traceparent = parse_http1_traceparent(buf, len, blocking_ctx.trace_id, &blocking_ctx.flags);
+    }
     emit_event(dir, buf, len, plain_fd_key(fd));
+    if (dir == 'W' && fd == blocking_fd && len >= 12 && !memcmp(buf, "HTTP/1.", 7)
+        && (buf[9] != '1' || !memcmp(buf + 9, "101", 3)))
+        blocking_fd = -1;
 }
 
 /* ---------- 1c. In-process SQLite C ABI interposition (rusqlite / sqlx / libsql) ---------- */
@@ -1302,6 +1455,28 @@ static pq_exec_fn real_PQexec;
 static pq_exec_params_fn real_PQexecParams;
 static pq_prepare_fn real_PQprepare;
 static pq_exec_prepared_fn real_PQexecPrepared;
+
+/* Capture connection timing only. Never copy or export the DSN. */
+void *PQconnectdb(const char *dsn)
+{
+    void *(*connect_db)(const char *) = dlsym(RTLD_NEXT, "PQconnectdb");
+    if (!connect_db)
+        return NULL;
+    if (!enable_postgres || out_fd < 0)
+        return connect_db(dsn);
+    uint64_t start = now_mono_ns();
+    void *conn = connect_db(dsn);
+    uint64_t elapsed = now_mono_ns() - start;
+    pq_socket_fn socket_fd = (pq_socket_fn)dlsym(RTLD_NEXT, "PQsocket");
+    int fd = conn && socket_fd ? socket_fd(conn) : -1;
+    if (fd >= 3 && fd < 4096 && is_tcp_socket(fd)) {
+        char event[48];
+        int n = snprintf(event, sizeof(event), "PGOPEN %llu", (unsigned long long)elapsed);
+        if (n > 0 && (size_t)n < sizeof(event))
+            emit_event('W', (const uint8_t *)event, (size_t)n, plain_fd_key(fd));
+    }
+    return conn;
+}
 
 static int pq_already_captured_on_wire(void *conn)
 {
@@ -1562,24 +1737,34 @@ int _Unwind_RaiseException(void *exc)
     return real_unwind_raise ? real_unwind_raise(exc) : 5;
 }
 
+#include "broker_send.h"
+
 typedef int (*close_fn)(int);
 static close_fn real_close;
 
 int close(int fd)
 {
+    if (fd == blocking_fd)
+        blocking_fd = -1;
     if (!real_close)
         real_close = (close_fn)dlsym(RTLD_NEXT, "close");
     if (fd >= 0 && fd < 4096) {
+        if (broker_w3c) broker_clear(fd);
+        nats_cookies[fd] = 0;
         h2c_fds[fd] = 0;
+        h2_retries[fd].cookie = 0;
         mysql_fds[fd] = 0;
         amqp_fds[fd] = 0;
         mongodb_fds[fd] = 0;
         cql_fds[fd] = 0;
+        data_keys[fd] = 0;
         ws_fds[fd] = 0;
         mc_fds[fd] = 0;
         kafka_fds[fd] = 0;
         pg_fds[fd] = 0;
         redis_fds[fd] = 0;
+        for (int i = 0; i < 2; ++i)
+            __atomic_store_n(&http_status_fds[i][fd], 0, __ATOMIC_RELAXED);
         http_hdr_fds[fd] = 0;
         peer_cache_store(fd, 0);
     }
@@ -1600,6 +1785,82 @@ static read_fn real_read_fn;
 static writev_fn real_writev;
 static readv_fn real_readv;
 
+/* librdkafka uses scatter/gather I/O even for a single segment. */
+static void observe_kafka_msg(int fd, const struct msghdr *msg, ssize_t n, char dir)
+{
+    if (!enable_plain || !enable_kafka || fd < 3 || fd >= 4096 ||
+        fd == out_fd || n <= 0 || !msg || (dir == 'R' && !kafka_fds[fd]))
+        return;
+    uint8_t flat[CAP];
+    size_t total = 0, limit = (size_t)n > CAP ? CAP : (size_t)n;
+    for (size_t i = 0; i < msg->msg_iovlen && total < limit; ++i) {
+        size_t take = msg->msg_iov[i].iov_len;
+        if (take > limit-total) take = limit-total;
+        if (take) memcpy(flat+total, msg->msg_iov[i].iov_base, take);
+        total += take;
+    }
+    if (total && (kafka_fds[fd] || looks_like_kafka_req(flat,total)))
+        maybe_emit_plain(dir, fd, flat, total);
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+    static ssize_t (*real)(int, const struct msghdr *, int);
+    if (!real) real = dlsym(RTLD_NEXT, "sendmsg");
+    if (!real) { errno = ENOSYS; return -1; }
+    if (broker_w3c && fd >= 3 && fd < 4096 && kafka_fds[fd] && msg && !msg->msg_name && !msg->msg_controllen && msg->msg_iovlen<=128) {
+        uint8_t flat[CAP];
+        size_t used=0;
+        for (size_t j=0;j<msg->msg_iovlen;j++) {
+            size_t size=msg->msg_iov[j].iov_len;
+            if(size>CAP-used){used=0;break;}
+            if(size) memcpy(flat+used,msg->msg_iov[j].iov_base,size);
+            used+=size;
+        }
+        ssize_t r=broker_send(fd,flat,used,flags,msg->msg_iov,msg->msg_iovlen);
+        if(r!=-2) return r;
+    }
+    ssize_t n = real(fd,msg,flags);
+    int saved = errno;
+    observe_kafka_msg(fd,msg,n,'W');
+    errno = saved;
+    return n;
+}
+
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    static ssize_t (*real)(int, struct msghdr *, int);
+    if (!real) real = dlsym(RTLD_NEXT, "recvmsg");
+    if (!real) { errno = ENOSYS; return -1; }
+    ssize_t n = real(fd,msg,flags);
+    int saved = errno;
+    if (!(flags & (MSG_PEEK | MSG_ERRQUEUE | MSG_TRUNC)))
+        observe_kafka_msg(fd,msg,n,'R');
+    errno = saved;
+    return n;
+}
+
+static int h2_retry_active(int fd)
+{
+    if (fd >= 4096 || !h2_retries[fd].cookie)
+        return 0;
+    if (peer_socket_cookie(fd) == h2_retries[fd].cookie)
+        return 1;
+    h2_retries[fd].cookie = 0;
+    return 0;
+}
+
+static ssize_t resume_h2(int fd, const uint8_t *buf, size_t len, int flags)
+{
+    uint8_t data[CAP];
+    struct h2_retry *s = &h2_retries[fd];
+    size_t n = h2_retry_data(s, buf, len, data);
+    ssize_t written = syscall(SYS_sendto, fd, data, n, flags, NULL, 0);
+    if (written > 0)
+        maybe_emit_plain('W', fd, data, (size_t)written);
+    return h2_progress(s, written);
+}
+
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
     if (!real_send)
@@ -1607,6 +1868,12 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
     if (!real_send)
         return -1;
     if (enable_plain && len > 0 && fd >= 3 && fd != out_fd) {
+        if (h2_retry_active(fd))
+            return resume_h2(fd, buf, len, flags);
+        if (broker_w3c) {
+            ssize_t r=broker_send(fd,buf,len,flags,NULL,0);
+            if(r!=-2) return r;
+        }
         if (inject_w3c) {
             size_t mod_len = 0;
             uint8_t *mod = maybe_inject_traceparent((const uint8_t *)buf, len, &mod_len);
@@ -1641,6 +1908,12 @@ ssize_t write(int fd, const void *buf, size_t len)
     if (!real_write_fn)
         return raw_write(fd, buf, len);
     if (enable_plain && len > 0 && fd >= 3 && fd != out_fd) {
+        if (h2_retry_active(fd))
+            return resume_h2(fd, buf, len, 0);
+        if (broker_w3c) {
+            ssize_t r=broker_send(fd,buf,len,0,NULL,0);
+            if(r!=-2) return r;
+        }
         if (inject_w3c && (is_http1_request((const uint8_t *)buf, len)
             || (enable_h2c && fd < 4096 && (h2c_fds[fd]
                 || (len >= 24 && memcmp(buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) == 0))))
@@ -1689,6 +1962,38 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
                 total += take;
             }
         }
+        if (total > 0 && h2_retry_active(fd))
+            return resume_h2(fd, flat, total, 0);
+        if (broker_w3c && total < CAP) {
+            ssize_t r=broker_send(fd,flat,total,0,iov,iovcnt);
+            if(r!=-2) return r;
+        }
+        if (inject_w3c && iovcnt == 1 && total == iov[0].iov_len &&
+            fd < 4096 && h2c_fds[fd] && tonic_headers(flat, total)) {
+            uint64_t cookie = peer_socket_cookie(fd);
+            size_t wire_len = 0;
+            uint8_t *wire = cookie ? maybe_inject_h2_traceparent(flat, total, &wire_len) : NULL;
+            if (wire) {
+                struct iovec vec = { .iov_base = wire, .iov_len = wire_len };
+                ssize_t n = real_writev(fd, &vec, 1);
+                int saved = errno;
+                if (n > 0) {
+                    struct h2_retry *s = &h2_retries[fd];
+                    s->cookie = cookie;
+                    s->original = total;
+                    s->sent = 0;
+                    memcpy(s->length, wire, 3);
+                    memcpy(s->field, wire + total, sizeof(s->field));
+                    maybe_emit_plain('W', fd, wire, (size_t)n);
+                    n = h2_progress(s, n);
+                    if (n < 0)
+                        saved = errno;
+                }
+                free(wire);
+                errno = saved;
+                return n;
+            }
+        }
         if (total > 0)
             maybe_emit_plain('W', fd, flat, total);
     }
@@ -1703,13 +2008,18 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
         return -1;
     ssize_t r = real_readv(fd, iov, iovcnt);
     if (enable_plain && r > 0 && iov && iovcnt > 0 && fd >= 3 && fd != out_fd) {
-        uint8_t flat[CAP];
+        uint8_t local[CAP];
+        /* Let the CQL compactor inspect complete vectored batches. */
+        uint8_t *batch = fd < 4096 && cql_fds[fd] && r > CAP && r <= 65536
+            ? malloc((size_t)r) : NULL;
+        size_t limit = batch ? (size_t)r : CAP;
+        uint8_t *flat = batch ? batch : local;
         size_t rem = (size_t)r;
         size_t total = 0;
-        for (int i = 0; i < iovcnt && rem > 0 && total < CAP; i++) {
+        for (int i = 0; i < iovcnt && rem > 0 && total < limit; i++) {
             size_t take = iov[i].iov_len < rem ? iov[i].iov_len : rem;
-            if (take > CAP - total)
-                take = CAP - total;
+            if (take > limit - total)
+                take = limit - total;
             if (take > 0 && iov[i].iov_base) {
                 memcpy(flat + total, iov[i].iov_base, take);
                 total += take;
@@ -1718,14 +2028,42 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
         }
         if (total > 0)
             maybe_emit_plain('R', fd, flat, total);
+        free(batch);
     }
     return r;
+}
+
+#include "../../tokio-corr/src/nats_pad.h"
+extern int rust_agent_take_pad(const void *, char *, char *, uint8_t *) __attribute__((weak));
+static void patch_nats_padding(uint8_t *p, size_t n) {
+    struct nats_pad pad;
+    size_t pos=0;
+    while (pos<n && nats_padding(p+pos,n-pos,&pad)) {
+        uint8_t *hdr=p+pos+pad.value;
+        struct agent_tls_ctx owner={.active=1};
+        if (rust_agent_take_pad && rust_agent_take_pad(hdr,owner.trace_id,owner.span_id,&owner.flags)) {
+            char sid[17], value[69];
+            fast_rand_hex(sid,8);
+            snprintf(value,sizeof(value),"traceparent: 00-%.32s-%.16s-%02x",
+                     owner.trace_id,sid,owner.flags&1);
+            memcpy(hdr,value,68);
+            struct agent_tls_ctx prev=tls_ctx;
+            tls_ctx=owner;
+            emit_event('W',(const uint8_t *)sid,16,(void *)0x4e41000000000001ULL);
+            tls_ctx=prev;
+        }
+        pos+=pad.body+pad.size+2;
+    }
 }
 
 /* Safe fixed-length in-place W3C traceparent update for rustls AEAD buffers (in == out).
  * Preserves exact TLS record length and GCM/Poly1305 AAD (0 bytes added/removed). */
 static void maybe_patch_rustls_traceparent(uint8_t *buf, size_t len)
 {
+    if (broker_w3c && enable_nats && buf && len>90 && !memcmp(buf,"HPUB ",5)) {
+        patch_nats_padding(buf,len);
+        return;
+    }
     if (!inject_w3c || !buf || len < 70 || !is_http1_request(buf, len))
         return;
     pthread_once(&tokio_bridge_once, resolve_tokio_bridge);
@@ -2278,6 +2616,8 @@ static void agent_tls_preload_init(void)
     const char *inj = getenv("RUST_AGENT_INJECT_W3C");
     if (inj && inj[0] == '1')
         inject_w3c = 1;
+    const char *bw = getenv("RUST_AGENT_BROKER_W3C");
+    broker_w3c = inject_w3c && rust_agent_message_owner && bw && !strcmp(bw, "1");
     const char *d_ssl = getenv("RUST_AGENT_DISABLE_OPENSSL");
     if (d_ssl && d_ssl[0] == '1')
         enable_openssl = 0;
@@ -2293,6 +2633,8 @@ static void agent_tls_preload_init(void)
     const char *d_mongo = getenv("RUST_AGENT_DISABLE_MONGODB");
     if (d_mongo && d_mongo[0] == '1')
         enable_mongodb = 0;
+    enable_mqtt = !getenv("RUST_AGENT_DISABLE_MQTT");
+    enable_tds = !getenv("RUST_AGENT_DISABLE_TDS");
     const char *d_cql = getenv("RUST_AGENT_DISABLE_CQL");
     if (d_cql && d_cql[0] == '1')
         enable_cql = 0;

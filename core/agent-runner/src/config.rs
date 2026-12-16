@@ -34,6 +34,8 @@ pub struct SensorsConfig {
     pub rabbitmq: bool,
     pub mongodb: bool,
     pub cql: bool,
+    pub mqtt: bool,
+    pub tds: bool,
     pub websocket: bool,
     pub sqlite: bool,
     pub quic: bool,
@@ -66,6 +68,8 @@ impl Default for SensorsConfig {
             rabbitmq: true,
             mongodb: true,
             cql: true,
+            mqtt: true,
+            tds: true,
             websocket: true,
             sqlite: true,
             quic: true,
@@ -281,6 +285,8 @@ impl AgentConfig {
             if let Some(v) = s.get("rabbitmq").and_then(Value::as_bool) { self.sensors.rabbitmq = v; }
             if let Some(v) = s.get("mongodb").and_then(Value::as_bool) { self.sensors.mongodb = v; }
             if let Some(v) = s.get("cql").and_then(Value::as_bool) { self.sensors.cql = v; }
+            if let Some(v) = s.get("mqtt").and_then(Value::as_bool) { self.sensors.mqtt = v; }
+            if let Some(v) = s.get("tds").and_then(Value::as_bool) { self.sensors.tds = v; }
             if let Some(v) = s.get("websocket").and_then(Value::as_bool) { self.sensors.websocket = v; }
             if let Some(v) = s.get("sqlite").and_then(Value::as_bool) { self.sensors.sqlite = v; }
             if let Some(ms) = s.get("http3_fallback_wait_ms").and_then(Value::as_u64) {
