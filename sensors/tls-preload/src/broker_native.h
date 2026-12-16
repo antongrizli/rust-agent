@@ -1,5 +1,17 @@
-/* Linux AArch64 release profiles. Only accept unique instruction sequences
+/* Linux release profiles. Only accept unique instruction sequences
  * in the main executable. Zero denotes a relocatable BL instruction. */
+#if defined(__aarch64__)
+/* Allow branch distances to change with block placement, keeping the
+ * opcode and condition exact. Never relax the copied prologue. */
+static int arm_instruction(uint32_t actual, uint32_t expected) {
+    if (!expected)
+        return actual >> 26 == 37;
+    if ((expected & 0xff000010u) == 0x54000000u)
+        return !((actual ^ expected) & 0xff00001fu);
+    if (expected >> 26 == 5)
+        return actual >> 26 == 5;
+    return actual == expected;
+}
 static void *unique_code(const uint32_t *p, size_t count, const uint32_t *pattern, size_t len) {
     const uint32_t *found = NULL;
     for (size_t i = 0; i + len <= count; i++) {
@@ -7,7 +19,7 @@ static void *unique_code(const uint32_t *p, size_t count, const uint32_t *patter
             continue;
         size_t j = 1;
         for (; j < len; j++)
-            if (pattern[j] ? p[i + j] != pattern[j] : p[i + j] >> 26 != 37)
+            if (!arm_instruction(p[i + j], pattern[j]))
                 break;
         if (j != len)
             continue;
@@ -20,6 +32,8 @@ static void *unique_code(const uint32_t *p, size_t count, const uint32_t *patter
 #define MATCH(...)                                                                                 \
     unique_code(code, words, (uint32_t[]){__VA_ARGS__}, sizeof((uint32_t[]){__VA_ARGS__}) / 4)
 
+#endif
+
 /* librdkafka 2.16.0 fixed-arity message constructor, before wire size accounting.
  * An existing list stays owned by the caller on constructor failure. */
 typedef void *(*msg_constructor)(void *, int, int, void *, size_t, const void *, size_t, void *,
@@ -30,6 +44,25 @@ static void (*headers_destroy)(void *);
 static int (*header_add)(void *, const char *, ssize_t, const void *, ssize_t);
 static int (*header_last)(void *, const char *, const void **, size_t *);
 static int (*header_remove)(void *, const char *);
+
+/* producev invokes partitioning synchronously after constructing the message.
+ * Detach before entering the partitioner, which may call user interceptors.
+ * A successful partition can immediately transfer ownership to another thread. */
+static _Thread_local struct {
+    void *message, *headers;
+} staged;
+static int (*original_partition)(void *, void *, int);
+static int agent_partition(void *topic, void *msg, int lock) {
+    void *headers = NULL;
+    if (msg && msg == staged.message) {
+        headers = staged.headers;
+        staged.message = staged.headers = NULL;
+    }
+    int error = original_partition(topic, msg, lock);
+    if (error && headers)
+        header_remove(headers, "traceparent");
+    return error;
+}
 
 static void *agent_msg(void *topic, int part, int flags, void *payload, size_t len, const void *key,
                        size_t klen, void *opaque, int *err, int *eno, void *headers, int64_t ts,
@@ -58,9 +91,14 @@ static void *agent_msg(void *topic, int part, int flags, void *payload, size_t l
         else
             headers_destroy(list);
     }
+    if (result && added && headers) {
+        staged.message = result;
+        staged.headers = headers;
+    }
     return result;
 }
 
+#if defined(__aarch64__)
 static void install_kafka_profile(const uint32_t *code, size_t words, uint8_t *slot) {
     void *ctor = MATCH(0xa9b77bfd, 0xf100007f, 0x910003fd, 0xa90153f3, 0xaa0303f4, 0xa9025bf5,
                        0x9a9f1096, 0xaa0503f5, 0xa90363f7, 0xaa0003f8, 0xa9046bf9, 0x2a0103f9,
@@ -81,10 +119,19 @@ static void install_kafka_profile(const uint32_t *code, size_t words, uint8_t *s
                         0xa90363f7, 0xaa0103f7, 0xaa0303f8, 0xf90023f9, 0xaa0203f9, 0, 0xb94006b4);
     header_remove = MATCH(0xa9bc7bfd, 0x910003fd, 0xa90153f3, 0xb9400414, 0x71000694, 0x540004c4,
                           0xa9025bf5, 0xaa0003f5, 0xaa0103f6, 0xf9001bf7);
-    if (headers_new && headers_destroy && header_add && header_last && header_remove)
-        original_msg = install_trampoline(ctor, agent_msg, slot);
+    void *partition = MATCH(0xa9bb7bfd, 0x910003fd, 0xa90153f3, 0xaa0003f3, 0xaa0103f4, 0xa9025bf5,
+                            0x2a0203f5, 0x350009c2, 0xb9410c00, 0x7100081f, 0x54000d60);
+    if (partition && headers_new && headers_destroy && header_add && header_last && header_remove) {
+        original_partition = install_trampoline(partition, agent_partition, slot + 64);
+        if (original_partition)
+            original_msg = install_trampoline(ctor, agent_msg, slot);
+    }
 }
+#endif
 #include "nats_native.h"
+#if defined(__x86_64__)
+#include "broker_x86.h"
+#endif
 static int native_brokers(struct dl_phdr_info *info, size_t size, void *unused) {
     (void)size;
     (void)unused;
@@ -110,8 +157,8 @@ static int native_brokers(struct dl_phdr_info *info, size_t size, void *unused) 
     if (enable_kafka)
         install_kafka_profile(code, words, slot);
     if (enable_nats && enable_rustls)
-        install_nats_profile(code, words, slot + 64);
-    if (original_msg || sink_write)
+        install_nats_profile(code, words, slot + 128);
+    if (original_partition || sink_write)
         mprotect(slot, 4096, PROT_READ | PROT_EXEC);
     else
         munmap(slot, 4096);

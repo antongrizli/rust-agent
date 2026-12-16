@@ -40,7 +40,7 @@ for mode in "$@"; do
         nats) set -- nats:2-alpine -js ;;
         *) exit 2 ;;
     esac
-    db=$(docker run -d --rm --platform "$platform" --network none "$@")
+    db=$(docker run -d --rm --platform "${BROKER_PLATFORM:-$platform}" --network none "$@")
     trap 'docker rm -f "$db" >/dev/null' EXIT
     for i in $(seq 1 50); do
         case "$backend" in

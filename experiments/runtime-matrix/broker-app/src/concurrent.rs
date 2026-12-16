@@ -104,6 +104,9 @@ pub async fn run(mode: &str) {
             }
             let mut body =
                 format!("SECRET_message_for_request_{:08}", std::process::id()).into_bytes();
+            if n.is_some() && tls && std::env::var("NATS_OPENSSL").as_deref() != Ok("1") {
+                body = b"abc".to_vec();
+            }
             if batch && dest == "orders.beta" {
                 body.push(42);
             }

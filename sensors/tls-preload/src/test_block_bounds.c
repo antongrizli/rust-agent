@@ -160,70 +160,9 @@ static void test_broker_parent(void) {
     fclose(records);
 }
 
-static int fake_count;
-static int fake_last(void *list, const char *key, const void **value, size_t *len) {
-    assert(list == &fake_count && !strcmp(key, "traceparent"));
-    return !fake_count;
-}
-static int fake_add(void *list, const char *key, ssize_t n, const void *value, ssize_t len) {
-    assert(list == &fake_count && n == 11 && !strcmp(key, "traceparent"));
-    assert(len == 55 && !memcmp(value, "00-", 3));
-    fake_count++;
-    return 0;
-}
-static int fake_remove(void *list, const char *key) {
-    assert(list == &fake_count && !strcmp(key, "traceparent"));
-    fake_count--;
-    return 0;
-}
-static void *fake_msg(void *topic, int part, int flags, void *payload, size_t len,
-                      const void *key, size_t klen, void *opaque, int *err, int *eno,
-                      void *list, int64_t ts, int64_t now) {
-    assert(list == &fake_count && fake_count == 1);
-    return topic;
-}
-static void test_native_brokers(void) {
-    uint32_t words[] = {42, 0x94000001, 42, 0x94000002}, pat[] = {42, 0};
-    assert(!unique_code(words, 1, pat, 2));
-    assert(unique_code(words, 2, pat, 2) == words);
-    assert(!unique_code(words, 4, pat, 2));
-    words[1] = 0x14000001;
-    assert(!unique_code(words, 2, pat, 2));
-
-    struct native_pub m = {0};
-    const uint8_t cmd[] = "HPUB jobs 23 25\r\nNATS/1.0\r\nTest: abc\r\n\r\nhi\r\n";
-    for (size_t n=0; n<sizeof cmd-1; n++) assert(!native_pub_parse(cmd,n,&m));
-    assert(native_pub_parse(cmd,sizeof cmd-1,&m));
-    assert(m.len==2 && !memcmp(cmd+m.body,"hi",2));
-    const uint8_t plain[] = "PUB jobs 2\r\nhi\r\n";
-    assert(native_pub_parse(plain,sizeof plain-1,&m) && m.len==2);
-    const uint8_t existing[] = "HPUB jobs 28 30\r\nNATS/1.0\r\nTraceParent: x\r\n\r\nhi\r\n";
-    assert(!native_pub_parse(existing,sizeof existing-1,&m));
-
-    FILE *events = tmpfile();
-    assert(events);
-    out_fd = fileno(events);
-    broker_w3c = 1;
-    rust_agent_set_context("11111111111111111111111111111111", "2222222222222222", 1);
-    original_msg = fake_msg;
-    header_last = fake_last;
-    header_add = fake_add;
-    header_remove = fake_remove;
-    for (int attempt=0; attempt<3; attempt++) {
-        void *topic = attempt ? &fake_count : NULL;
-        assert(agent_msg(topic,0,0,NULL,0,NULL,0,NULL,NULL,NULL,&fake_count,0,0)==topic);
-        assert(fake_count == !!attempt);
-    }
-    rust_agent_clear_context();
-    broker_w3c = 0;
-    out_fd = -1;
-    fclose(events);
-}
-
 int main(void)
 {
     test_broker_parent();
-    test_native_brokers();
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     uint8_t *mem = mmap(NULL, 6 * page, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

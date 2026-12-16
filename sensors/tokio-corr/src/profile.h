@@ -76,9 +76,13 @@ static inline enum tokio_shape poll_shape(word pc, word lo, word hi) {
   const uint8_t state[] = {0x48, 0x83, 0xe1, 0xf8, 0x48, 0xff, 0xc1};
   const uint8_t discriminator[] = {0x0f, 0xb6, 0xc0, 0x48, 0x8d, 0x0d};
   const uint8_t cas[] = {0xf0, 0x48, 0x0f, 0xb1};
-  if (thunk && memmem(code, 64, dispatch, sizeof dispatch) &&
-      memmem(code, 48, discriminator, sizeof discriminator))
-    return SHAPE_OUTLINED;
+  /* Stack probes for large futures can push the switch beyond byte 64.
+   * Require the dispatch immediately after the RIP-relative LEA. */
+  if (thunk) {
+    const uint8_t *d = memmem(code, 96 - 4 - sizeof dispatch, discriminator, sizeof discriminator);
+    if (d && !memcmp(d + sizeof discriminator + 4, dispatch, sizeof dispatch))
+      return SHAPE_OUTLINED;
+  }
   if (memmem(code, 96, state, sizeof state) &&
       memmem(code, 96, cas, sizeof cas))
     return thunk ? SHAPE_OUTLINED : SHAPE_INLINED;

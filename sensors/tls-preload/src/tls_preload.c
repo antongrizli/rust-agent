@@ -2304,7 +2304,6 @@ static void *install_trampoline(uint8_t *target_fn, void *hook_fn, uint8_t *tram
     return tramp_slot;
 }
 
-#include "broker_native.h"
 struct phdr_ctx {
     uint8_t *enc;
     uint8_t *dec;
@@ -2385,6 +2384,22 @@ typedef void (*x86_ctr32_fn)(const uint8_t *in, uint8_t *out, size_t blocks,
 typedef void (*x86_chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
                               const uint8_t *ad, size_t ad_len, void *data);
 
+/* AES-NI may return only the complete block prefix. When rustls exposes
+ * the complete authenticated NATS delivery, emit it there exactly once. */
+struct rustls_payload {
+    size_t capacity;
+    const uint8_t *data;
+    size_t length;
+};
+static void (*original_plaintext)(void *, struct rustls_payload *);
+static int nats_delivery(const uint8_t *p, size_t n) {
+    return n >= 5 && !memcmp(p, "HMSG ", 5);
+}
+static void agent_plaintext(void *state, struct rustls_payload *payload) {
+    if (nats_delivery(payload->data, payload->length))
+        emit_event('R', payload->data, payload->length, state);
+    original_plaintext(state, payload);
+}
 static x86_aesni_fn orig_x86_enc;
 static x86_aesni_fn orig_x86_dec;
 static x86_ctr32_fn orig_x86_ctr32_1;
@@ -2427,7 +2442,7 @@ static size_t hook_x86_dec(const uint8_t *in, uint8_t *out, size_t len,
     if (len < 0x60)
         return 0;
     size_t r = orig_x86_dec(in, out, len, key, ivec, xi, htable);
-    if (r > 0)
+    if (r > 0 && !(original_plaintext && nats_delivery(out, r)))
         emit_event('R', out, r, key);
     return r;
 }
@@ -2448,13 +2463,15 @@ static void hook_x86_cc_open_sse(uint8_t *out, const uint8_t *in, size_t len,
                                  const uint8_t *ad, size_t ad_len, void *data)
 {
     orig_x86_cc_open_sse(out, in, len, ad, ad_len, data);
-    if (len > 0) emit_chacha('R', out, len, ad, ad_len, data);
+    if (len > 0 && !(original_plaintext && nats_delivery(out, len)))
+        emit_chacha('R', out, len, ad, ad_len, data);
 }
 static void hook_x86_cc_open_avx2(uint8_t *out, const uint8_t *in, size_t len,
                                   const uint8_t *ad, size_t ad_len, void *data)
 {
     orig_x86_cc_open_avx2(out, in, len, ad, ad_len, data);
-    if (len > 0) emit_chacha('R', out, len, ad, ad_len, data);
+    if (len > 0 && !(original_plaintext && nats_delivery(out, len)))
+        emit_chacha('R', out, len, ad, ad_len, data);
 }
 
 static uint8_t *find_unique_x86(uint8_t *base, size_t size, const uint8_t *sig, size_t sig_len)
@@ -2518,6 +2535,10 @@ static int scan_main_exe_x86(struct dl_phdr_info *info, size_t size, void *data)
     }
     return 1;
 }
+#endif
+
+#if defined(__aarch64__) || defined(__x86_64__)
+#include "broker_native.h"
 #endif
 
 /* Async-signal-safe crash marker: writes one line and re-raises the original signal
@@ -2718,7 +2739,7 @@ static void agent_tls_preload_init(void)
     }
     if (enable_crash_handler)
         install_crash_markers();
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     if (broker_w3c && (enable_kafka || (enable_nats && enable_rustls)))
         dl_iterate_phdr(native_brokers, NULL);
 #endif

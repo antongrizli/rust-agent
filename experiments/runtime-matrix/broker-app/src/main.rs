@@ -156,6 +156,28 @@ async fn kafka(producer: rdkafka::producer::FutureProducer, body: Vec<u8>, auto:
         values[0].value.unwrap().to_vec()
     };
     let delivery = producer.send(r, Duration::from_secs(5)).await.unwrap();
+    if auto && compressed && body.ends_with(b"*") {
+        // The successful delivery guarantees topic metadata is already available.
+        // On synchronous rejection the application regains its original headers.
+        let invalid: FutureRecord<'_, str, [u8]> = FutureRecord::to(dest)
+            .partition(i32::MAX)
+            .payload(body.as_slice())
+            .headers(OwnedHeaders::new().insert(Header {
+                key: "custom",
+                value: Some("SECRET_tag"),
+            }));
+        let Err((error, returned)) = producer.send_result(invalid) else {
+            panic!("invalid partition accepted");
+        };
+        assert_eq!(
+            error.rdkafka_error_code(),
+            Some(rdkafka::error::RDKafkaErrorCode::UnknownPartition)
+        );
+        let original = returned.headers.unwrap();
+        assert_eq!(original.count(), 1);
+        assert_eq!(original.get(0).key, "custom");
+        assert_eq!(original.get(0).value.unwrap(), b"SECRET_tag");
+    }
     let batch = std::env::var("KAFKA_BATCH").as_deref() == Ok("1");
     if batch && delivery.offset != 0 {
         assert_eq!(delivery.offset, 1);

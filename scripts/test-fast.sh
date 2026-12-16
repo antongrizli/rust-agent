@@ -27,6 +27,9 @@ gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /
 gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_broker.c -o /tmp/test_broker
 /tmp/test_broker
 
+gcc -O2 -Wall -Werror sensors/tls-preload/src/test_native.c -ldl -pthread -o /tmp/test_native
+/tmp/test_native
+
 if [ "$(uname -m)" = aarch64 ]; then
     # Both ARM64 consumers must build with the shared state machine.
     gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib -mno-outline-atomics \

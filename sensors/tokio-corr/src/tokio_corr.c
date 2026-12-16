@@ -508,15 +508,16 @@ int posix_memalign(void **out, size_t align, size_t size) {
 }
 
 #if defined(__GLIBC__) && !defined(TOKIO_CORR_UNIT_TEST)
+static int short_messages;
 extern void rust_agent_forget_message(const void *) __attribute__((weak));
 void *malloc(size_t size) {
   ensure_alloc();
   if (!real_malloc)
     return NULL;
   void *p = real_malloc(size);
-  if (rust_agent_forget_message && size >= 16) rust_agent_forget_message(p);
+  if (rust_agent_forget_message && (short_messages || size >= 16)) rust_agent_forget_message(p);
   if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
-                       size >= 16 && size <= 16384, 0)) {
+                       (size >= 16 || (short_messages && size)) && size <= 16384, 0)) {
     record_spawn_hint((word)p, &current.ctx);
   } else if (__builtin_expect(p && large_alloc_threshold_bytes &&
                               size >= large_alloc_threshold_bytes, 0)) {
@@ -535,7 +536,7 @@ void *realloc(void *ptr, size_t size) {
   if (rust_agent_forget_message && p != ptr) rust_agent_forget_message(p);
   if (!p && size && had)
     record_spawn_hint((word)ptr, &owner);
-  if (p && active_mask && size >= 16 && size <= 16384 &&
+  if (p && active_mask && (size >= 16 || (short_messages && size)) && size <= 16384 &&
       (had || current.ctx.valid == 1))
     record_spawn_hint((word)p, had ? &owner : &current.ctx);
   return p;
@@ -1034,6 +1035,10 @@ static void *runtime_metrics_loop(void *arg) {
 }
 
 __attribute__((constructor)) static void tokio_corr_init(void) {
+#if defined(__GLIBC__) && !defined(TOKIO_CORR_UNIT_TEST)
+  const char *broker = getenv("RUST_AGENT_BROKER_W3C");
+  short_messages = broker && !strcmp(broker, "1");
+#endif
   const char *lp = getenv("RUST_AGENT_LONG_POLL_MS");
   if (lp && lp[0]) {
     unsigned long long ms = strtoull(lp, NULL, 10);

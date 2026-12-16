@@ -73,7 +73,7 @@ void rust_agent_forget_message(const void *p) {
 }
 int rust_agent_message_owner(const void *p, size_t n, char *tid, char *sid, uint8_t *flags,
                              unsigned shift) {
-    if (!broker_copy || n < 16 || n > 4096)
+    if (!broker_copy || !n || n > 4096)
         return 0;
     const void *key = (const void *)((uintptr_t)p + shift);
     struct owner entry = {0};
@@ -116,7 +116,7 @@ int rust_agent_take_pad(const void *p, char *tid, char *sid, uint8_t *flags) {
     return 1;
 }
 void *memcpy(void *dst, const void *src, size_t n) {
-    if (broker_copy && !inside && n >= 16 && n <= 4096) {
+    if (broker_copy && !inside && n && n <= 4096) {
         inside = 1;
         remember_copy(dst, src, n);
         const unsigned char *p=src;

@@ -41,6 +41,11 @@ static void test_message_copy(void) {
         rust_agent_forget_message(tmp);
         assert(!rust_agent_message_owner(tmp, 32, tid, sid, &flags, 0));
     }
+    for (size_t n=1; n<=16; n++) {
+        simulated_copy(tmp, payload, n);
+        assert(rust_agent_message_owner(tmp,n,tid,sid,&flags,0) && tid[0]==current_trace);
+        assert(!rust_agent_message_owner(tmp,0,tid,sid,&flags,0));
+    }
     simulated_copy(tmp, payload, 32);
     message_slot(tmp)->at -= 7;
     assert(!rust_agent_message_owner(tmp, 32, tid, sid, &flags, 0));

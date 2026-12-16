@@ -1,0 +1,142 @@
+#include "tls_preload.c"
+#include <assert.h>
+
+#if defined(__x86_64__)
+static void fake_plaintext(void *state, struct rustls_payload *payload) {
+    assert(payload->data == state);
+}
+static size_t fake_prefix(const uint8_t *in, uint8_t *out, size_t len, const void *key,
+                          uint8_t *iv, uint64_t *xi, const void *table) {
+    return 96;
+}
+static void test_complete_delivery(void) {
+    uint8_t msg[] = "HMSG jobs.run 1 82 85\r\nNATS/1.0\r\n"
+                    "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n\r\nabc\r\n";
+    FILE *events = tmpfile();
+    assert(events);
+    out_fd = fileno(events);
+    enable_binary_events = 0;
+    original_plaintext = fake_plaintext;
+    orig_x86_dec = fake_prefix;
+    assert(hook_x86_dec(msg, msg, sizeof msg - 1, msg, NULL, NULL, NULL) == 96);
+    assert(lseek(out_fd, 0, SEEK_CUR) == 0);
+    struct rustls_payload p = {SIZE_MAX, msg, sizeof msg - 1};
+    agent_plaintext(msg, &p);
+    rewind(events);
+    char line[512];
+    assert(fgets(line, sizeof line, events) && strstr(line, "2222222222222222-01"));
+    assert(fgetc(events) == EOF);
+    fclose(events);
+    out_fd = -1;
+}
+#endif
+
+static int fake_count;
+static int fake_last(void *list, const char *key, const void **value, size_t *len) {
+    assert(list == &fake_count && !strcmp(key, "traceparent"));
+    return !fake_count;
+}
+static int fake_add(void *list, const char *key, ssize_t n, const void *value, ssize_t len) {
+    assert(list == &fake_count && n == 11 && !strcmp(key, "traceparent"));
+    assert(len == 55 && !memcmp(value, "00-", 3));
+    fake_count++;
+    return 0;
+}
+static int fake_remove(void *list, const char *key) {
+    assert(list == &fake_count && !strcmp(key, "traceparent"));
+    fake_count--;
+    return 0;
+}
+static void *fake_msg(void *topic, int part, int flags, void *payload, size_t len, const void *key,
+                      size_t klen, void *opaque, int *err, int *eno, void *list, int64_t ts,
+                      int64_t now) {
+    assert(list == &fake_count && fake_count == 1);
+    return topic;
+}
+static int fake_partition(void *topic, void *msg, int lock) { return lock ? -1 : 0; }
+static size_t accepted, stall_at;
+static struct sink_result fake_sink(void *c, const void *data, size_t len) {
+    assert(data == (uint8_t *)c + accepted);
+    size_t n = accepted == stall_at ? 0 : len > 3 ? 3 : len;
+    accepted += n;
+    return (struct sink_result){0, n};
+}
+static void test_native_brokers(void) {
+    uint8_t wire[17] = {0};
+    sink_write = fake_sink;
+    assert(!write_publications(wire, wire, sizeof wire, 8).value);
+    stall_at = 3;
+    assert(write_publications(wire, wire, sizeof wire, 8).error && accepted == 3);
+    stall_at = SIZE_MAX;
+    accepted = 0;
+    struct sink_result r = write_publications(wire, wire, sizeof wire, 8);
+    assert(!r.error && r.value == 8 && accepted == sizeof wire);
+#if defined(__aarch64__)
+    assert(arm_instruction(0x540004c4, 0x540003c4));
+    assert(!arm_instruction(0x540004c4, 0x540003c5));
+    uint32_t words[] = {42, 0x94000001, 42, 0x94000002}, pat[] = {42, 0};
+    assert(!unique_code(words, 1, pat, 2));
+    assert(unique_code(words, 2, pat, 2) == words);
+    assert(!unique_code(words, 4, pat, 2));
+    words[1] = 0x14000001;
+    assert(!unique_code(words, 2, pat, 2));
+
+#elif defined(__x86_64__)
+    uint8_t code[] = {1, 2, 3, 1, 2, 3};
+    uint8_t branch[] = {1, 9, 3};
+    assert(!x86_branch(code, 6, branch, 3, 1, 1));
+    assert(x86_branch(code, 5, branch, 3, 1, 1) == code);
+    assert(!x86_branch(code, 2, branch, 3, 1, 1));
+    branch[2] = 4;
+    assert(!x86_branch(code, 5, branch, 3, 1, 1));
+    assert(!find_unique_x86(code, 6, code, 3));
+    assert(find_unique_x86(code, 5, code, 3) == code);
+#endif
+    struct native_pub m = {0};
+    const uint8_t cmd[] = "HPUB jobs 23 25\r\nNATS/1.0\r\nTest: abc\r\n\r\nhi\r\n";
+    for (size_t n = 0; n < sizeof cmd - 1; n++)
+        assert(!native_pub_parse(cmd, n, &m));
+    assert(native_pub_parse(cmd, sizeof cmd - 1, &m));
+    assert(m.len == 2 && !memcmp(cmd + m.body, "hi", 2));
+    const uint8_t plain[] = "PUB jobs 2\r\nhi\r\n";
+    assert(native_pub_parse(plain, sizeof plain - 1, &m) && m.len == 2);
+    const uint8_t existing[] = "HPUB jobs 28 30\r\nNATS/1.0\r\nTraceParent: x\r\n\r\nhi\r\n";
+    assert(!native_pub_parse(existing, sizeof existing - 1, &m));
+
+    FILE *events = tmpfile();
+    assert(events);
+    out_fd = fileno(events);
+    enable_kafka = 1;
+    broker_w3c = 1;
+    rust_agent_set_context("11111111111111111111111111111111", "2222222222222222", 1);
+    original_msg = fake_msg;
+    header_last = fake_last;
+    header_add = fake_add;
+    header_remove = fake_remove;
+    original_partition = fake_partition;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        void *topic = attempt ? &fake_count : NULL;
+        assert(agent_msg(topic, 0, 0, NULL, 0, NULL, 0, NULL, NULL, NULL, &fake_count, 0, 0) ==
+               topic);
+        assert(fake_count == !!attempt);
+        if (attempt == 1) {
+            assert(agent_partition(NULL, topic, 1) && !fake_count);
+        } else if (attempt == 2) {
+            assert(!agent_partition(NULL, topic, 0) && fake_count == 1);
+        } else if (attempt == 3) {
+            assert(agent_partition(NULL, topic, 1) && fake_count == 1);
+        }
+    }
+    rust_agent_clear_context();
+    broker_w3c = 0;
+    out_fd = -1;
+    fclose(events);
+}
+
+int main(void) {
+#if defined(__x86_64__)
+    test_complete_delivery();
+#endif
+    test_native_brokers();
+    return 0;
+}

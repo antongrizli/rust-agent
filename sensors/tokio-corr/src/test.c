@@ -261,6 +261,16 @@ int main(void) {
   direct[10] ^= 1;
   direct[0] = 0;
   assert(poll_shape(pc, pc, pc + sizeof direct) == SHAPE_UNKNOWN);
+#elif defined(__x86_64__)
+  uint8_t large[112] = {0xe9, 0, 0, 0, 0};
+  uint8_t dispatch[] = {0x0f,0xb6,0xc0,0x48,0x8d,0x0d,1,2,3,4,
+                        0x48,0x63,0x04,0x81,0x48,0x01,0xc8,0xff,0xe0};
+  memcpy(large+56,dispatch,sizeof dispatch);
+  word pc=(word)large;
+  assert(poll_shape(pc,pc,pc+sizeof large)==SHAPE_OUTLINED);
+  assert(poll_shape(pc,pc,pc+74)==SHAPE_UNKNOWN);
+  large[74]^=1;
+  assert(poll_shape(pc,pc,pc+sizeof large)==SHAPE_UNKNOWN);
 #endif
   test_task_bucket_hole();
   test_pool_parent();

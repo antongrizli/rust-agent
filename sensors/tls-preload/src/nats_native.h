@@ -89,12 +89,31 @@ static size_t native_nats(const uint8_t *p, size_t n, const struct iovec *iov, s
     return used;
 }
 
-/* rustls 0.23.49 AArch64 PlaintextSink, Result<usize, io::Error>. */
+/* rustls 0.23.49 AArch64 and x86-64 PlaintextSink, Result<usize, io::Error>. */
 struct sink_result {
     size_t error, value;
 };
 typedef struct sink_result (*sink_fn)(void *, const void *, size_t);
 static sink_fn sink_write, sink_vectored;
+/* PlaintextSink is synchronous. Keep the same encoded bytes and span IDs
+ * across short writes. A stalled sink after accepting a prefix cannot be
+ * retried with the original PUB: that would duplicate bytes on the wire.
+ * The supported 64-bit Rust ABI encodes io::Error::from_raw_os_error(EIO)
+ * as the OS code in the high word and tag 2 in the low word. */
+static struct sink_result write_publications(void *conn, const uint8_t *wire, size_t size,
+                                             size_t logical) {
+    size_t off = 0;
+    while (off < size) {
+        struct sink_result r = sink_write(conn, wire + off, size - off);
+        if (r.error || (!off && !r.value))
+            return r;
+        if (!r.value || r.value > size - off)
+            return (struct sink_result){1, ((size_t)EIO << 32) | 2};
+        off += r.value;
+    }
+    return (struct sink_result){0, logical};
+}
+
 static struct sink_result agent_sink(void *conn, const void *data, size_t len, int vectored) {
     sink_fn original = vectored ? sink_vectored : sink_write;
     const struct iovec *iov = vectored ? data : NULL;
@@ -124,12 +143,8 @@ static struct sink_result agent_sink(void *conn, const void *data, size_t len, i
     if (!((uint8_t *)conn)[814] || (state[0] && (state[5] || state[1] < CAP)))
         goto skip;
     size_t written = native_nats(p, n, iov, len, expanded);
-    if (written) {
-        struct sink_result result = sink_write(conn, expanded, written);
-        if (!result.error && result.value == written)
-            result.value = n;
-        return result;
-    }
+    if (written)
+        return write_publications(conn, expanded, written, n);
 skip:
     return original(conn, data, len);
 }
@@ -140,6 +155,7 @@ static struct sink_result agent_writev(void *c, const void *p, size_t n) {
     return agent_sink(c, p, n, 1);
 }
 
+#if defined(__aarch64__)
 static void install_nats_profile(const uint32_t *code, size_t words, uint8_t *slot) {
     /* Also fingerprint CommonState::buffer_plaintext and sendable_tls
      * so the readiness and capacity offsets are specific to this layout. */
@@ -161,3 +177,4 @@ static void install_nats_profile(const uint32_t *code, size_t words, uint8_t *sl
     if (sink_write)
         sink_vectored = install_trampoline(vector, agent_writev, slot + 64);
 }
+#endif

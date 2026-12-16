@@ -1,7 +1,10 @@
 # Broker delivery matrix
 
 Build the Linux runner and the tls-preload and tokio-corr sensors first.
-Run from the repository root with Docker Desktop on Linux ARM64 containers.
+Run from the repository root. Set `RUST_AGENT_ARCH=amd64` for Linux x86_64
+or `RUST_AGENT_ARCH=arm64` for AArch64 during both agent build and test.
+`BROKER_PLATFORM` optionally selects an independent Docker platform for the
+server, for example `linux/arm64` when testing an emulated x86_64 client.
 
 ```sh
 sh experiments/runtime-matrix/broker-app/run.sh
@@ -73,22 +76,36 @@ The matrix uses ordinary Cargo release builds with symbols stripped. Set
 prebuilt fixture across runs. Its read-only mount is copied without stripping.
 The harness checks SHA-256 before and after each run.
 
-For a supported Linux AArch64 glibc application, launch with
+To test an existing stripped broker-app fixture without running Cargo:
+
+```sh
+export BROKER_BINARY=/absolute/path/to/broker-app
+BROKER_CONCURRENT=1 BROKER_TLS=1 sh experiments/runtime-matrix/broker-app/run.sh nats
+sh experiments/runtime-matrix/run-compressed.sh
+```
+
+For a supported Linux AArch64 or x86_64 glibc application, launch with
 `RUST_AGENT_BROKER_W3C=1 rust-agent-run --inject-w3c -- ./application`.
 The preload sensor looks for unique instruction sequences in the executable
 at startup. The tested profiles cover rustls 0.23.49 and statically linked
-librdkafka 2.16.0. Compiler, feature and optimization changes can alter the
+librdkafka 2.16.0. The profiles tolerate changes in selected branch distances.
+They require the expected calling convention and rustls buffer layout.
+Compiler, feature and optimization changes can alter the
 signatures even within a release. Missing or ambiguous matches disable the
 corresponding native injection. No SDK, Cargo override or debug file is needed.
 
-Two tasks use
-ordinary `publish` and `publish_with_headers` calls through a shared client.
+Two tasks use ordinary `publish` and `publish_with_headers` calls through a shared client.
+Both publish identical three-byte bodies in the TLS fixture.
 One supplies an unrelated application header and verifies its original value.
 The agent generates one traceparent for each publication before the IO worker
 encrypts the write. No X-Agent-Pad reservation is needed. The sensor accepts
 up to eight complete PUB/HPUB commands without reply subjects in at most 16
 slices, with 4096 bytes including expansion. It skips writes with unknown
 owners, an existing traceparent or insufficient rustls buffer capacity.
+The copy tracker supports nonempty bodies. Short writes continue from the
+accepted offset with the same trace IDs. A stall after a partial write returns
+an I/O error to avoid replaying the PUB prefix. On x86_64 the agent captures
+HMSG at rustls plaintext delivery because AES-NI may expose only a prefix.
 The legacy fixed-size reservation still works for previously built binaries.
 
 ### Kafka RecordBatch v2
@@ -116,6 +133,9 @@ Set BROKER_TLS=0 to use plaintext. The verifier checks the actual codec
 and record count reported for every delivery. The consumer checks that a
 custom header survives. The agent adds W3C in the librdkafka message constructor before compression.
 The socket-only injector passes compressed frames through unchanged.
+After successful delivery, the fixture also forces an invalid partition.
+It checks that librdkafka returns the original custom header without an
+agent-generated traceparent. The hook rolls back only headers it inserted.
 
 For separate frames, the transport accepts up to eight complete publications
 in a write, reserving 128 bytes per expansion. AMQP requires empty properties

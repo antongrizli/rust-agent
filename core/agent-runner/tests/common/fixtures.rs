@@ -2055,21 +2055,22 @@ fn multiplexed(base: u128, service: &str, encrypted: bool) -> SensorScenario {
             nsid.as_bytes().to_vec(),
             ctx.clone(),
         );
+        let body = if encrypted { "abc" } else { "TEST_SECRET" };
         let custom = if encrypted && id == 2 { "X-Correlation: TEST_SECRET\r\n" } else { "" };
         let hdr = format!("NATS/1.0\r\n{custom}traceparent: 00-{tid}-{nsid}-01\r\n\r\n");
         writes.extend(
             format!(
-                "HPUB {topic} {} {}\r\n{hdr}TEST_SECRET\r\n",
+                "HPUB {topic} {} {}\r\n{hdr}{body}\r\n",
                 hdr.len(),
-                hdr.len() + 11
+                hdr.len() + body.len()
             )
             .bytes(),
         );
         reads.extend(
             format!(
-                "HMSG {topic} {id} {} {}\r\n{hdr}TEST_SECRET\r\n",
+                "HMSG {topic} {id} {} {}\r\n{hdr}{body}\r\n",
                 hdr.len(),
-                hdr.len() + 11
+                hdr.len() + body.len()
             )
             .bytes(),
         );

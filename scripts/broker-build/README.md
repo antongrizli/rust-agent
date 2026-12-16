@@ -1,6 +1,6 @@
 # Broker propagation before serialization
 
-For supported Linux ARM64 binaries, use the [runtime profiles](../../experiments/runtime-matrix/broker-app/README.md#static-rustls-and-nats)
+For supported Linux ARM64 and x86_64 binaries, use the [runtime profiles](../../experiments/runtime-matrix/broker-app/README.md#static-rustls-and-nats)
 to propagate context without rebuilding. The matrix runs without this wrapper.
 
 This optional build step adds W3C propagation to the calling task before

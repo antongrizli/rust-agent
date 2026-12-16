@@ -399,6 +399,7 @@ fn compressed_batch_and_tls_mars_preserve_owners() {
     for (topic, id) in [("alpha", 1), ("beta", 2)] {
         let span = sc.spans.iter().find(|s| s.name == format!("{topic} receive")).unwrap();
         assert_eq!(span.trace_id, format!("ddef{id:028x}"));
+        assert_eq!(span.attributes["messaging.message.body.size"], 3);
     }
     let received: Vec<_> = sc.spans.iter().filter(|s| s.name == "jobs receive").collect();
     assert_eq!(received.len(), 2);
