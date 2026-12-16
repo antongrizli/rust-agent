@@ -22,7 +22,10 @@ gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /
 /target/http-events/release/test_rings
 
 if [ "$(uname -m)" = aarch64 ]; then
-    gcc -O2 -Wall sensors/tls-preload/src/test_block_bounds.c -ldl -pthread -o /target/http-events/release/test_block_bounds
+    # Both ARM64 consumers must build with the shared state machine.
+    gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib -mno-outline-atomics \
+        -c sensors/static-sensor/src/static_sensor.c -o /target/http-events/release/test_static_sensor.o
+    gcc -O2 -Wall -Werror sensors/tls-preload/src/test_block_bounds.c -ldl -pthread -o /target/http-events/release/test_block_bounds
     /target/http-events/release/test_block_bounds
 fi
 

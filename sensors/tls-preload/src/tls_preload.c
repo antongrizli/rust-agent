@@ -1808,73 +1808,38 @@ static const uint8_t SIG_GMULT_AWSLC[48] = {
 
 typedef uint64_t (*gcm_kernel_fn)(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                                   uint64_t *xi, uint8_t *ivec, const void *key, const void *htable);
-typedef void (*arm64_ctr32_fn)(const uint8_t *in, uint8_t *out, size_t blocks,
-                               const void *key, const uint8_t *ivec);
-typedef void (*arm64_gmult_fn)(uint64_t *xi, const void *htable);
 typedef void (*chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
                           const uint8_t *ad, size_t ad_len, void *data);
 
 static gcm_kernel_fn orig_enc;
 static gcm_kernel_fn orig_dec;
-static arm64_ctr32_fn orig_ctr32;
-static arm64_gmult_fn orig_gmult;
 static chacha_fn orig_chacha_seal;
 static chacha_fn orig_chacha_open;
 
-struct arm64_gcm_pending {
-    int active;
-    char dir;
-    int has_rem;
-    int rem_gmult_done;
-    const void *key;
-    const void *htable;
-    uint8_t next_ctr[16];
-    uint8_t xi_prev[16];
-    uint8_t rem[16];
-    size_t whole_len;
-    uint8_t buf[CAP];
-};
+#define GCM_COPY(d, s, n) memcpy(d, s, n)
+#define GCM_CMP(a, b, n) memcmp(a, b, n)
+#include "../../static-sensor/src/arm64_gcm.h"
 
-static __thread struct arm64_gcm_pending gcm_pend;
-
-static inline uint64_t arm64_be64_xor(const uint8_t *a, const uint8_t *b)
-{
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i)
-        v = (v << 8) | (uint64_t)(a[i] ^ b[i]);
-    return v;
-}
-
-static inline void arm64_gcm_flush_pending(struct arm64_gcm_pending *p)
-{
-    if (p->active) {
-        p->active = 0;
-        emit_event(p->dir, p->buf, p->whole_len, p->key);
-    }
-}
+static arm64_ctr32_fn orig_ctr32;
+static arm64_gmult_fn orig_gmult;
 
 static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
 {
     size_t len = (size_t)(in_bits >> 3);
-    struct arm64_gcm_pending *p = &gcm_pend;
     if (len > 0) {
-        arm64_gcm_flush_pending(p);
         if (inject_w3c && in == out)
             maybe_patch_rustls_traceparent((uint8_t *)in, len);
+        uint64_t t = gcm_self();
+        gcm_flush_mine(t);
         if (orig_ctr32 && orig_gmult && ivec && xi && htable && len <= CAP - 16) {
-            memcpy(p->buf, in, len);
-            uint64_t r = orig_enc(in, in_bits, out, xi, ivec, key, htable);
-            p->dir = 'W';
-            p->key = key;
-            p->htable = htable;
-            p->whole_len = len;
-            p->has_rem = 0;
-            p->rem_gmult_done = 0;
-            memcpy(p->next_ctr, ivec, 16);
-            memcpy(p->xi_prev, xi, 16);
-            p->active = 1;
-            return r;
+            struct arm64_gcm_pending *p = gcm_claim(t);
+            if (p) {
+                gcm_stage(p, in, len);   /* before in-place encryption */
+                uint64_t r = orig_enc(in, in_bits, out, xi, ivec, key, htable);
+                gcm_arm(p, 'W', key, htable, xi, ivec);
+                return r;
+            }
         }
         /* Only the declared whole blocks belong to this call. */
         emit_event('W', in, len, key);
@@ -1889,22 +1854,17 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
     uint64_t r = orig_dec(in, in_bits, out, xi, ivec, key, htable);
     /* Never retain a caller-owned buffer past the end of the call. */
     if (len > 0) {
-        struct arm64_gcm_pending *p = &gcm_pend;
-        arm64_gcm_flush_pending(p);
+        uint64_t t = gcm_self();
+        gcm_flush_mine(t);
         if (orig_ctr32 && orig_gmult && ivec && xi && htable && len <= CAP - 16) {
-            memcpy(p->buf, out, len);
-            p->dir = 'R';
-            p->key = key;
-            p->htable = htable;
-            p->whole_len = len;
-            p->has_rem = 0;
-            p->rem_gmult_done = 0;
-            memcpy(p->next_ctr, ivec, 16);
-            memcpy(p->xi_prev, xi, 16);
-            p->active = 1;
-        } else {
-            emit_event('R', out, len, key);
+            struct arm64_gcm_pending *p = gcm_claim(t);
+            if (p) {
+                gcm_stage(p, out, len);
+                gcm_arm(p, 'R', key, htable, xi, ivec);
+                return r;
+            }
         }
+        emit_event('R', out, len, key);
     }
     return r;
 }
@@ -1912,77 +1872,12 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
 static void hook_ctr32(const uint8_t *in, uint8_t *out, size_t blocks,
                        const void *key, const uint8_t *ivec)
 {
-    struct arm64_gcm_pending *p = &gcm_pend;
-    if (__builtin_expect(!p->active, 1) || blocks != 1 || key != p->key || !ivec) {
-        orig_ctr32(in, out, blocks, key, ivec);
-        return;
-    }
-    if (!p->has_rem && memcmp(ivec, p->next_ctr, 16) == 0) {
-        if (p->dir == 'W') {
-            memcpy(p->rem, in, 16);
-            p->has_rem = 1;
-            orig_ctr32(in, out, blocks, key, ivec);
-        } else {
-            orig_ctr32(in, out, blocks, key, ivec);
-            memcpy(p->rem, out, 16);
-            p->has_rem = 1;
-        }
-        return;
-    }
-    /* tag_iv in finish(): same 12B nonce, counter == 1 */
-    if (memcmp(ivec, p->next_ctr, 12) == 0 &&
-        ivec[12] == 0 && ivec[13] == 0 && ivec[14] == 0 && ivec[15] == 1) {
-        arm64_gcm_flush_pending(p);
-    }
-    orig_ctr32(in, out, blocks, key, ivec);
+    gcm_ctr32(orig_ctr32, in, out, blocks, key, ivec);
 }
 
 static void hook_gmult(uint64_t *xi, const void *htable)
 {
-    struct arm64_gcm_pending *p = &gcm_pend;
-    if (__builtin_expect(!p->active, 1) || htable != p->htable) {
-        orig_gmult(xi, htable);
-        return;
-    }
-    if (p->dir == 'W') {
-        if (p->has_rem && !p->rem_gmult_done) {
-            orig_gmult(xi, htable);
-            memcpy(p->xi_prev, xi, 16);
-            p->rem_gmult_done = 1;
-            return;
-        }
-        size_t emit_len = p->whole_len;
-        if (p->has_rem) {
-            uint64_t diff_lo = arm64_be64_xor((const uint8_t *)xi + 8, p->xi_prev + 8);
-            uint64_t exact_len = diff_lo >> 3;
-            if ((diff_lo & 7u) == 0 && exact_len > p->whole_len && exact_len - p->whole_len < 16) {
-                size_t rem_len = (size_t)(exact_len - p->whole_len);
-                memcpy(p->buf + p->whole_len, p->rem, rem_len);
-                emit_len = p->whole_len + rem_len;
-            }
-        }
-        p->active = 0;
-        emit_event('W', p->buf, emit_len, p->key);
-        orig_gmult(xi, htable);
-        return;
-    }
-    /* p->dir == 'R' */
-    if (!p->has_rem) {
-        orig_gmult(xi, htable);
-        memcpy(p->xi_prev, xi, 16);
-        return;
-    }
-    size_t emit_len = p->whole_len;
-    uint64_t diff_lo = arm64_be64_xor((const uint8_t *)xi + 8, p->xi_prev + 8);
-    uint64_t exact_len = diff_lo >> 3;
-    if ((diff_lo & 7u) == 0 && exact_len > p->whole_len && exact_len - p->whole_len < 16) {
-        size_t rem_len = (size_t)(exact_len - p->whole_len);
-        memcpy(p->buf + p->whole_len, p->rem, rem_len);
-        emit_len = p->whole_len + rem_len;
-    }
-    p->active = 0;
-    emit_event('R', p->buf, emit_len, p->key);
-    orig_gmult(xi, htable);
+    gcm_gmult(orig_gmult, xi, htable);
 }
 
 static void hook_chacha_seal(uint8_t *out, const uint8_t *in, size_t len,

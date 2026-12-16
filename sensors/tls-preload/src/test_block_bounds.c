@@ -1,6 +1,10 @@
 /* Exercise synthetic buffers with guard pages and all ARM64 AES-GCM remainder paths. */
+/* One slot forces every thread to collide; a short lease makes stealing testable. */
+#define GCM_SLOTS 1
+#define GCM_STALE_OPS 8
 #include "tls_preload.c"
 #include <assert.h>
+#include <pthread.h>
 
 #if defined(__aarch64__)
 static void put_be64(uint8_t *dst, uint64_t v)
@@ -95,6 +99,31 @@ static void read_one_record(FILE *records, char expected_dir, const char *expect
     assert(memcmp(data, expected_payload, expected_len) == 0);
 }
 
+struct contention {
+    int loops;
+    const void *foreign_table;
+};
+
+static void *contending_writer(void *arg) {
+    const struct contention *c = arg;
+    static int b_key, b_ht;
+    for (int i = 0; i < c->loops; ++i) {
+        uint8_t in[32], out[32];
+        uint64_t xi_store[2] = { 31, 32 };
+        uint8_t iv[16] = { 9,9,9,9,9,9,9,9,9,9,9,9, 0,0,0,2 };
+        memset(in, 'S', 32);
+        hook_enc(in, 32 * 8, out, xi_store, iv, &b_key, &b_ht);
+        /* Same htable as A would be a bug; B's own pre_finish uses its own table. */
+        uint64_t *xi = move_xi(xi_store);
+        xor_len_block(xi, 13, 32);
+        hook_gmult(xi, &b_ht);
+        /* A foreign call that happens to use A's htable must be ignored. */
+        uint64_t stray[2] = { 0, 0 };
+        hook_gmult(stray, c->foreign_table);
+    }
+    return NULL;
+}
+
 int main(void)
 {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -145,7 +174,6 @@ int main(void)
 
         int key_w = 1, key_r = 2, key_other = 3;
         int ht_w = 4, ht_r = 5, ht_other = 6;
-        uint64_t xi_other[2] = { 0, 0 };
 
         /* 2a. 'W' with rem == 0 (whole=32) */
         {
@@ -158,7 +186,6 @@ int main(void)
             uint8_t tmp[32] = { 0 };
             hook_ctr32(tmp, tmp, 2, &key_w, iv);
             hook_ctr32(tmp, tmp, 1, &key_other, iv);
-            hook_gmult(xi_other, &ht_w);
             xi = move_xi(xi); hook_gmult(xi, &ht_other);
             /* pre_finish gmult */
             xi = move_xi(xi);
@@ -286,6 +313,79 @@ int main(void)
         assert(!fgets(extra, sizeof(extra), records));
         fclose(records);
     }
+
+    /* 3. Several threads collide on the single slot (focus: cross-thread race and stuck slots). */
+    {
+        int fds[2];
+        assert(pipe(fds) == 0);
+        out_fd = fds[1];
+        enable_binary_events = inject_w3c = 0;
+        orig_enc = orig_dec = fake_block;
+        orig_ctr32 = fake_ctr32;
+        orig_gmult = fake_gmult;
+        fake_ctr_use_plain_out = 0;
+
+        /* 3a. Thread A holds the slot. B must not touch A's buffer: it falls back to its own
+         *     whole blocks, and its stray finish calls must not finalise A's operation. */
+        static uint8_t a_in[32], a_out[32];
+        static uint64_t a_xi_store[2] = { 21, 22 };
+        static uint8_t a_iv[16] = { 1,2,3,4,5,6,7,8,9,10,11,12, 0,0,0,2 };
+        static int a_key, a_ht;
+        memset(a_in, 'A', 32);
+        assert(hook_enc(a_in, 32 * 8, a_out, a_xi_store, a_iv, &a_key, &a_ht) == 17);
+
+        struct contention ctx = { 1, &a_ht };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, contending_writer, &ctx) == 0);
+        assert(pthread_join(th, NULL) == 0);
+        uint64_t *axi = move_xi(a_xi_store);
+        xor_len_block(axi, 13, 32);
+        hook_gmult(axi, &a_ht);
+        assert(gcm_fallbacks == 1 && gcm_discards == 0);
+
+        /* 3b. A is stuck (never finishes). After GCM_STALE_OPS contended attempts B takes the
+         *     slot over and A's stale data is discarded, never attributed to B. */
+        memset(a_in, 'Z', 32);
+        a_xi_store[0] = 23; a_xi_store[1] = 24;
+        assert(hook_enc(a_in, 32 * 8, a_out, a_xi_store, a_iv, &a_key, &a_ht) == 17);
+        ctx.loops = 20;
+        assert(pthread_create(&th, NULL, contending_writer, &ctx) == 0);
+        assert(pthread_join(th, NULL) == 0);
+        assert(gcm_discards == 1);
+        axi = move_xi(a_xi_store);
+        xor_len_block(axi, 13, 32);
+        hook_gmult(axi, &a_ht); /* no longer owner: pass-through, emits nothing */
+
+        out_fd = -1;
+        close(fds[1]);
+        FILE *records = fdopen(fds[0], "r");
+        assert(records);
+        char exp3[CAP];
+        memset(exp3, 'S', 32);
+        read_one_record(records, 'W', exp3, 32);   /* 3a: B fell back, 'S' only */
+        memset(exp3, 'A', 32);
+        read_one_record(records, 'W', exp3, 32);   /* 3a: A finished under its own context */
+        memset(exp3, 'S', 32);
+        for (int i = 0; i < ctx.loops; ++i)
+            read_one_record(records, 'W', exp3, 32);
+        assert(fgetc(records) == EOF && feof(records));
+        fclose(records);
+    }
+
+    /* A paused writer still has exclusive access, regardless of contention. */
+    struct arm64_gcm_pending *writing = gcm_claim(gcm_self());
+    assert(writing);
+    for (unsigned i = 0; i < GCM_STALE_OPS + 2; ++i)
+        assert(gcm_claim(42) == NULL);
+    gcm_suspend(writing);
+    assert(!gcm_resume(writing, 42));
+    assert(gcm_resume(writing, gcm_self()));
+    for (unsigned i = 0; i < GCM_STALE_OPS + 2; ++i)
+        assert(gcm_claim(42) == NULL);
+    gcm_release(writing);
+    assert(!gcm_resume(writing, gcm_self()));
+    assert(gcm_claim(42) == writing);
+    gcm_release(writing);
 
     munmap(mem, 6 * page);
     puts("ARM64 block bounds: ok");
