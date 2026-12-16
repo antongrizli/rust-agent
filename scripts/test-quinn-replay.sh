@@ -18,4 +18,4 @@ docker run --rm --network none --platform "$platform" \
         -addext basicConstraints=critical,CA:FALSE -keyout key.pem -outform DER -out cert.der
     openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out key.der
     cargo test --manifest-path experiments/pair/Cargo.toml --release --no-default-features \
-        --locked --offline --test quinn_lifecycle -- --ignored --nocapture'
+        --locked --offline --test quinn_lifecycle --test quinn_readiness -- --ignored --nocapture'
