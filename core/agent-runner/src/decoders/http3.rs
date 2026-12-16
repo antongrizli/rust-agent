@@ -258,7 +258,20 @@ impl HeaderPrefixes {
     }
 }
 
-fn quic_streams<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, u64, &'a [u8])> {
+// Diagnostic only. A partial static QPACK request is not a traceable request.
+// Count observations, without retaining any bytes or interpreting a partial ID.
+fn truncated_request_prefix(data: &[u8]) -> bool {
+    let mut pos = 0;
+    if read_quic_varint(data, &mut pos) != Some(1) {
+        return false;
+    }
+    let Some(len) = read_quic_varint(data, &mut pos) else { return false };
+    len > (data.len() - pos) as u64 && matches!(&data[pos..], [0, 0, 0xcf..=0xd5, ..])
+}
+
+fn quic_streams<'a>(
+    b: &'a [u8], mut issued: impl FnMut(&'a [u8]), mut truncated: impl FnMut(),
+) -> Vec<(u64, u64, &'a [u8])> {
     let mut out = vec![];
     let mut i = 0usize;
     while i < b.len() {
@@ -328,7 +341,10 @@ fn quic_streams<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, 
         let stream_data = if (ftype & 0x02) != 0 {
             let Some(slen) = read_quic_varint(b, &mut i) else { break };
             let slen = slen as usize;
-            if i + slen > b.len() {
+            if slen > b.len() - i {
+                if stream_id % 4 == 0 && offset == 0 && truncated_request_prefix(&b[i..]) {
+                    truncated();
+                }
                 break;
             }
             let slice = &b[i..i + slen];
@@ -342,6 +358,9 @@ fn quic_streams<'a>(b: &'a [u8], mut issued: impl FnMut(&'a [u8])) -> Vec<(u64, 
         // Only client-initiated bidirectional streams (stream_id % 4 == 0) carry HTTP/3 requests/responses.
         if stream_id % 4 != 0 {
             continue;
+        }
+        if offset == 0 && truncated_request_prefix(stream_data) {
+            truncated();
         }
         out.push((stream_id, offset, stream_data));
     }
@@ -445,6 +464,7 @@ struct Http3Stats {
     expired: u64,
     duplicate_observations: u64,
     unconfirmed_candidates: u64,
+    fallback_partial_headers: u64,
 }
 
 pub struct Http3Decoder {
@@ -500,6 +520,7 @@ impl Http3Decoder {
             "expired": s.expired,
             "duplicate_observations": s.duplicate_observations,
             "unconfirmed_candidates": s.unconfirmed_candidates,
+            "fallback_partial_headers": s.fallback_partial_headers,
             "pending": self.pending.len(),
         })
     }
@@ -581,6 +602,10 @@ impl Http3Decoder {
         let blocks = quic_streams(payload, |issued| {
             if let Some(id) = connection {
                 self.connections.remember(cid(reverse, issued), id);
+            }
+        }, || {
+            if connection.is_none() {
+                self.stats.fallback_partial_headers += 1;
             }
         });
         if blocks.is_empty() {
@@ -1145,6 +1170,24 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_field_sections_are_counted_without_inventing_context() {
+        let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+        let mut spans = Vec::new();
+        for payload in [
+            vec![0x0a, 0, 9, 1, 7, 0, 0, 0xd1],
+            vec![0x09, 0, 1, 7, 0, 0, 0xd1],
+            vec![0x09, 0, 1, 7, 0, 0, 0xd9], // status, not a request
+            vec![0x09, 2, 1, 7, 0, 0, 0xd1], // control stream
+            vec![0x09, 0, 1, 7, 0, 0],       // no method
+        ] {
+            let line = Line { dir: 'W', conn: "0x100".into(), payload, wall_ns: 1, ts: 1, parent_ctx: None };
+            dec.process(&line, &mut spans, &mut |_| unreachable!());
+        }
+        assert!(spans.is_empty() && dec.pending.is_empty());
+        assert_eq!(dec.stats.fallback_partial_headers, 2);
+    }
+
+    #[test]
     fn control_frames_before_headers_preserve_boundaries() {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         for kind in (0x10..=0x17).chain([0x1a, 0x1b]) {
@@ -1160,15 +1203,15 @@ mod tests {
                 packet.extend([0x80, 0x10, 0x00, 0x00]);
             }
             for n in 0..=packet.len() {
-                assert!(quic_streams(&packet[..n], |_| {}).is_empty());
+                assert!(quic_streams(&packet[..n], |_| {}, || {}).is_empty());
             }
             packet.extend_from_slice(&reply);
-            let frames = quic_streams(&packet, |_| {});
+            let frames = quic_streams(&packet, |_| {}, || {});
             assert_eq!(frames, [(0, 0, &reply[3..])]);
         }
         let mut unknown = vec![0x1f];
         unknown.extend(reply);
-        assert!(quic_streams(&unknown, |_| {}).is_empty());
+        assert!(quic_streams(&unknown, |_| {}, || {}).is_empty());
     }
 
     #[test]
@@ -1176,13 +1219,13 @@ mod tests {
         let reply = quic_stream_h3_headers(0, &[0, 0, 0xd9]);
         let ack = [3, 9, 10, 0, 3, 10, 0, 0];
         for n in 0..ack.len() {
-            assert!(quic_streams(&ack[..n], |_| {}).is_empty());
+            assert!(quic_streams(&ack[..n], |_| {}, || {}).is_empty());
         }
         let mut bytes = vec![0x18, 1, 0, 8];
         bytes.extend([0; 24]);
         bytes.extend([0x19, 0]);
         for n in 0..bytes.len() {
-            assert!(quic_streams(&bytes[..n], |_| {}).is_empty());
+            assert!(quic_streams(&bytes[..n], |_| {}, || {}).is_empty());
         }
         bytes.extend(ack);
         bytes.extend(reply);

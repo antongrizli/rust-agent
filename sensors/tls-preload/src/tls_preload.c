@@ -3,7 +3,7 @@
  *  1. Dynamic OpenSSL/native-tls: standard RTLD_NEXT interposition on SSL_write(_ex)/SSL_read(_ex)
  *     + optional active outgoing W3C traceparent injection (RUST_AGENT_INJECT_W3C=1).
  *  2. Static rustls (ring / aws-lc-rs): position-independent 16-byte AArch64 trampolines on
- *     aes_gcm_enc_kernel, aes_gcm_dec_kernel, and gcm_gmult_clmul / gcm_gmult_v8 (tail bytes!)
+ *     aes_gcm_enc_kernel and aes_gcm_dec_kernel (whole blocks only)
  *     located by code signatures in PT_LOAD.
  * Requires NO --privileged, NO CAP_BPF, NO --pid=host, NO tracefs, NO eBPF.
  */
@@ -1777,16 +1777,6 @@ static const uint8_t SIG_DEC[64] = {
     0xea,0x2f,0x05,0x6d,0xec,0x37,0x06,0x6d,0xee,0x3f,0x07,0x6d,0x11,0xf1,0x40,0xb9,
     0x13,0x11,0x11,0x8b,0x6d,0x3a,0x40,0xa9,0x7f,0x02,0xdf,0x3c,0x25,0xfc,0x43,0xd3
 };
-static const uint8_t SIG_GMULT_RING[48] = {
-    0x11,0x7c,0x40,0x4c,0x33,0xe4,0x07,0x4f,0x34,0xac,0x40,0x4c,0x73,0x56,0x79,0x4f,
-    0x31,0x0a,0x20,0x4e,0x23,0x42,0x11,0x6e,0x80,0xe2,0xe3,0x0e,0x31,0x1e,0x23,0x6e,
-    0x82,0xe2,0xe3,0x4e,0xa1,0xe2,0xf1,0x0e,0x11,0x40,0x02,0x6e,0x12,0x1c,0x22,0x6e
-};
-static const uint8_t SIG_GMULT_AWSLC[48] = {
-    0x11,0x7c,0x40,0x4c,0x33,0xe4,0x07,0x4f,0x34,0xac,0x40,0x4c,0x94,0x42,0x14,0x6e,
-    0x73,0x56,0x79,0x4f,0x31,0x0a,0x20,0x4e,0x23,0x42,0x11,0x6e,0x80,0xe2,0xe3,0x0e,
-    0x31,0x1e,0x23,0x6e,0x82,0xe2,0xe3,0x4e,0xa1,0xe2,0xf1,0x0e,0x11,0x40,0x02,0x6e
-};
 static const uint8_t SIG_CHACHA_SEAL[64] = {
     0xfd,0x7b,0xbb,0xa9,0xfd,0x03,0x00,0x91,0xe8,0x27,0x01,0x6d,0xea,0x2f,0x02,0x6d,
     0xec,0x37,0x03,0x6d,0xee,0x3f,0x04,0x6d,0x00,0x00,0x00,0x00,0x6b,0x01,0x02,0x91,
@@ -1802,23 +1792,13 @@ static const uint8_t SIG_CHACHA_OPEN[64] = {
 
 typedef uint64_t (*gcm_kernel_fn)(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                                   uint64_t *xi, uint8_t *ivec, const void *key, const void *htable);
-typedef void (*gcm_gmult_fn)(uint64_t *xi, const void *htable);
 typedef void (*chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
                           const uint8_t *ad, size_t ad_len, void *data);
 
 static gcm_kernel_fn orig_enc;
 static gcm_kernel_fn orig_dec;
-static gcm_gmult_fn orig_gmult;
 static chacha_fn orig_chacha_seal;
 static chacha_fn orig_chacha_open;
-
-/* Thread-local decrypt state (zero locks) to emit decrypted tail bytes on gcm_gmult. */
-static __thread struct {
-    const uint8_t *out;
-    const void *key;
-    size_t len;
-    int state;
-} tls_dec;
 
 static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
@@ -1827,7 +1807,8 @@ static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
     if (len > 0) {
         if (inject_w3c && in == out)
             maybe_patch_rustls_traceparent((uint8_t *)in, len);
-        emit_event('W', in, len + 15, key);
+        /* Only the declared whole blocks belong to this call. */
+        emit_event('W', in, len, key);
     }
     return orig_enc(in, in_bits, out, xi, ivec, key, htable);
 }
@@ -1836,31 +1817,11 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
 {
     size_t len = (size_t)(in_bits >> 3);
-    tls_dec.out = out;
-    tls_dec.key = key;
-    tls_dec.len = len;
-    tls_dec.state = 0;
     uint64_t r = orig_dec(in, in_bits, out, xi, ivec, key, htable);
-    if (len > 0) {
-        if (orig_gmult) {
-            tls_dec.state = 1;
-        } else {
-            emit_event('R', out, len, key);
-        }
-    }
+    /* Never retain a caller-owned buffer past the end of the call. */
+    if (len > 0)
+        emit_event('R', out, len, key);
     return r;
-}
-
-static void hook_gmult(uint64_t *xi, const void *htable)
-{
-    if (tls_dec.state == 1) {
-        emit_event('R', tls_dec.out, tls_dec.len + 15, tls_dec.key);
-        tls_dec.state = 2;
-    } else if (tls_dec.state == 2) {
-        emit_event('R', tls_dec.out, tls_dec.len + 15, tls_dec.key);
-        tls_dec.state = 0;
-    }
-    orig_gmult(xi, htable);
 }
 
 static void hook_chacha_seal(uint8_t *out, const uint8_t *in, size_t len,
@@ -1926,7 +1887,6 @@ static void *install_trampoline(uint8_t *target_fn, void *hook_fn, uint8_t *tram
 struct phdr_ctx {
     uint8_t *enc;
     uint8_t *dec;
-    uint8_t *gmult;
     uint8_t *cc_seal;
     uint8_t *cc_open;
 };
@@ -1944,10 +1904,6 @@ static int scan_main_exe(struct dl_phdr_info *info, size_t size, void *data)
                 ctx->enc = find_unique_masked(seg, ph->p_filesz, SIG_ENC, sizeof(SIG_ENC), 0, 0);
             if (!ctx->dec)
                 ctx->dec = find_unique_masked(seg, ph->p_filesz, SIG_DEC, sizeof(SIG_DEC), 0, 0);
-            if (!ctx->gmult)
-                ctx->gmult = find_unique_masked(seg, ph->p_filesz, SIG_GMULT_RING, sizeof(SIG_GMULT_RING), 0, 0);
-            if (!ctx->gmult)
-                ctx->gmult = find_unique_masked(seg, ph->p_filesz, SIG_GMULT_AWSLC, sizeof(SIG_GMULT_AWSLC), 0, 0);
             if (!ctx->cc_seal)
                 ctx->cc_seal = find_unique_masked(seg, ph->p_filesz, SIG_CHACHA_SEAL, sizeof(SIG_CHACHA_SEAL), 24, 28);
             if (!ctx->cc_open)
@@ -2233,7 +2189,6 @@ static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *dat
     struct phdr_ctx *ctx = (struct phdr_ctx *)data;
     ctx->enc     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_enc_kernel"));
     ctx->dec     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_dec_kernel"));
-    ctx->gmult   = resolve_exec_vaddr(info, parse_hook_vaddr(env, "gcm_gmult_clmul"));
     ctx->cc_seal = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal"));
     ctx->cc_open = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_open"));
 #elif defined(__x86_64__)
@@ -2332,7 +2287,7 @@ static void agent_tls_preload_init(void)
         return;
     const char *hook_env = getenv("RUST_AGENT_HOOK_OFFSETS");
 #if defined(__aarch64__)
-    struct phdr_ctx ctx = { 0, 0, 0, 0, 0 };
+    struct phdr_ctx ctx = { 0 };
     if (hook_env && hook_env[0])
         dl_iterate_phdr(resolve_from_env_cb, &ctx);
     else
@@ -2344,8 +2299,6 @@ static void agent_tls_preload_init(void)
             if (ctx.enc && ctx.dec) {
                 orig_enc = (gcm_kernel_fn)install_trampoline(ctx.enc, (void *)hook_enc, tramp);
                 orig_dec = (gcm_kernel_fn)install_trampoline(ctx.dec, (void *)hook_dec, tramp + 64);
-                if (ctx.gmult)
-                    orig_gmult = (gcm_gmult_fn)install_trampoline(ctx.gmult, (void *)hook_gmult, tramp + 128);
             }
             if (ctx.cc_seal && ctx.cc_open) {
                 orig_chacha_seal = (chacha_fn)install_trampoline(ctx.cc_seal, (void *)hook_chacha_seal, tramp + 192);

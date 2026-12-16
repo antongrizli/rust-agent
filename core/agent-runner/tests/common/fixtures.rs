@@ -1414,6 +1414,9 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
         dec.push_parsed_into(line(dir, ts, base, key, data, ctx), &mut spans);
     };
     push('R', 1, "fd:55", b"GET /parallel HTTP/1.1\r\n\r\n".to_vec(), root.clone());
+    // The fallback may see only a prefix before the complete routed event.
+    // It must not create another child or bind a partial traceparent.
+    push('W', 9, "0x100", vec![0x0a, 0, 9, 1, 7, 0, 0, 0xd1], root.clone());
     for id in 1u8..=4 {
         push('W', 10, "0x7", vec![1, 1, id, id + 10], None);
         push('R', 11, "0x7", vec![1, 1, id + 10, id], None);

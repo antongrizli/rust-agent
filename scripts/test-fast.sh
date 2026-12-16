@@ -21,6 +21,11 @@ echo "==> [2/5] C unit tests: sensors/tls-preload (tls_rings)"
 gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /target/http-events/release/test_rings
 /target/http-events/release/test_rings
 
+if [ "$(uname -m)" = aarch64 ]; then
+    gcc -O2 -Wall sensors/tls-preload/src/test_block_bounds.c -ldl -pthread -o /target/http-events/release/test_block_bounds
+    /target/http-events/release/test_block_bounds
+fi
+
 echo "==> [3/5] Rust unit tests: core/span-export"
 cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --quiet
 

@@ -33,15 +33,6 @@ static uint8_t fd_is_socket[MAX_FD_TRACK];
 static uint8_t fd_peer_sent[MAX_FD_TRACK];
 
 /* Direct-mapped per-TID state (avoids __thread TLS relocations in -nostdlib). */
-struct tid_dec_state {
-    int64_t tid;
-    const uint8_t *out;
-    const void *key;
-    size_t len;
-    int state;
-};
-static struct tid_dec_state tid_dec[TID_SLOTS];
-
 struct tid_ctx_state {
     int64_t tid;
     uint64_t cur_task;
@@ -55,16 +46,6 @@ struct tid_ctx_state {
     uint8_t disp_flags;
 };
 static struct tid_ctx_state tid_ctx[TID_SLOTS];
-
-static inline struct tid_dec_state *my_dec(void) {
-    int64_t t = s_gettid();
-    struct tid_dec_state *s = &tid_dec[(uint64_t)t & (TID_SLOTS - 1)];
-    if (s->tid != t) {
-        s->tid = t;
-        s->state = 0;
-    }
-    return s;
-}
 
 static inline struct tid_ctx_state *my_ctx(void) {
     int64_t t = s_gettid();
@@ -575,13 +556,11 @@ static uint8_t tramp_pool[1024] __attribute__((aligned(64)));
 #if defined(__aarch64__)
 typedef uint64_t (*gcm_kernel_fn)(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                                   uint64_t *xi, uint8_t *ivec, const void *key, const void *htable);
-typedef void (*gcm_gmult_fn)(uint64_t *xi, const void *htable);
 typedef void (*chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
                           const uint8_t *ad, size_t ad_len, void *data);
 
 static gcm_kernel_fn orig_enc;
 static gcm_kernel_fn orig_dec;
-static gcm_gmult_fn orig_gmult;
 static chacha_fn orig_cc_seal;
 static chacha_fn orig_cc_open;
 
@@ -591,7 +570,8 @@ static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
     if (len > 0) {
         if (in == out)
             maybe_patch_w3c_inplace((uint8_t *)in, len);
-        emit_event('W', in, len + 15, key);
+        /* Only the declared whole blocks belong to this call. */
+        emit_event('W', in, len, key);
     }
     return orig_enc(in, in_bits, out, xi, ivec, key, htable);
 }
@@ -599,32 +579,11 @@ static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
 static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable) {
     size_t len = (size_t)(in_bits >> 3);
-    struct tid_dec_state *d = my_dec();
-    d->out = out;
-    d->key = key;
-    d->len = len;
-    d->state = 0;
     uint64_t r = orig_dec(in, in_bits, out, xi, ivec, key, htable);
-    if (len > 0) {
-        if (orig_gmult) {
-            d->state = 1;
-        } else {
-            emit_event('R', out, len, key);
-        }
-    }
+    /* Never retain a caller-owned buffer past the end of the call. */
+    if (len > 0)
+        emit_event('R', out, len, key);
     return r;
-}
-
-static void hook_gmult(uint64_t *xi, const void *htable) {
-    struct tid_dec_state *d = my_dec();
-    if (d->state == 1) {
-        emit_event('R', d->out, d->len + 15, d->key);
-        d->state = 2;
-    } else if (d->state == 2) {
-        emit_event('R', d->out, d->len + 15, d->key);
-        d->state = 0;
-    }
-    orig_gmult(xi, htable);
 }
 
 static void hook_cc_seal(uint8_t *out, const uint8_t *in, size_t len,
@@ -682,10 +641,6 @@ static void install_rustls_hooks(void) {
             (uint8_t *)(g_load_bias + g_cfg->enc_vaddr), (void *)hook_enc, tramp_pool + 0);
         orig_dec = (gcm_kernel_fn)install_tramp(
             (uint8_t *)(g_load_bias + g_cfg->dec_vaddr), (void *)hook_dec, tramp_pool + 64);
-        if (g_cfg->gmult_vaddr) {
-            orig_gmult = (gcm_gmult_fn)install_tramp(
-                (uint8_t *)(g_load_bias + g_cfg->gmult_vaddr), (void *)hook_gmult, tramp_pool + 128);
-        }
     }
     if (g_cfg->cc_seal_vaddr && g_cfg->cc_open_vaddr) {
         orig_cc_seal = (chacha_fn)install_tramp(
