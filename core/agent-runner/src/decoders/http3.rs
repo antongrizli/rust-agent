@@ -229,10 +229,13 @@ fn initial_headers_end(data: &[u8]) -> Option<usize> {
         let len = usize::try_from(read_quic_varint(data, &mut pos)?).ok()?;
         let end = pos.checked_add(len)?;
         let block = data.get(pos..end)?;
-        if kind != 1 || !informational(block) {
-            return Some(end);
+        match kind {
+            1 if !informational(block) => return Some(end),
+            // DATA before HEADERS, control-only and HTTP/2 reserved types
+            // terminate the prefix. Skip extensions, including HTTP/3 GREASE.
+            0 | 2..=4 | 6..=9 | 0x0d => return Some(end),
+            _ => pos = end,
         }
-        pos = end;
     }
 }
 
@@ -267,10 +270,10 @@ impl HeaderPrefixes {
             return None;
         }
         if offset == 0 && !self.partial.contains_key(&key)
-            && initial_headers_end(data).is_some()
+            && let Some(end) = initial_headers_end(data)
         {
             self.finish(key);
-            return Some(std::borrow::Cow::Borrowed(data));
+            return Some(std::borrow::Cow::Borrowed(&data[..end]));
         }
         if self.partial.len() >= PARTIAL_LIMIT && !self.partial.contains_key(&key) {
             // Evict the oldest incomplete stream so lost fragments cannot
@@ -473,6 +476,19 @@ struct PendingH3 {
     meta: HttpMeta,
 }
 
+impl PendingH3 {
+    // The connection task can see an outgoing traceparent without the
+    // originating task's parent. Never borrow a parent from a different URL.
+    fn retain_parent_from(&mut self, other: Self) {
+        if self.parent_ctx.is_none() && self.ctx == other.ctx
+            && self.method == other.method && self.path == other.path
+            && self.meta.host == other.meta.host && self.meta.query == other.meta.query
+        {
+            self.parent_ctx = other.parent_ctx;
+        }
+    }
+}
+
 // IDs are scoped by direction: a CID issued by this peer appears as
 // the destination of incoming packets, and vice versa.
 type Cid = (char, [u8; 21]);
@@ -484,6 +500,11 @@ fn cid(dir: char, bytes: &[u8]) -> Cid {
     (dir, id)
 }
 
+/// Decoder-local generation for one live connection. Never use a stream
+/// index, task ID, socket descriptor or a peer's connection ID as this key.
+#[derive(Clone, Copy)]
+pub struct StreamConnection(u64);
+
 #[derive(Default)]
 struct Connections {
     ids: HashMap<Cid, u64>,
@@ -492,6 +513,11 @@ struct Connections {
 }
 
 impl Connections {
+    fn open(&mut self) -> StreamConnection {
+        self.sequence += 1;
+        StreamConnection(self.sequence)
+    }
+
     fn remember(&mut self, key: Cid, connection: u64) {
         if let Some(old) = self.ids.get_mut(&key) {
             if *old != connection {
@@ -512,10 +538,7 @@ impl Connections {
         let connection = match (self.ids.get(&dst), self.ids.get(&src)) {
             (Some(a), Some(b)) if a != b => return,
             (Some(id), _) | (_, Some(id)) => *id,
-            _ => {
-                self.sequence += 1;
-                self.sequence
-            }
+            _ => self.open().0,
         };
         self.remember(dst, connection);
         self.remember(src, connection);
@@ -549,7 +572,8 @@ struct Http3Stats {
 
 pub struct Http3Decoder {
     stats: Http3Stats,
-    routed_contexts: std::collections::HashSet<(String, bool, u64)>,
+    // None marks a W3C identity observed on more than one route.
+    routed_contexts: HashMap<PendingKey, Option<PendingKey>>,
     context_order: VecDeque<(String, bool, u64)>,
     connections: Connections,
     prefixes: HeaderPrefixes,
@@ -696,51 +720,73 @@ impl Http3Decoder {
             }
         });
         for (stream_id, block) in partial_requests {
-            self.process_headers(l, l, &l.conn, stream_id, block, true, out, next_id);
+            self.process_headers(l, l, None, stream_id, block, true, out, next_id);
         }
-        if blocks.is_empty() {
-            return;
-        }
-        let routed = connection.map(|id| format!("cid:{id}"));
-        let conn = routed.as_deref().unwrap_or(&l.conn);
         for (stream_id, offset, data) in blocks {
-            let mut first = None;
-            let bytes = match connection {
-                Some(id) => {
-                    self.stats.routed_stream_frames += 1;
-                    let key = (id, l.dir, stream_id);
-                    if let Some(prefix) = self.prefixes.partial.get_mut(&key) {
-                        first = prefix.first.take();
-                    }
-                    let Some(bytes) = self.prefixes.push(key, offset, data) else {
-                        if let Some(prefix) = self.prefixes.partial.get_mut(&key) {
-                            if prefix.created == 0 {
-                                prefix.created = l.ts;
-                            }
-                            prefix.first = first.or_else(|| (offset == 0).then(|| Line {
-                                dir: l.dir, ts: l.ts, wall_ns: l.wall_ns,
-                                parent_ctx: l.parent_ctx.clone(),
-                                conn: String::new(), payload: Vec::new(),
-                            }));
-                        }
-                        continue;
-                    };
-                    bytes
+            if let Some(id) = connection {
+                self.routed_chunk((id, l.dir, stream_id), offset, data, l, out, next_id);
+            } else if offset == 0 {
+                for block in h3_headers(data) {
+                    self.process_headers(l, l, None, stream_id, block, false, out, next_id);
                 }
-                None if offset == 0 => std::borrow::Cow::Borrowed(data),
-                None => continue,
-            };
-            for block in h3_headers(&bytes) {
-                self.process_headers(l, first.as_ref().unwrap_or(l), conn, stream_id, block, false, out, next_id);
             }
         }
     }
 
+    /// Allocate once per connection lifetime, including after reuse of a local handle.
+    pub fn open_connection(&mut self) -> StreamConnection {
+        self.connections.open()
+    }
+
+    /// Decode an already observed HTTP/3 stream fragment, without QUIC packet
+    /// framing. The caller supplies the full stream ID and absolute offset.
+    /// The line's connection string is ignored. Pending polls and EOF carry no data.
+    pub fn process_stream_chunk(
+        &mut self, connection: StreamConnection, stream_id: u64, offset: u64, line: &Line,
+        out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        if stream_id % 4 != 0 || stream_id >= 1 << 62 || !matches!(line.dir, 'W' | 'R')
+            || line.payload.is_empty()
+        {
+            return;
+        }
+        if !self.fallback_age.is_empty() {
+            self.expire_fallback(line.ts, out, next_id);
+        }
+        self.routed_chunk((connection.0, line.dir, stream_id), offset, &line.payload, line, out, next_id);
+    }
+
+    fn routed_chunk(
+        &mut self, key: StreamKey, offset: u64, data: &[u8], l: &Line,
+        out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        self.stats.routed_stream_frames += 1;
+        let first = self.prefixes.partial.get_mut(&key).and_then(|p| p.first.take());
+        let Some(bytes) = self.prefixes.push(key, offset, data) else {
+            if let Some(prefix) = self.prefixes.partial.get_mut(&key) {
+                if prefix.created == 0 {
+                    prefix.created = l.ts;
+                }
+                prefix.first = first.or_else(|| (offset == 0).then(|| Line {
+                    dir: l.dir, ts: l.ts, wall_ns: l.wall_ns,
+                    parent_ctx: l.parent_ctx.clone(),
+                    conn: String::new(), payload: Vec::new(),
+                }));
+            }
+            return;
+        };
+        for block in h3_headers(&bytes) {
+            self.process_headers(l, first.as_ref().unwrap_or(l), Some(key.0), key.2, block, false, out, next_id);
+        }
+    }
+
     fn process_headers(
-        &mut self, l: &Line, start: &Line, conn: &str, stream_id: u64, block: &[u8],
+        &mut self, l: &Line, start: &Line, connection: Option<u64>, stream_id: u64, block: &[u8],
         truncated: bool, out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
     ) {
-        let routed = l.conn == "0x7";
+        let routed = connection.is_some();
+        let route = connection.map(|id| format!("cid:{id}"));
+        let conn = route.as_deref().unwrap_or(&l.conn);
         if !truncated {
             self.stats.routed_header_blocks += u64::from(routed);
         }
@@ -792,31 +838,54 @@ impl Http3Decoder {
         if let (Some(method), Some(path)) = (method, path) {
             let is_server = l.dir == 'R';
             let mut key = (conn.to_owned(), is_server, stream_id);
-            // The same W3C request can arrive via both the routed observer
-            // and the legacy fallback, in either order. Prefer the routed copy.
-            if let Some((trace, span, _)) = &ctx
+            let parent_ctx = start.parent_ctx.as_ref().filter(|(pt, ps, _)| {
+                !is_server && ctx.as_ref().is_none_or(|(t, s, _)| pt == t && ps != s)
+            }).cloned();
+            let mut request = PendingH3 {
+                partial_headers: truncated, is_server, wall_ns: start.wall_ns, ts: start.ts,
+                method, path, ctx, parent_ctx, meta,
+            };
+            // Either observation can arrive first. Only the routed copy
+            // supplies the connection, request timing and response identity.
+            let mut promoted = false;
+            if let Some((trace, span, _)) = &request.ctx
                 && self.source.ends_with("rustls_trampoline")
             {
                 let fallback = (format!("0x-w3c-{trace}-{span}"), is_server, stream_id);
                 if routed {
-                    if self.remove_pending(&fallback).is_some() {
+                    if let Some(earlier) = self.remove_pending(&fallback) {
+                        request.retain_parent_from(earlier);
                         self.stats.duplicate_observations += 1;
+                        promoted = true;
                     }
-                    if self.routed_contexts.insert(fallback.clone()) {
+                    if let Some(previous) = self.routed_contexts.get_mut(&fallback) {
+                        if previous.as_ref() != Some(&key) {
+                            *previous = None;
+                        }
+                    } else {
+                        self.routed_contexts.insert(fallback.clone(), Some(key.clone()));
                         self.context_order.push_back(fallback);
                         if self.context_order.len() > MAX_PENDING {
                             self.routed_contexts.remove(&self.context_order.pop_front().unwrap());
                         }
                     }
                 } else if conn.starts_with("0x") {
-                    if self.routed_contexts.contains(&fallback) || self.pending.contains_key(&fallback) {
+                    if let Some(route) = self.routed_contexts.get(&fallback) {
+                        if let Some(existing) = route.as_ref().and_then(|k| self.pending.get_mut(k)) {
+                            existing.retain_parent_from(request);
+                        }
+                        self.stats.duplicate_observations += 1;
+                        return;
+                    }
+                    if let Some(existing) = self.pending.get_mut(&fallback) {
+                        existing.retain_parent_from(request);
                         self.stats.duplicate_observations += 1;
                         return;
                     }
                     key = fallback;
                 }
             }
-            self.stats.requests += 1;
+            self.stats.requests += u64::from(!promoted);
             if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&key) {
                 let victim = self.fallback_age.first().map(|(_, key)| key.clone())
                     .or_else(|| self.pending.iter().min_by_key(|(_, p)| p.ts).map(|(k, _)| k.clone()));
@@ -830,20 +899,7 @@ impl Http3Decoder {
                 self.remove_pending(&key);
                 self.fallback_age.insert((start.ts, key.clone()));
             }
-            self.pending.insert(
-                key,
-                PendingH3 {
-                    partial_headers: truncated,
-                    is_server,
-                    wall_ns: start.wall_ns,
-                    ts: start.ts,
-                    method,
-                    path,
-                    ctx,
-                    parent_ctx: if is_server { None } else { start.parent_ctx.clone() },
-                    meta,
-                },
-            );
+            self.pending.insert(key, request);
         } else if !truncated && let Some(code @ 200..=599) = status_code {
             self.stats.responses += 1;
             let is_server = l.dir == 'W';
@@ -1082,6 +1138,111 @@ mod tests {
         put_varint(&mut pkt, h3.len() as u64);
         pkt.extend_from_slice(&h3);
         pkt
+    }
+
+    #[test]
+    fn unknown_frame_before_status_is_opaque_even_across_chunks() {
+        // The extension payload resembles a 503. Only the subsequent 200 counts.
+        let data = [0x21, 5, 1, 3, 0, 0, 0xdc, 1, 3, 0, 0, 0xd9];
+        for split in 0..data.len() {
+            let mut prefixes = HeaderPrefixes::default();
+            let key = (1, 'R', 0);
+            assert!(prefixes.push(key, 0, &data[..split]).is_none());
+            let complete = prefixes.push(key, split as u64, &data[split..]).unwrap();
+            assert_eq!(h3_headers(&complete), [&[0, 0, 0xd9][..]]);
+        }
+        // DATA before HEADERS is invalid and must not be skipped like an extension.
+        let mut invalid = data;
+        invalid[0] = 0;
+        let mut state = HeaderPrefixes::default();
+        let head = state.push((1, 'R', 0), 0, &invalid).unwrap();
+        assert!(h3_headers(&head).is_empty());
+    }
+
+    #[test]
+    fn stream_chunk_stops_after_the_first_final_headers() {
+        let mut dec = Http3Decoder::new("client".into(), "reference".into());
+        let connection = dec.open_connection();
+        let mut spans = Vec::new();
+        let mut ids = |n| "1".repeat(2*n);
+        let request = Line {
+            dir: 'W', conn: String::new(), ts: 1, wall_ns: 1,
+            payload: vec![1, 5, 0, 0, 0xd1, 0xd7, 0xc1], parent_ctx: None,
+        };
+        dec.process_stream_chunk(connection, 0, 0, &request, &mut spans, &mut ids);
+        // A bad trailer containing :status must not become a second response.
+        let response = Line {
+            dir: 'R', ts: 2, wall_ns: 2,
+            payload: vec![1, 3, 0, 0, 0xd9, 0, 1, 42, 1, 3, 0, 0, 0xdc], ..request
+        };
+        dec.process_stream_chunk(connection, 0, 0, &response, &mut spans, &mut ids);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].attributes["http.response.status_code"], 200);
+        assert_eq!(dec.stats.responses, 1);
+        assert_eq!(dec.stats.unmatched_responses, 0);
+    }
+
+    #[test]
+    fn quinn_chunks_keep_stream_kind_connection_and_offsets() {
+        let mut dec = Http3Decoder::new("client".into(), "reference".into());
+        let connections = [dec.open_connection(), dec.open_connection()];
+        let mut out = vec![];
+        let mut push = |lane: usize, stream, dir, ts, offset, data: &[u8]| {
+            let line = Line {
+                ts, wall_ns: ts.into(), dir, conn: String::new(),
+                payload: data.to_vec(), parent_ctx: None,
+            };
+            dec.process_stream_chunk(connections[lane], stream, offset, &line,
+                                     &mut out, &mut |_| unreachable!());
+        };
+        for lane in 0..2 {
+            let mut fields = vec![0, 0, 0xd1, 0xd7];
+            qpack_lit_name_ref(&mut fields, 1, &format!("/lane/{lane}?token=SECRET"));
+            qpack_lit(&mut fields, "traceparent", &format!("00-{:032x}-{:016x}-01", lane+1, lane+3));
+            let mut head = vec![1];
+            put_varint(&mut head, fields.len() as u64);
+            push(lane, 2, 'W', 1, 0, &[0, 4, 0]); // SETTINGS, also index 0
+            push(lane, 0, 'W', 2, 0, &head);
+            push(lane, 0, 'W', 4, head.len() as u64, &fields);
+            push(lane, 3, 'R', 5, 0, &[1, 3, 0, 0, 0xdb]); // wrong stream type
+        }
+        push(0, 0, 'R', 6, 4, &[0xdc]);
+        push(1, 0, 'R', 7, 0, &[1, 3]);
+        push(0, 0, 'R', 8, 0, &[1, 3]);
+        push(1, 0, 'R', 9, 2, &[0, 0, 0xd9]);
+        push(1, 0, 'R', 10, 0, &[1, 3, 0, 0, 0xd9]); // replay
+        push(0, 0, 'R', 11, 2, &[0, 0]);
+        assert_eq!(out.len(), 2);
+        for (span, (path, status, duration)) in out.iter().zip([
+            ("/lane/1", 200, 7), ("/lane/0", 503, 9)
+        ]) {
+            assert_eq!(span.attributes["url.path"], path);
+            assert_eq!(span.attributes["http.response.status_code"], status);
+            assert_eq!(span.duration_ns, duration);
+            assert!(!serde_json::to_string(span).unwrap().contains("SECRET"));
+        }
+        assert_eq!(dec.stats.unmatched_responses, 0);
+        assert!(dec.pending.is_empty() && dec.prefixes.partial.is_empty());
+    }
+
+    #[test]
+    fn outbound_context_is_never_its_own_parent() {
+        let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+        let mut headers = vec![0, 0, 0xd1, 0xd7, 0xc1];
+        let (trace, span) = ("11111111111111111111111111111111", "2222222222222222");
+        qpack_lit(&mut headers, "traceparent", &format!("00-{trace}-{span}-01"));
+        let req = Line {
+            dir: 'W', conn: "0x123".into(), ts: 1, wall_ns: 1,
+            payload: quic_stream_h3_headers(0, &headers),
+            parent_ctx: Some((trace.into(), span.into(), 1)),
+        };
+        let mut out = vec![];
+        dec.process(&req, &mut out, &mut |_| unreachable!());
+        dec.drain(Some("SIGABRT"), 8, &mut out, &mut |_| unreachable!());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].span_id, span);
+        assert_eq!(out[0].parent_span_id, None);
+        assert_eq!(out[0].outcome.as_deref(), Some("crash"));
     }
 
     #[test]

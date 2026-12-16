@@ -1354,6 +1354,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_http1_pool(base_wall_ns, service),
         scenario_http2_grpc(base_wall_ns, service),
         scenario_http3(base_wall_ns, service),
+        scenario_http3_parallel(base_wall_ns, service).0,
         scenario_kafka(base_wall_ns, service),
         scenario_nats_amqp(base_wall_ns, service),
         scenario_databases_and_caches(base_wall_ns, service),
@@ -1440,8 +1441,22 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, se
             tail.extend(headers);
             push('W', 14, "0x7", tail, None);
         } else {
-            request.extend(quic_stream_h3_headers(0, &headers));
-            push('W', 12, "0x7", request, root.clone());
+            let frame = quic_stream_h3_headers(0, &headers);
+            request.extend_from_slice(&frame);
+            // Only the originating task sees the real parent. The connection
+            // task may see no context, or the outbound span itself.
+            if id == 1 {
+                push('W', 11, "0x1234", frame.clone(), root.clone());
+            }
+            let context = match id {
+                1 => None,
+                3 => Some((tid.into(), format!("{id:016x}"), 1)),
+                _ => root.clone(),
+            };
+            push('W', 12, "0x7", request, context);
+            if id == 3 {
+                push('W', 13, "0x1234", frame, root.clone());
+            }
         }
     }
     for (id, status) in [(4, 0xda), (3, 0xdc), (2, 0xdb), (1, 0xd9)] {

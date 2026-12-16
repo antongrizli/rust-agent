@@ -236,6 +236,7 @@ fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
     assert_eq!(stats["handshakes"], 8);
     assert_eq!(stats["routed_stream_frames"], 14);
     assert_eq!(stats["routed_header_blocks"], 9);
+    assert_eq!(stats["duplicate_observations"], 2);
     for counter in ["ambiguous_responses", "guarded_responses", "unmatched_responses"] {
         assert_eq!(stats[counter], 0, "{counter}");
     }
@@ -248,6 +249,7 @@ fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
     for (id, status) in [(1, 200), (2, 404), (3, 503), (4, 304)] {
         let span = sc.spans.iter().find(|s| s.span_id == format!("{id:016x}")).unwrap();
         assert_eq!(span.trace_id, "77777777777777777777777777777777");
+        assert_eq!(span.parent_span_id.as_deref(), Some("1111111111111111"), "lane {id}");
         assert_eq!(span.duration_ns, 8);
         assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
         assert_eq!(span.attributes["http.response.status_code"], status);
