@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import permutations
 from pathlib import Path
 import json
+import re
 import time
 
 SIZES = (0, 256, 512, 1024, 1152, 1280, 1450, 2048, 3072, 4096)
@@ -36,10 +37,20 @@ def tail_groups(rows):
     return groups if len(groups) == 4 else None
 
 
+def _spans(out, label, side):
+    # A strict assertion can fail before the corresponding exporter starts.
+    try:
+        rows = (out / f"{label}{side}.jsonl").read_text().splitlines()
+    except FileNotFoundError:
+        return
+    for row in rows:
+        yield json.loads(row)
+
+
 def linked_requests(out, label):
     """Count matching W3C identities independently of the strict status check."""
     def keys(side, kind, key):
-        spans = (json.loads(row) for row in (out / f"{label}{side}.jsonl").read_text().splitlines())
+        spans = _spans(out, label, side)
         return Counter((s["trace_id"], s.get(key), s["attributes"].get("url.path"))
                        for s in spans if s["kind"] == kind
                        and s["attributes"].get("network.protocol.version") == "3")
@@ -55,8 +66,7 @@ def side_counts(out: Path, label: str, expected: dict[str, tuple[str, int]]) -> 
     correct = []
     for side, kind in (("A", "CLIENT"), ("B", "SERVER")):
         by_trace = defaultdict(list)
-        for row in (out / f"{label}{side}.jsonl").read_text().splitlines():
-            span = json.loads(row)
+        for span in _spans(out, label, side):
             tid = span["trace_id"]
             if tid not in expected:
                 counts["wrong"] += 1
@@ -74,8 +84,12 @@ def side_counts(out: Path, label: str, expected: dict[str, tuple[str, int]]) -> 
             client_id = f"{200 + int(path.rsplit('/', 1)[1]):016x}"
             parent = span.get("parent_span_id")
             sid = span.get("span_id")
-            identity = (sid == client_id and not parent if kind == "CLIENT"
-                        else parent == client_id and sid and sid != client_id)
+            if kind == "CLIENT":
+                identity = sid == client_id and not parent
+            else:
+                identity = (parent == client_id and isinstance(sid, str)
+                            and re.fullmatch(r"[a-fA-F0-9]{16}", sid)
+                            and int(sid, 16) != 0 and sid.lower() != client_id)
             if (not identity or span.get("service.name") != side or span["kind"] != kind
                     or attrs.get("network.protocol.version") != "3" or attrs.get("url.path") != path):
                 counts["wrong"] += 1

@@ -1,5 +1,6 @@
 """A valid-looking tree can still point at the wrong asynchronous request."""
 import contextlib
+import io
 from itertools import permutations
 import json
 from pathlib import Path
@@ -103,12 +104,34 @@ class PairChecks(unittest.TestCase):
             self.assertEqual(counts(), dict(client_correct=3, server_correct=4, both_correct=3,
                                             missing=0, wrong=0, duplicates=1))
             clients.pop()
+            for bad_id in ("0" * 16, "not-a-span-id", clients[0]["span_id"], clients[0]["span_id"].upper()):
+                with self.subTest(bad_id=bad_id), patch.dict(servers[0], span_id=bad_id):
+                    self.assertEqual(counts()["wrong"], 1)
+                    self.assertEqual(counts()["both_correct"], 3)
             servers[0]["parent_span_id"] = clients[1]["span_id"]
             self.assertEqual(counts()["both_correct"], 3)
             self.assertEqual(counts()["wrong"], 1)
             servers.pop()
             self.assertEqual(counts()["missing"], 1)
             self.assertEqual(check_pair.expected_h3(0, (2, 1, 0, 3)), expected)
+
+    def test_passive_report_survives_strict_failure_before_server_export(self):
+        def fail(label, *args, **kwargs):
+            (out / f"{label}A.jsonl").write_text("")
+            raise AssertionError("server did not start")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with (patch.object(passive_http3, "open", return_value=io.BytesIO(b"lo: 0 0")),
+                  patch.object(passive_http3, "SIZES", ()),
+                  patch.object(passive_http3, "permutations", return_value=[check_pair.H3_SLOTS]),
+                  patch("builtins.print"),
+                  self.assertRaisesRegex(SystemExit, "failed 1/1")):
+                passive_http3.measure(fail, out, check_pair.H3_SLOTS, check_pair.expected_h3)
+            report, = json.loads((out / "passive.json").read_text())
+            self.assertEqual(report["strict_error"], "server did not start")
+            self.assertEqual(report["linked_requests"], 0)
+            self.assertEqual(report["missing"], 8)
 
     def test_passive_link_count_does_not_guess_or_double_count(self):
         with tempfile.TemporaryDirectory() as tmp:

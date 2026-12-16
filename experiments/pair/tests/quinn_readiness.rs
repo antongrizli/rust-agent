@@ -36,23 +36,33 @@ enum Schedule {
 
 const GET: &[u8] = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
 
-// Replay one exchange in isolation. Only the HTTP/3 bytes come from the test
-// endpoints. Stream 0 and the IMMEDIATE_ACK prefix are synthetic framing.
-fn replay_status(bytes: &[u8], expected: Option<u64>) {
+// Replay the test's HTTP/3 bytes. The CID pair, stream 0 and IMMEDIATE_ACK
+// are synthetic, with the same split points as the test writes.
+fn replay_status(bytes: &[u8], split_at: Option<usize>, expected: Option<u64>) {
     let mut decoder = Http3Decoder::new("client".into(), "reference".into());
     let mut spans = Vec::new();
-    for (ts, dir, body) in [(1, 'W', GET), (2, 'R', bytes)] {
-        let mut payload = vec![0x1f, 0x09, 0];
-        payload.extend_from_slice(body);
+    let mut push = |ts, dir, payload| {
         let line = Line {
             dir,
-            conn: "session:1".into(),
+            conn: "0x7".into(),
             ts,
             wall_ns: u128::from(ts),
             payload,
             parent_ctx: None,
         };
         decoder.process(&line, &mut spans, &mut |n| "1".repeat(2 * n));
+        spans.len()
+    };
+    assert_eq!(push(1, 'W', vec![1, 1, 7, 8]), 0);
+    assert_eq!(push(2, 'W', [&[1, 0, 7, 0x1f, 0x09, 0], GET].concat()), 0);
+    if let Some(at) = split_at {
+        let (head, tail) = bytes.split_at(at);
+        assert_eq!(push(3, 'R', [&[1, 0, 8, 0x1f, 0x08, 0], head].concat()), 0);
+        let offset = u8::try_from(at).unwrap();
+        assert!(offset < 64); // one-byte QUIC varint
+        push(4, 'R', [&[1, 0, 8, 0x1f, 0x0d, 0, offset], tail].concat());
+    } else {
+        push(3, 'R', [&[1, 0, 8, 0x1f, 0x09, 0], bytes].concat());
     }
     assert_eq!(spans.len(), usize::from(expected.is_some()));
     if let Some(code) = expected {
@@ -105,7 +115,11 @@ async fn exchange(
         panic!("read did not finish after ACK for {schedule:?}");
     };
     assert_eq!(bytes, frame);
-    replay_status(&bytes, status);
+    replay_status(
+        &bytes,
+        matches!(schedule, Schedule::Split).then_some(4),
+        status,
+    );
     let expected = match schedule {
         Schedule::Buffered => 0,
         Schedule::Waiting => 1,
@@ -144,7 +158,7 @@ async fn check_sender_completion(client: &quinn::Connection, server: &quinn::Con
         );
     }
 
-    replay_status(&received, Some(503));
+    replay_status(&received, Some(5), Some(503));
 
     // An informational response alone and a duplicate status also get ACKs,
     // even before the receiving application polls either stream.
@@ -156,10 +170,12 @@ async fn check_sender_completion(client: &quinn::Connection, server: &quinn::Con
     hints.finish().unwrap();
     assert_eq!(malformed.stopped().await.unwrap(), None);
     assert_eq!(hints.stopped().await.unwrap(), None);
-    assert_eq!(invalid_reader.read_to_end(4096).await.unwrap(), duplicate);
+    let malformed_bytes = invalid_reader.read_to_end(4096).await.unwrap();
+    assert_eq!(malformed_bytes, duplicate);
+    replay_status(&malformed_bytes, None, None);
     let interim_only = late_reader.read_to_end(4096).await.unwrap();
     assert_eq!(interim_only, interim);
-    replay_status(&interim_only, None);
+    replay_status(&interim_only, None, None);
 
     // H3_REQUEST_CANCELLED is a stream error, even though 0x10c fits in u16.
     let cancelled_code = quinn::VarInt::from_u32(0x10c);

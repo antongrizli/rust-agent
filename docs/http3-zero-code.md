@@ -82,7 +82,7 @@
 
 ### Подтверждение доставки со стороны отправителя
 
-В [тесте с четырьмя потоками](../experiments/pair/tests/quinn_readiness.rs#L94)
+В [тесте с четырьмя потоками](../experiments/pair/tests/quinn_readiness.rs)
 одно соединение Quinn использует AES-128-GCM. У каждого потока свой сценарий.
 
 | Отправленные HEADERS | Результат `SendStream::stopped()` |
