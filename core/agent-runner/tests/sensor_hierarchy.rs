@@ -231,13 +231,34 @@ fn http2_parallel_connections_reuse_stream_ids() {
 
 #[test]
 fn http3_parallel_huffman_paths_rotate_ids_and_reassemble_reordered_responses() {
-    let sc = fixtures::scenario_http3_parallel(BASE_WALL_NS, "parallel-h3");
+    let (sc, stats) = fixtures::scenario_http3_parallel(BASE_WALL_NS, "parallel-h3");
+    assert_eq!(stats["handshakes"], 8);
+    assert_eq!(stats["routed_stream_frames"], 13);
+    assert_eq!(stats["routed_header_blocks"], 8);
+    assert_eq!(stats["routed_qpack_failed"], 0);
+    assert_eq!(stats["incomplete_prefixes"], 0);
+    assert_eq!(stats["pending"], 0);
+    for counter in ["requests", "responses", "completed"] {
+        assert_eq!(stats[counter], 4, "{counter}");
+    }
     for (id, status) in [(1, 200), (2, 404), (3, 503), (4, 304)] {
         let span = sc.spans.iter().find(|s| s.span_id == format!("{id:016x}")).unwrap();
         assert_eq!(span.trace_id, "77777777777777777777777777777777");
         assert_eq!(span.duration_ns, 8);
         assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
         assert_eq!(span.attributes["http.response.status_code"], status);
+    }
+    assert_scenario(sc);
+}
+
+#[test]
+fn http3_unobserved_responses_preserve_parent_and_do_not_invent_status() {
+    let sc = fixtures::scenario_http3_request_only(BASE_WALL_NS, "request-only");
+    for id in 1..=4 {
+        let span = sc.spans.iter().find(|s| s.span_id == format!("{id:016x}")).unwrap();
+        assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
+        assert_eq!(span.outcome.as_deref(), Some("response_unobserved"));
+        assert!(!span.attributes.contains_key("http.response.status_code"));
     }
     assert_scenario(sc);
 }

@@ -383,7 +383,30 @@ impl Connections {
     }
 }
 
+// These counters describe observations, not the negotiated cipher or the
+// number of network packets. A single packet can contain multiple streams.
+#[derive(Default)]
+struct Http3Stats {
+    envelopes: u64,
+    handshakes: u64,
+    routed: u64,
+    unknown_cid: u64,
+    ambiguous_cid: u64,
+    routed_stream_frames: u64,
+    routed_header_blocks: u64,
+    routed_qpack_failed: u64,
+    requests: u64,
+    responses: u64,
+    completed: u64,
+    incomplete: u64,
+    duplicate_observations: u64,
+    unconfirmed_candidates: u64,
+}
+
 pub struct Http3Decoder {
+    stats: Http3Stats,
+    routed_contexts: std::collections::HashSet<(String, bool, u64)>,
+    context_order: VecDeque<(String, bool, u64)>,
     connections: Connections,
     prefixes: HeaderPrefixes,
     service: String,
@@ -397,9 +420,35 @@ impl Http3Decoder {
             service,
             source,
             pending: HashMap::new(),
+            stats: Http3Stats::default(),
+            routed_contexts: Default::default(),
+            context_order: Default::default(),
             connections: Connections::default(),
             prefixes: HeaderPrefixes::default(),
         }
+    }
+
+    pub(crate) fn stats(&self) -> serde_json::Value {
+        let s = &self.stats;
+        json!({
+            "envelopes": s.envelopes,
+            "handshakes": s.handshakes,
+            "routed": s.routed,
+            "unknown_cid": s.unknown_cid,
+            "ambiguous_cid": s.ambiguous_cid,
+            "invalid_envelopes": s.envelopes - s.handshakes - s.routed - s.unknown_cid - s.ambiguous_cid,
+            "routed_stream_frames": s.routed_stream_frames,
+            "routed_header_blocks": s.routed_header_blocks,
+            "routed_qpack_failed": s.routed_qpack_failed,
+            "incomplete_prefixes": self.prefixes.partial.len(),
+            "requests": s.requests,
+            "responses": s.responses,
+            "completed": s.completed,
+            "incomplete": s.incomplete,
+            "duplicate_observations": s.duplicate_observations,
+            "unconfirmed_candidates": s.unconfirmed_candidates,
+            "pending": self.pending.len(),
+        })
     }
 
     pub fn process(
@@ -412,16 +461,25 @@ impl Http3Decoder {
         let mut connection = None;
         let mut payload = l.payload.as_slice();
         if l.conn == "0x7" {
+            self.stats.envelopes += 1;
             let [d, s, rest @ ..] = payload else { return };
             let (d, s) = (usize::from(*d), usize::from(*s));
             if !(1..=20).contains(&d) || s > 20 || rest.len() < d + s { return; }
             let dst = cid(l.dir, &rest[..d]);
             if s != 0 {
+                self.stats.handshakes += 1;
                 self.connections.handshake(dst, cid(reverse, &rest[d..d+s]));
                 return;
             }
-            let Some(&id) = self.connections.ids.get(&dst) else { return };
-            if id == 0 { return; }
+            let Some(&id) = self.connections.ids.get(&dst) else {
+                self.stats.unknown_cid += 1;
+                return;
+            };
+            if id == 0 {
+                self.stats.ambiguous_cid += 1;
+                return;
+            }
+            self.stats.routed += 1;
             connection = Some(id);
             payload = &rest[d..];
         }
@@ -439,6 +497,7 @@ impl Http3Decoder {
             let mut first = None;
             let bytes = match connection {
                 Some(id) => {
+                    self.stats.routed_stream_frames += 1;
                     let key = (id, l.dir, stream_id);
                     if let Some(prefix) = self.prefixes.partial.get_mut(&key) {
                         first = prefix.first.take();
@@ -471,7 +530,12 @@ impl Http3Decoder {
         &mut self, l: &Line, start: &Line, conn: &str, stream_id: u64, block: &[u8],
         out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
     ) {
-        let Some(hdrs) = decode_qpack_block(block) else { return };
+        let routed = l.conn == "0x7";
+        self.stats.routed_header_blocks += u64::from(routed);
+        let Some(hdrs) = decode_qpack_block(block) else {
+            self.stats.routed_qpack_failed += u64::from(routed);
+            return;
+        };
         let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
         let mut meta = HttpMeta::default();
         for (k, v) in hdrs {
@@ -509,11 +573,40 @@ impl Http3Decoder {
         }
         if let (Some(method), Some(path)) = (method, path) {
             let is_server = l.dir == 'R';
-            if self.pending.len() >= MAX_PENDING {
-                self.pending.clear();
+            let mut key = (conn.to_owned(), is_server, stream_id);
+            // The same W3C request can arrive via both the routed observer
+            // and the legacy fallback, in either order. Prefer the routed copy.
+            if let Some((trace, span, _)) = &ctx
+                && self.source.ends_with("rustls_trampoline")
+            {
+                let fallback = (format!("0x-w3c-{trace}-{span}"), is_server, stream_id);
+                if routed {
+                    if self.pending.remove(&fallback).is_some() {
+                        self.stats.duplicate_observations += 1;
+                    }
+                    if self.routed_contexts.insert(fallback.clone()) {
+                        self.context_order.push_back(fallback);
+                        if self.context_order.len() > MAX_PENDING {
+                            self.routed_contexts.remove(&self.context_order.pop_front().unwrap());
+                        }
+                    }
+                } else if conn.starts_with("0x") {
+                    if self.routed_contexts.contains(&fallback) || self.pending.contains_key(&fallback) {
+                        self.stats.duplicate_observations += 1;
+                        return;
+                    }
+                    key = fallback;
+                }
+            }
+            self.stats.requests += 1;
+            if self.pending.len() >= MAX_PENDING
+                && let Some(oldest) = self.pending.iter().min_by_key(|(_, p)| p.ts).map(|(k, _)| k.clone())
+                && let Some(old) = self.pending.remove(&oldest)
+            {
+                self.emit_unfinished(&oldest.0, old, None, l.ts, out, next_id);
             }
             self.pending.insert(
-                (conn.to_owned(), is_server, stream_id),
+                key,
                 PendingH3 {
                     is_server,
                     wall_ns: start.wall_ns,
@@ -526,6 +619,7 @@ impl Http3Decoder {
                 },
             );
         } else if let Some(code) = status_code {
+            self.stats.responses += 1;
             let is_server = l.dir == 'W';
             let mut key = (conn.to_owned(), is_server, stream_id);
             // Ring's encrypt/decrypt hooks report different scratch addresses.
@@ -539,52 +633,98 @@ impl Http3Decoder {
                 key = candidate.clone();
             }
             let Some(p) = self.pending.remove(&key) else { return };
-            let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, &p.parent_ctx, p.is_server) {
-                (Some((t, s, f)), _, true) => (t.clone(), next_id(8), Some(s.clone()), *f),
-                (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => (t.clone(), s.clone(), Some(ps.clone()), *f),
-                (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
-                (None, Some((pt, ps, pf)), false) => (pt.clone(), next_id(8), Some(ps.clone()), *pf),
-                (None, _, _) => (next_id(16), next_id(8), None, 1),
-            };
-            let mut attributes = BTreeMap::new();
-            attributes.insert("agent.https.source".into(), json!(self.source));
-            attributes.insert("network.protocol.version".into(), json!("3"));
-            attributes.insert("network.transport".into(), json!("udp"));
-            attributes.insert("http.request.method".into(), json!(p.method));
-            attributes.insert("http.response.status_code".into(), json!(code));
-            attributes.insert("url.path".into(), json!(p.path));
-            attributes.insert("url.scheme".into(), json!("https"));
-
-            let mut kind = if p.is_server { "SERVER" } else { "CLIENT" };
-            let name = if !p.is_server
-                && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
-            {
-                for (k, v) in enr.attrs {
-                    attributes.insert(k.into(), v);
-                }
-                if let Some(ko) = enr.kind_override {
-                    kind = ko;
-                }
-                enr.span_name.unwrap_or(p.method)
-            } else {
-                p.method
-            };
-
-            out.push(SpanRecord {
-                service_name: self.service.clone(),
-                trace_id,
-                span_id,
-                parent_span_id,
-                trace_flags,
-                kind: kind.into(),
-                name,
-                start_unix_ns: p.wall_ns as u64,
-                duration_ns: l.ts.saturating_sub(p.ts),
-                status: if code >= 500 { "ERROR" } else { "UNSET" }.into(),
-                outcome: Some("response".into()),
-                attributes,
-            });
+            self.emit(p, Some(code), None, l.ts, out, next_id);
         }
+    }
+
+    pub(crate) fn drain(
+        &mut self, signal: Option<&str>, end: u64, out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        for ((conn, _, _), pending) in std::mem::take(&mut self.pending) {
+            self.emit_unfinished(&conn, pending, signal, end, out, next_id);
+        }
+    }
+
+    fn emit_unfinished(
+        &mut self, conn: &str, p: PendingH3, signal: Option<&str>, end: u64,
+        out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        // Legacy scratch buffers are also tested against other protocols and
+        // can contain partial duplicates. With neither a response, a routed
+        // connection nor valid context, a buffer alone cannot establish HTTP/3.
+        if conn.starts_with("0x") && self.source.ends_with("rustls_trampoline")
+            && p.ctx.is_none() && p.parent_ctx.is_none()
+        {
+            self.stats.unconfirmed_candidates += 1;
+            return;
+        }
+        self.emit(p, None, signal, end, out, next_id);
+    }
+
+    fn emit(
+        &mut self, p: PendingH3, code: Option<u16>, signal: Option<&str>, end: u64,
+        out: &mut Vec<SpanRecord>, next_id: &mut dyn FnMut(usize) -> String,
+    ) {
+        let (trace_id, span_id, parent_span_id, trace_flags) = match (&p.ctx, &p.parent_ctx, p.is_server) {
+            (Some((t, s, f)), _, true) => (t.clone(), next_id(8), Some(s.clone()), *f),
+            (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => (t.clone(), s.clone(), Some(ps.clone()), *f),
+            (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
+            (None, Some((pt, ps, pf)), false) => (pt.clone(), next_id(8), Some(ps.clone()), *pf),
+            (None, _, _) => (next_id(16), next_id(8), None, 1),
+        };
+        let mut attributes = BTreeMap::new();
+        attributes.insert("agent.https.source".into(), json!(self.source));
+        attributes.insert("network.protocol.version".into(), json!("3"));
+        attributes.insert("network.transport".into(), json!("udp"));
+        attributes.insert("http.request.method".into(), json!(p.method));
+        let (status, outcome) = if let Some(code) = code {
+            self.stats.completed += 1;
+            attributes.insert("http.response.status_code".into(), json!(code));
+            (if code >= 500 { "ERROR" } else { "UNSET" }, "response")
+        } else {
+            self.stats.incomplete += 1;
+            attributes.insert("agent.response_observed".into(), json!(false));
+            if let Some(signal) = signal {
+                attributes.insert("error.type".into(), json!("process_crash"));
+                attributes.insert("process.exit.signal".into(), json!(signal));
+                ("ERROR", "crash")
+            } else {
+                ("UNSET", "response_unobserved")
+            }
+        };
+        attributes.insert("url.path".into(), json!(p.path));
+        attributes.insert("url.scheme".into(), json!("https"));
+
+        let mut kind = if p.is_server { "SERVER" } else { "CLIENT" };
+        let name = if !p.is_server
+            && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
+        {
+            for (k, v) in enr.attrs {
+                attributes.insert(k.into(), v);
+            }
+            if let Some(ko) = enr.kind_override {
+                kind = ko;
+            }
+            enr.span_name.unwrap_or(p.method)
+        } else {
+            p.method
+        };
+
+        out.push(SpanRecord {
+            service_name: self.service.clone(),
+            trace_id,
+            span_id,
+            parent_span_id,
+            trace_flags,
+            kind: kind.into(),
+            name,
+            start_unix_ns: p.wall_ns as u64,
+            duration_ns: if code.is_none() && signal.is_none() { 0 } else { end.saturating_sub(p.ts) },
+            status: status.into(),
+            outcome: Some(outcome.into()),
+            attributes,
+        });
     }
 }
 
@@ -683,6 +823,42 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_requests_are_distinct_from_crashes_and_completed_responses() {
+        for signal in [None, Some("SIGABRT")] {
+            let mut dec = Http3Decoder::new("test".into(), "preload_rustls_trampoline".into());
+            let mut out = vec![];
+            let mut headers = vec![0, 0, 0xd1, 0xd7];
+            qpack_lit_name_ref(&mut headers, 1, "/one?token=TEST_SECRET");
+            qpack_lit(&mut headers, "traceparent", "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01");
+            let line = Line { dir: 'R', conn: "0x100".into(), payload: quic_stream_h3_headers(0, &headers),
+                wall_ns: 10, ts: 1, parent_ctx: None };
+            let mut ids = |n| "2".repeat(2*n);
+            dec.process(&line, &mut out, &mut ids);
+            dec.process(&line, &mut out, &mut ids);
+            assert!(out.is_empty());
+            dec.drain(signal, 10, &mut out, &mut ids);
+            dec.drain(signal, 11, &mut out, &mut ids);
+            assert_eq!(out.len(), 1);
+            let span = &out[0];
+            assert_eq!(span.parent_span_id.as_deref(), Some("aaaaaaaaaaaaaaaa"));
+            assert_eq!(span.attributes["url.path"], "/one");
+            assert!(!span.attributes.contains_key("http.response.status_code"));
+            assert!(!serde_json::to_string(span).unwrap().contains("TEST_SECRET"));
+            assert_eq!(span.attributes["agent.response_observed"], false);
+            if let Some(sig) = signal {
+                assert_eq!(span.status, "ERROR");
+                assert_eq!(span.attributes["process.exit.signal"], sig);
+                assert_eq!(span.outcome.as_deref(), Some("crash"));
+                assert_eq!(span.duration_ns, 9);
+            } else {
+                assert_eq!(span.status, "UNSET");
+                assert_eq!(span.outcome.as_deref(), Some("response_unobserved"));
+                assert_eq!(span.duration_ns, 0);
+            }
+        }
+    }
+
+    #[test]
     fn routing_is_bounded_and_rejects_conflicting_cids() {
         let mut routes = Connections::default();
         let dst = cid('W', &[1]);
@@ -710,6 +886,11 @@ mod tests {
             dec.process(&line, &mut spans, &mut |_| unreachable!());
         }
         assert!(spans.is_empty() && dec.pending.is_empty() && dec.connections.ids.is_empty());
+        let stats = dec.stats();
+        assert_eq!(stats["envelopes"], 6);
+        assert_eq!(stats["invalid_envelopes"], 5);
+        assert_eq!(stats["unknown_cid"], 1);
+        assert_eq!(stats["completed"], 0);
     }
 
     #[test]

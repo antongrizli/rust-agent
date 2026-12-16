@@ -744,6 +744,7 @@ fn main() -> ExitCode {
             };
             capture_stats = json!({
                 "events_read": capture.events,
+                "http3": dec.http3_stats(),
                 "spans_decoded": capture.decoded + tail_spans.len(),
                 "ring_dropped": uses_fifo.then_some(capture.ring_dropped),
             });

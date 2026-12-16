@@ -9,6 +9,7 @@ import struct
 import subprocess
 
 OUT = Path("/out")
+REQUEST_ONLY = os.environ.get("PAIR_REQUEST_ONLY") == "1"
 STOP = Path("/tmp/stop")
 WORKERS = 32
 ROUNDS = 8
@@ -273,6 +274,17 @@ def secure(label, sender, receiver, protocol, jaeger=False):
     assert [job.wait(timeout=10) for job in reversed(jobs)] == [0, 0]
     cipher = "AES-128-GCM" if os.environ.get("PAIR_AES_GCM") == "1" else "ChaCha20-Poly1305"
     print(label, "TRANSPORT_OK", cipher, len(expected), "connections")
+    partial = REQUEST_ONLY and protocol == "h3"
+    if protocol == "h3":
+        for name in (sender, receiver):
+            meta = json.loads((OUT / (label + name + ".json")).read_text())
+            stats = meta["capture_stats"]["http3"]
+            print(label, name, "HTTP3_STATS", {key: value for key, value in stats.items() if value})
+            assert meta["capture_stats"]["ring_dropped"] == meta["export_stats"]["dropped"] == 0
+            assert stats["pending"] == 0
+            counts = (stats["completed"], stats["incomplete"])
+            wanted = (0, len(expected)) if partial else (len(expected), 0)
+            assert counts == wanted, (name, "completed/incomplete", counts, "expected", wanted)
     if jaeger:
         return expected
     spans = []
@@ -289,7 +301,13 @@ def secure(label, sender, receiver, protocol, jaeger=False):
             assert span["service.name"] == name and path(span) == url
             if protocol == "h3":
                 assert span["attributes"]["network.protocol.version"] == "3"
-            assert span["attributes"]["http.response.status_code"] == status, (url, span)
+            if partial:
+                assert span["attributes"]["agent.response_observed"] is False
+                assert "http.response.status_code" not in span["attributes"]
+                assert span["outcome"] == "response_unobserved"
+                assert span["status"] == "UNSET" and span["duration_ns"] == 0
+            else:
+                assert span["attributes"].get("http.response.status_code") == status, (url, span)
             spans.append(span)
     verify_ids(spans)
     for i, trace in enumerate(expected):
@@ -299,7 +317,7 @@ def secure(label, sender, receiver, protocol, jaeger=False):
         if protocol == "h3":
             assert client["span_id"] == f"{200+i:016x}"
         link(server, client)
-    print(label, "SECURE_OK", sender, "->", receiver, len(expected), "connections")
+    print(label, "REQUEST_ONLY_OK" if partial else "SECURE_OK", sender, "->", receiver, len(expected), "connections")
 
 
 def verify_jaeger(expected):
@@ -346,9 +364,14 @@ def verify_jaeger(expected):
             assert server["parentSpanId"] == client_id and server["spanId"] != client_id
             for _, span in pair:
                 attrs = {a["key"]: next(iter(a["value"].values())) for a in span["attributes"]}
-                assert attrs["url.path"] == path and int(attrs["http.response.status_code"]) == status
+                assert attrs["url.path"] == path
+                if REQUEST_ONLY:
+                    assert attrs["agent.response_observed"] is False
+                    assert "http.response.status_code" not in attrs
+                else:
+                    assert int(attrs["http.response.status_code"]) == status
                 assert str(attrs["network.protocol.version"]) == "3"
-        print("JAEGER_H3_OK", service, len(spans), "traces")
+        print("JAEGER_H3_REQUEST_ONLY_OK" if REQUEST_ONLY else "JAEGER_H3_OK", service, len(spans), "traces")
 
 
 if __name__ == "__main__":

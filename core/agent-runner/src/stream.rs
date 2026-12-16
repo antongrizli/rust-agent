@@ -259,6 +259,10 @@ impl LiveDecoder {
         self
     }
 
+    pub fn http3_stats(&self) -> Option<serde_json::Value> {
+        self.http3_enabled.then(|| self.h3.stats())
+    }
+
     pub fn with_http3(mut self, enabled: bool) -> Self {
         self.http3_enabled = enabled;
         self
@@ -976,14 +980,19 @@ impl LiveDecoder {
     }
 
     pub fn finish(&mut self) -> Vec<SpanRecord> {
+        self.finish_capture(None)
+    }
+
+    fn finish_capture(&mut self, signal: Option<&str>) -> Vec<SpanRecord> {
         let mut out = vec![];
         self.flush_pending_reads(&mut out);
+        self.h3.drain(signal, self.last_ts, &mut out, &mut |n| gen_id(&mut self.rnd_seq, n));
         out
     }
 
     /// Closes all still-open in-flight HTTP requests as ERROR crash spans.
     pub fn drain_in_flight_on_crash(&mut self, sig_name: &str) -> Vec<SpanRecord> {
-        let mut out = self.finish();
+        let mut out = self.finish_capture(Some(sig_name));
         let end_ts = self.last_ts;
         let h1_c: Vec<_> = self.h1_by_conn.drain().map(|(_, v)| v).collect();
         let h1_fs: Vec<_> = self.h1_fifo_srv.drain(..).collect();

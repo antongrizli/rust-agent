@@ -17,7 +17,10 @@ if [ -n "${PAIR_SECURE_BIN:-}" ]; then
   set -- "$@" -v "$PAIR_SECURE_BIN:/fixture/secure:ro"
   export PAIR_PRELOAD_ONLY=1
 fi
-docker run --rm -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER --platform "$platform" "$@" \
+if [ "${PAIR_REQUEST_ONLY:-0}" = 1 ]; then
+  export PAIR_PRELOAD_ONLY=1 PAIR_AES_GCM=1
+fi
+docker run --rm -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e PAIR_AES_GCM -e PAIR_JAEGER --platform "$platform" "$@" \
   -v "$PWD:/src:ro" -v "$bundle:/agent:ro" -v "$out:/out" -v "$target_volume:/target" \
   -v rust-agent-registry:/usr/local/cargo/registry -w /tmp "$image" timeout 300 sh -ec '
   CARGO_TARGET_DIR=/target/http-events cargo build --manifest-path /src/core/agent-runner/Cargo.toml --locked --offline --release --example sensor_cost

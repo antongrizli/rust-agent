@@ -1403,9 +1403,9 @@ pub fn scenario_http2_mux(base: u128, service: &str) -> SensorScenario {
     }
 }
 
-/// Two QUIC connections reuse stream 0. Both peers rotate the destination
+/// Four QUIC connections reuse stream 0. Both peers rotate the destination
 /// used for their replies before those replies arrive in reverse order.
-pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
+pub fn scenario_http3_parallel(base: u128, service: &str) -> (SensorScenario, serde_json::Value) {
     let mut dec = LiveDecoder::new_auto(service.into(), "preload_rustls_trampoline".into(), false);
     let mut spans = Vec::new();
     let tid = "77777777777777777777777777777777";
@@ -1457,8 +1457,33 @@ pub fn scenario_http3_parallel(base: u128, service: &str) -> SensorScenario {
     }
     push('W', 30, "fd:55", b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None);
     spans.extend(dec.finish());
-    SensorScenario {
+    (SensorScenario {
         name: "parallel_quic",
+        spans,
+        allowed_roots: vec!["SERVER"],
+        expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 4])],
+    }, dec.http3_stats().unwrap())
+}
+
+pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_rustls_trampoline".into(), false);
+    let tid = "77777777777777777777777777777777";
+    let root = Some((tid.into(), "1111111111111111".into(), 1));
+    let mut spans = dec.push_parsed_line(line('R', 1, base, "fd:55",
+        b"GET /parent HTTP/1.1\r\n\r\n".to_vec(), root.clone()));
+    for id in 1u8..=4 {
+        let mut headers = vec![0, 0, 0xd1, 0xd7];
+        qpack_lit_name_ref(&mut headers, 1, &format!("/lane/{id}"));
+        qpack_lit(&mut headers, "traceparent", &format!("00-{tid}-{id:016x}-01"));
+        dec.push_parsed_into(line('W', 10, base, "0x1234",
+            quic_stream_h3_headers(0, &headers), root.clone()), &mut spans);
+    }
+    dec.push_parsed_into(line('W', 30, base, "fd:55",
+        b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);
+    spans.extend(dec.finish());
+    assert!(dec.finish().is_empty());
+    SensorScenario {
+        name: "http3_request_only",
         spans,
         allowed_roots: vec!["SERVER"],
         expected_trees: vec![node("SERVER", "GET", vec![node("CLIENT", "GET", vec![]); 4])],
