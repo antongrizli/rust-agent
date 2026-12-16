@@ -53,7 +53,8 @@ pub struct StaticSensorConfig {
     pub cc_seal_avx2: u64,
     pub cc_open_avx2: u64,
     pub syscall_cp_vaddr: u64,
-    pub reserved: [u64; 13],
+    pub ctr32_vaddr: u64,
+    pub reserved: [u64; 12],
 }
 
 impl StaticSensorConfig {
@@ -79,6 +80,7 @@ impl StaticSensorConfig {
             self.cc_seal_avx2,
             self.cc_open_avx2,
             self.syscall_cp_vaddr,
+            self.ctr32_vaddr,
         ];
         for (i, v) in fields.iter().enumerate() {
             buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
@@ -492,5 +494,16 @@ mod tests {
         w32(&mut elf, 64 + 56, PT_INTERP);
         let err = inject_static_elf(&elf, &[0xc3], StaticSensorConfig::default()).unwrap_err();
         assert!(err.contains("PT_INTERP"), "{err}");
+    }
+
+    #[test]
+    fn serializes_ctr32_vaddr_at_abi_offset_152() {
+        let cfg = StaticSensorConfig {
+            ctr32_vaddr: 0x18c240,
+            ..Default::default()
+        };
+        let bytes = cfg.to_bytes();
+        assert_eq!(bytes.len(), 256);
+        assert_eq!(r64(&bytes, 152), 0x18c240);
     }
 }

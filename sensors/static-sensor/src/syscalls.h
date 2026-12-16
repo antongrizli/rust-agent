@@ -31,8 +31,10 @@ struct static_sensor_cfg {
     uint64_t cc_seal_avx2;
     uint64_t cc_open_avx2;
     uint64_t syscall_cp_vaddr;
-    uint64_t reserved[13];
+    uint64_t ctr32_vaddr;
+    uint64_t reserved[12];
 };
+_Static_assert(sizeof(struct static_sensor_cfg) == 256, "static_sensor_cfg must be 256 bytes");
 
 /* Implemented in entry.S inside [sensor_lo, sensor_hi) so seccomp allows it. */
 __attribute__((visibility("hidden")))

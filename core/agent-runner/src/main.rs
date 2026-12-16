@@ -543,6 +543,7 @@ fn main() -> ExitCode {
                     cc_open_vaddr: cc_open_v,
                     cc_seal_avx2: vaddr("chacha20_poly1305_seal_avx2"),
                     cc_open_avx2: vaddr("chacha20_poly1305_open_avx2"),
+                    ctr32_vaddr: vaddr("aes_hw_ctr32_encrypt_blocks"),
                     ..Default::default()
                 };
                 match memfd_inject::inject_static_elf(&elf_bytes, &payload, scfg)
