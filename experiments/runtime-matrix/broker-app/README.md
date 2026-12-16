@@ -68,12 +68,27 @@ Set `NATS_OPENSSL=1` for the separate native-tls wire test.
 
 ### Static rustls and NATS
 
-The TLS matrix builds the client using the optional
-[Cargo overrides](../../../scripts/broker-build/README.md). Two tasks use
+The matrix uses ordinary Cargo release builds with symbols stripped. Set
+`BROKER_BINARY=/absolute/path/to/broker-app` to skip Cargo and reuse the same
+prebuilt fixture across runs. Its read-only mount is copied without stripping.
+The harness checks SHA-256 before and after each run.
+
+For a supported Linux AArch64 glibc application, launch with
+`RUST_AGENT_BROKER_W3C=1 rust-agent-run --inject-w3c -- ./application`.
+The preload sensor looks for unique instruction sequences in the executable
+at startup. The tested profiles cover rustls 0.23.49 and statically linked
+librdkafka 2.16.0. Compiler, feature and optimization changes can alter the
+signatures even within a release. Missing or ambiguous matches disable the
+corresponding native injection. No SDK, Cargo override or debug file is needed.
+
+Two tasks use
 ordinary `publish` and `publish_with_headers` calls through a shared client.
 One supplies an unrelated application header and verifies its original value.
 The agent generates one traceparent for each publication before the IO worker
-encrypts the write. No X-Agent-Pad reservation is needed with this build.
+encrypts the write. No X-Agent-Pad reservation is needed. The sensor accepts
+up to eight complete PUB/HPUB commands without reply subjects in at most 16
+slices, with 4096 bytes including expansion. It skips writes with unknown
+owners, an existing traceparent or insufficient rustls buffer capacity.
 The legacy fixed-size reservation still works for previously built binaries.
 
 ### Kafka RecordBatch v2
@@ -96,11 +111,10 @@ partition of the first topic, with a 64 KiB decompression limit per batch.
 OFFLINE=1 sh experiments/runtime-matrix/run-compressed.sh
 ```
 
-This separate matrix enables the Cargo overrides for FutureProducer::send
-and runs gzip, Snappy, LZ4 and Zstandard against Apache Kafka with TLS.
+This matrix exercises FutureProducer::send with gzip, Snappy, LZ4 and Zstandard against Apache Kafka with TLS.
 Set BROKER_TLS=0 to use plaintext. The verifier checks the actual codec
 and record count reported for every delivery. The consumer checks that a
-custom header survives. The build adapter inserts W3C before compression.
+custom header survives. The agent adds W3C in the librdkafka message constructor before compression.
 The socket-only injector passes compressed frames through unchanged.
 
 For separate frames, the transport accepts up to eight complete publications

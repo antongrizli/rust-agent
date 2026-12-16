@@ -1,5 +1,8 @@
 # Broker propagation before serialization
 
+For supported Linux ARM64 binaries, use the [runtime profiles](../../experiments/runtime-matrix/broker-app/README.md#static-rustls-and-nats)
+to propagate context without rebuilding. The matrix runs without this wrapper.
+
 This optional build step adds W3C propagation to the calling task before
 async-nats schedules a write or librdkafka compresses the records. It works
 with the Linux glibc launch agent. The application requires a **rebuild**.

@@ -2304,6 +2304,7 @@ static void *install_trampoline(uint8_t *target_fn, void *hook_fn, uint8_t *tram
     return tramp_slot;
 }
 
+#include "broker_native.h"
 struct phdr_ctx {
     uint8_t *enc;
     uint8_t *dec;
@@ -2717,6 +2718,10 @@ static void agent_tls_preload_init(void)
     }
     if (enable_crash_handler)
         install_crash_markers();
+#if defined(__aarch64__)
+    if (broker_w3c && (enable_kafka || (enable_nats && enable_rustls)))
+        dl_iterate_phdr(native_brokers, NULL);
+#endif
     if (!enable_rustls)
         return;
     const char *hook_env = getenv("RUST_AGENT_HOOK_OFFSETS");

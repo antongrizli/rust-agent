@@ -396,6 +396,10 @@ fn shared_batch_rustls_mqtt5_and_mars() {
 #[test]
 fn compressed_batch_and_tls_mars_preserve_owners() {
     let sc = fixtures::scenario_compressed_tls(BASE_WALL_NS, "compressed-tls");
+    for (topic, id) in [("alpha", 1), ("beta", 2)] {
+        let span = sc.spans.iter().find(|s| s.name == format!("{topic} receive")).unwrap();
+        assert_eq!(span.trace_id, format!("ddef{id:028x}"));
+    }
     let received: Vec<_> = sc.spans.iter().filter(|s| s.name == "jobs receive").collect();
     assert_eq!(received.len(), 2);
     assert!(received.iter().all(|s| s.attributes["messaging.kafka.batch.compression"] == "zstd"));

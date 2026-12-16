@@ -2055,7 +2055,8 @@ fn multiplexed(base: u128, service: &str, encrypted: bool) -> SensorScenario {
             nsid.as_bytes().to_vec(),
             ctx.clone(),
         );
-        let hdr = format!("NATS/1.0\r\ntraceparent: 00-{tid}-{nsid}-01\r\n\r\n");
+        let custom = if encrypted && id == 2 { "X-Correlation: TEST_SECRET\r\n" } else { "" };
+        let hdr = format!("NATS/1.0\r\n{custom}traceparent: 00-{tid}-{nsid}-01\r\n\r\n");
         writes.extend(
             format!(
                 "HPUB {topic} {} {}\r\n{hdr}TEST_SECRET\r\n",

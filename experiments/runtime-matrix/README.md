@@ -117,8 +117,10 @@ LOGIN7 и оба SMP-потока по одному соединению native-
 tiberius 0.12.3 не предоставляет MARS. Проверка требует `tls.established=true`
 на обоих SQL-спанах, разных номеров сессий и ожидаемых статусов.
 
-В режиме rustls у async-nats и для сжатых Kafka RecordBatch применяется
-[сборка с временными подстановками Cargo](../../scripts/broker-build/README.md).
+Для async-nats с rustls и сжатых Kafka RecordBatch агент добавляет контекст
+при запуске готового приложения на Linux ARM64 с glibc. Поддержка зависит
+от [сигнатур библиотек](broker-app/README.md#static-rustls-and-nats).
+`BROKER_BINARY=/абсолютный/путь/broker-app` пропускает сборку тестового клиента.
 Для отдельной проверки gzip, Snappy, LZ4 и Zstandard запустите
 `sh experiments/runtime-matrix/run-compressed.sh`. Укажите `OFFLINE=1`
 после загрузки зависимостей.
