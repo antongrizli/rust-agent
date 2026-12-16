@@ -260,8 +260,11 @@ fn http3_parallel_rotated_ids_reordered_headers_and_flow_control() {
 #[test]
 fn http3_unobserved_responses_preserve_parent_and_do_not_invent_status() {
     let sc = fixtures::scenario_http3_request_only(BASE_WALL_NS, "request-only");
+    assert_eq!(sc.spans.iter().filter(|s| s.kind == "CLIENT").count(), 4);
     for id in 1..=4 {
         let span = sc.spans.iter().find(|s| s.span_id == format!("{id:016x}")).unwrap();
+        assert_eq!(span.parent_span_id.as_deref(), Some("1111111111111111"));
+        assert_eq!(span.attributes["agent.response_observed"], false);
         assert_eq!(span.attributes["url.path"], format!("/lane/{id}"));
         assert_eq!(span.attributes.get("agent.http3.partial_headers").and_then(|v| v.as_bool()),
             (id == 4).then_some(true));

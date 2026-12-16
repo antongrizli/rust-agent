@@ -1355,6 +1355,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_http2_grpc(base_wall_ns, service),
         scenario_http3(base_wall_ns, service),
         scenario_http3_parallel(base_wall_ns, service).0,
+        scenario_http3_request_only(base_wall_ns, service),
         scenario_quinn_status(base_wall_ns, service),
         scenario_quinn_probe(base_wall_ns, service),
         scenario_kafka(base_wall_ns, service),
@@ -1569,7 +1570,7 @@ pub fn scenario_quinn_status(base: u128, service: &str) -> SensorScenario {
 
 pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario {
     let mut dec = LiveDecoder::new_auto(service.into(), "preload_rustls_trampoline".into(), false);
-    let tid = "77777777777777777777777777777777";
+    let tid = "77777777777777777777777777777778";
     let root = Some((tid.into(), "1111111111111111".into(), 1));
     let mut spans = dec.push_parsed_line(line('R', 1, base, "fd:55",
         b"GET /parent HTTP/1.1\r\n\r\n".to_vec(), root.clone()));
@@ -1587,6 +1588,13 @@ pub fn scenario_http3_request_only(base: u128, service: &str) -> SensorScenario 
         }
         dec.push_parsed_into(line('W', 10, base, "0x1234",
             frame, root.clone()), &mut spans);
+        if id == 1 {
+            // Only one candidate is outstanding. A malformed section must not
+            // complete it, even with a plausible status in the next section.
+            let bad = vec![0x08, 0, 1, 4, 0, 0, 0xd8, 0xdc, 1, 3, 0, 0, 0xd9];
+            dec.push_parsed_into(line('R', 10, base, "0x5678", bad, None), &mut spans);
+            assert_eq!(dec.http3_stats().unwrap()["responses"], 0);
+        }
     }
     dec.push_parsed_into(line('W', 30, base, "fd:55",
         b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);

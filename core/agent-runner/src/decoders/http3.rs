@@ -178,7 +178,17 @@ fn decode_qpack(block: &[u8], allow_truncated: bool) -> Option<Vec<(String, Stri
 
 /// Decodes a QPACK field section (RFC 9204 §4.5) into `(name, value)` pairs.
 pub(crate) fn decode_qpack_block(block: &[u8]) -> Option<Vec<(String, String)>> {
-    decode_qpack(block, false)
+    let fields = decode_qpack(block, false)?;
+    // RFC 9114 §4.3.2: exactly one :status per response field section.
+    // Validate before classifying a section as informational or final.
+    let mut statuses = fields.iter().filter(|(name, _)| name == ":status");
+    if let Some((_, value)) = statuses.next()
+        && (statuses.next().is_some()
+            || !matches!(value.as_bytes(), [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']))
+    {
+        return None;
+    }
+    Some(fields)
 }
 
 /// Decodes only complete field lines from a truncated static-QPACK request prefix.
@@ -242,7 +252,7 @@ fn initial_headers_end(data: &[u8]) -> Option<usize> {
 fn informational(block: &[u8]) -> bool {
     // Avoid allocating a second set of fields for common indexed methods/statuses.
     match block {
-        [0, 0, 0xd8, ..] | [0, 0, 0xff, 0, ..] => true,
+        [0, 0, 0xd8] | [0, 0, 0xff, 0] => true,
         [0, 0, 0xcf..=0xd5 | 0xd9..=0xdc, ..] => false,
         _ => decode_qpack_block(block).is_some_and(|headers| {
             headers.iter().any(|(name, value)| {
@@ -758,8 +768,8 @@ impl Http3Decoder {
         for (stream_id, offset, data) in blocks {
             if let Some(id) = connection {
                 self.routed_chunk((id, l.dir, stream_id), offset, data, l, out, next_id);
-            } else if offset == 0 {
-                for block in h3_headers(data) {
+            } else if offset == 0 && let Some(end) = initial_headers_end(data) {
+                for block in h3_headers(&data[..end]) {
                     self.process_headers(l, l, None, stream_id, block, false, out, next_id);
                 }
             }
@@ -1190,6 +1200,54 @@ mod tests {
         let mut state = HeaderPrefixes::default();
         let head = state.push((1, 'R', 0), 0, &invalid).unwrap();
         assert!(h3_headers(&head).is_empty());
+    }
+
+    #[test]
+    fn literal_status_must_be_unique_and_three_digits() {
+        for value in ["+20", "+200", "0200", "099", "600", "200", "503"] {
+            let mut fields = vec![0, 0];
+            qpack_lit(&mut fields, ":status", value);
+            assert_eq!(decode_qpack_block(&fields).is_some(), matches!(value, "200" | "503"));
+            fields.push(0xd9);
+            assert!(decode_qpack_block(&fields).is_none());
+        }
+    }
+
+    #[test]
+    fn short_response_requires_one_valid_status_per_field_section() {
+        for (frame, expected) in [
+            (vec![1, 4, 0, 0, 0xd9, 0xdc], None), // two statuses in one section
+            (vec![1, 4, 0, 0, 0xd8, 0xdc, 1, 3, 0, 0, 0xd9], None),
+            (vec![1, 4, 0, 0, 0xd9], None), // FIN before a complete section
+            (vec![1, 3, 0, 0, 0xd8], None), // only 103
+            (vec![1, 3, 0, 0, 0xd8, 1, 3, 0, 0, 0xdc], Some(503)),
+            (vec![1, 3, 0, 0, 0xd9], Some(200)),
+        ] {
+            for at in 1..frame.len() {
+                let mut dec = Http3Decoder::new("client".into(), "reference".into());
+                let connection = dec.open_connection();
+                let mut spans = Vec::new();
+                let mut ids = |n| "1".repeat(2*n);
+                let mut line = Line {
+                    dir: 'W', conn: String::new(), ts: 1, wall_ns: 1,
+                    payload: vec![1, 5, 0, 0, 0xd1, 0xd7, 0xc1], parent_ctx: None,
+                };
+                dec.process_stream_chunk(connection, 0, 0, &line, &mut spans, &mut ids);
+                line.dir = 'R';
+                line.ts = 2;
+                line.payload = frame[..at].to_vec();
+                dec.process_stream_chunk(connection, 0, 0, &line, &mut spans, &mut ids);
+                assert!(spans.is_empty(), "premature response at {at} for {frame:?}");
+                line.ts = 3;
+                line.payload = frame[at..].to_vec();
+                dec.process_stream_chunk(connection, 0, at as u64, &line, &mut spans, &mut ids);
+                assert_eq!(spans.len(), usize::from(expected.is_some()), "{frame:?}");
+                dec.drain(None, 4, &mut spans, &mut ids);
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].attributes.get("http.response.status_code").cloned(),
+                    expected.map(|code| json!(code)));
+            }
+        }
     }
 
     #[test]
