@@ -13,6 +13,13 @@ pub struct Sensors {
     http_server: SensorsEntry,
 }
 impl Sensors {
+    pub fn http(server: bool, client: bool) -> Self {
+        let mut sensors = Self::default();
+        sensors.http_server.0.enabled = server;
+        sensors.http_client.0.enabled = client;
+        sensors
+    }
+
     pub fn get(&self, kind: Kind) -> &Sensor {
         match kind {
             Kind::Client | Kind::Internal | Kind::Producer | Kind::Consumer => &self.http_client.0,

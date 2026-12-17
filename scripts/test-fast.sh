@@ -42,6 +42,9 @@ if [ "$(uname -m)" = aarch64 ]; then
 fi
 
 echo "==> [3/5] Rust unit tests: core/span-export"
+cargo test --release --locked -p rust-agent-preload --offline --quiet
+cargo build --release --locked -p rust-agent-preload --offline --quiet
+python3 scripts/e2e/check_preload_otlp.py $CARGO_TARGET_DIR/release/librust_agent_preload.so
 cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --quiet
 
 echo "==> [4/5] Rust unit & 18-sensor hierarchy tests: core/agent-runner"

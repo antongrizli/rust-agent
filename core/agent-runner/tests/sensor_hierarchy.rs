@@ -440,6 +440,23 @@ fn native_context_preserves_uncovered_requests_and_suppresses_exact_duplicates()
 }
 
 #[test]
+fn preload_otlp_keeps_database_and_cache_spans_under_http() {
+    let sc = fixtures::scenario_preload_otlp(BASE_WALL_NS, "orders");
+    let server = sc.spans.iter().find(|s| s.kind == "SERVER").unwrap();
+    let redis = sc.spans.iter().find(|s| s.attributes.get("db.system").is_some_and(|v| v == "redis")).unwrap();
+    assert_eq!(redis.parent_span_id.as_ref(), Some(&server.span_id));
+    let payload = span_export::encode_otlp_json(&sc.spans);
+    let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), sc.spans.len());
+    for record in &sc.spans {
+        let wire = spans.iter().find(|s| s["spanId"] == record.span_id).unwrap();
+        assert_eq!(wire["traceId"], record.trace_id);
+        assert_eq!(wire["parentSpanId"].as_str(), record.parent_span_id.as_deref());
+    }
+    assert_scenario(sc);
+}
+
+#[test]
 fn env_sensors_preserve_http_hierarchy_without_dns() {
     assert_scenario(fixtures::scenario_env_sensors());
 }

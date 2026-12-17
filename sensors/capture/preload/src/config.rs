@@ -72,7 +72,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn load() -> Option<Self> {
+    fn from_file() -> Option<Settings> {
         let path =
             env::var_os("RUST_AGENT_CONFIG").unwrap_or_else(|| "/etc/rust-agent.json".into());
         let mut bytes = Vec::new();
@@ -88,7 +88,34 @@ impl Config {
         if bytes.len() > 65536 {
             return None;
         }
-        let mut settings: Settings = serde_json::from_slice(&bytes).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn load() -> Option<Self> {
+        // The launcher supplies its own file and consumes stderr itself.
+        let standalone = env::var_os("RUST_AGENT_CONFIG").is_none()
+            && env::var_os("RUST_AGENT_SENSORS").is_some();
+        let mut settings = if standalone {
+            let Some((server, client)) =
+                crate::standalone::directions(&env::var("RUST_AGENT_SENSORS").ok()?)
+            else {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), b"rust-agent: expected http, http_server or http_client in RUST_AGENT_SENSORS\n");
+                return None;
+            };
+            Settings {
+                enabled: true,
+                service_name: env::var("OTEL_SERVICE_NAME").ok().filter(|v| !v.is_empty()),
+                sensors: Sensors::http(server, client),
+                sample_rate: 1.0,
+                logging: Logging::default(),
+                runtime: Runtime {
+                    shutdown_ms: 1000,
+                    ..Runtime::default()
+                },
+            }
+        } else {
+            Self::from_file()?
+        };
         if !settings.enabled
             || !(0.0..=1.0).contains(&settings.sample_rate)
             || (settings.sample_rate == 0.0 && settings.runtime.metrics_interval_ms == 0)
@@ -121,7 +148,22 @@ impl Config {
         std::thread::Builder::new()
             .name("agent-export".into())
             .spawn(move || {
-                export(rx, &service, worker, &counters, &params, &stop);
+                // Never register exporter sockets, including DNS and TLS traffic.
+                crate::OBSERVING.with(|active| active.set(true));
+                let exporter = if standalone {
+                    crate::standalone::exporter(|key| env::var(key).ok())
+                } else {
+                    Ok(None)
+                };
+                match exporter {
+                    Ok(otlp) => export(rx, &service, worker, &counters, &params, &stop, otlp),
+                    Err(()) => {
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stderr(),
+                            b"rust-agent: invalid OTLP configuration, export disabled\n",
+                        );
+                    }
+                }
                 finished.store(true, Ordering::Release)
             })
             .ok()?;

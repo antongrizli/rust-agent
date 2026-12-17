@@ -23,6 +23,9 @@ jobs:
 
       - name: Run Rust unit & 18-sensor hierarchy tests (span-export & agent-runner)
         run: |
+          cargo test --release --locked -p rust-agent-preload
+          cargo build --release --locked -p rust-agent-preload
+          python3 scripts/e2e/check_preload_otlp.py target/release/librust_agent_preload.so
           cargo test --manifest-path core/span-export/Cargo.toml --lib
           cargo test --manifest-path core/agent-runner/Cargo.toml --release
           cargo check --locked --manifest-path core/agent-runner/Cargo.toml --features quinn-probe --bin rust-agent-run

@@ -16,6 +16,7 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     -v "${target_volume}":/target -v rust-agent-registry:/usr/local/cargo/registry \
     -v "$PWD/target/linux-$arch:/out" "$image" sh -ec '
     cargo test --release --locked --manifest-path core/span-export/Cargo.toml --target-dir /target/span-export
+    gcc -O2 -Wall -Wextra -Werror -fPIC -shared -nostdlib -o /out/libagent_auto.so sensors/capture/preload/auto.c
     cargo build --release --locked -p rust-agent-preload --target-dir /target/stage2
     cp /target/stage2/release/librust_agent_preload.so /out/librust_agent_preload.so'
 
@@ -35,6 +36,13 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     "$alpine_image" sh -ec '
     apk add --no-cache rust cargo gcc musl-dev linux-headers >/dev/null
     mkdir -p /target/musl-c /out/musl
+    # Minimal Alpine may lack libgcc_s. Link only the unwind runtime statically
+    # while keeping the musl adapter a dynamically loadable shared object.
+    mkdir -p /target/unwind
+    echo "GROUP ( libgcc_eh.a libgcc.a )" > /target/unwind/libgcc_s.so
+    RUSTFLAGS="-C target-feature=-crt-static" cargo rustc --release --locked \
+        -p rust-agent-preload --target-dir /target/preload -- -L native=/target/unwind
+    cp /target/preload/release/librust_agent_preload.so /out/musl/
     gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_rings.c -pthread -o /target/musl-c/test_rings
     /target/musl-c/test_rings
     gcc -O2 -Wall -shared -fPIC sensors/capture/tls-preload/src/tls_preload.c -ldl -o /out/musl/libtls_preload.so.new
@@ -56,16 +64,16 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
 stage="$PWD/target/dist/rust-agent-linux-$arch"
 rm -rf "$stage"
 mkdir -p "$stage/musl"
-for f in rust-agent-run sensor-probe tower-events libtls_preload.so libtokio_corr.so libcql_copy.so librust_agent_preload.so static-sensor.bin; do
+for f in rust-agent-run sensor-probe tower-events libtls_preload.so libtokio_corr.so libcql_copy.so libagent_auto.so librust_agent_preload.so static-sensor.bin; do
     cp "$PWD/target/linux-$arch/$f" "$stage/$f"
 done
-for f in libtls_preload.so libtokio_corr.so; do
+for f in libtls_preload.so libtokio_corr.so librust_agent_preload.so; do
     cp "$PWD/target/linux-$arch/musl/$f" "$stage/musl/$f"
 done
 (cd "$stage" && shasum -a 256 \
     rust-agent-run sensor-probe tower-events \
-    libtls_preload.so libtokio_corr.so libcql_copy.so librust_agent_preload.so static-sensor.bin \
-    musl/libtls_preload.so musl/libtokio_corr.so > SHA256SUMS)
+    libtls_preload.so libtokio_corr.so libcql_copy.so libagent_auto.so librust_agent_preload.so static-sensor.bin \
+    musl/libtls_preload.so musl/libtokio_corr.so musl/librust_agent_preload.so > SHA256SUMS)
 COPYFILE_DISABLE=1 tar --format ustar -czf "$PWD/target/dist/rust-agent-linux-$arch.tar.gz" -C "$PWD/target/dist" "rust-agent-linux-$arch"
 echo "==> Packaged target/dist/rust-agent-linux-$arch.tar.gz"
 cat "$stage/SHA256SUMS"

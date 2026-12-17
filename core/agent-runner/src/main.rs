@@ -1,3 +1,4 @@
+mod preload_start;
 use agent_runner::{config, memfd_inject, sampler, strategy, stream};
 
 use config::{AgentConfig, ExporterKind};
@@ -46,6 +47,7 @@ struct Opts {
     meta_out: Option<String>,
     cfg: AgentConfig,
     cmd: Vec<String>,
+    original_argv: Option<Vec<std::ffi::OsString>>,
 }
 
 fn usage() -> ExitCode {
@@ -79,6 +81,7 @@ fn parse() -> Result<Opts, String> {
     let mut cli_inject_w3c = false;
     let mut cli_tokio_corr: Option<String> = None;
     let mut cmd = vec![];
+    let mut original_argv = None;
 
     let mut a = env::args().skip(1);
     while let Some(x) = a.next() {
@@ -122,6 +125,15 @@ fn parse() -> Result<Opts, String> {
                     return Err(format!("invalid --tokio-corr: {v}"));
                 }
                 cli_tokio_corr = Some(v);
+            }
+            "--preload-app" if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preload-app")) => {
+                // argv[0] may be a symlink, an alias, or a busybox applet name.
+                // Keep all user arguments opaque, including non-UTF8 bytes.
+                cmd.push(a.next().ok_or("missing executable")?);
+                let argv: Vec<_> = env::args_os().skip(3).collect();
+                if argv.is_empty() { return Err("missing application argv".into()); }
+                original_argv = Some(argv);
+                break;
             }
             "--" => { cmd = a.collect(); break; }
             other => return Err(format!("unknown option: {other}")),
@@ -167,7 +179,7 @@ fn parse() -> Result<Opts, String> {
     }
 
     Ok(Opts {
-        role, config_path, meta_out, cfg, cmd,
+        role, config_path, meta_out, cfg, cmd, original_argv,
         #[cfg(feature = "quinn-probe")]
         probe_dir,
     })
@@ -203,13 +215,14 @@ impl SensorBatcher {
     }
 }
 
-fn build_batcher(cfg: &AgentConfig) -> Result<SensorBatcher, String> {
+fn build_batcher(cfg: &AgentConfig, log_json: bool) -> Result<SensorBatcher, String> {
     let batch = BatchConfig {
         max_batch_size: cfg.resolved_batch_size(),
         flush_interval: Duration::from_millis(cfg.flush_ms),
         max_queue_size: cfg.max_queue_size,
     };
     let processor = match cfg.exporter {
+        ExporterKind::Jsonl if log_json => Ok(BatchProcessor::start(Box::new(JsonlExporter::new(std::io::stderr())), batch)),
         ExporterKind::Jsonl => JsonlExporter::open(&cfg.jsonl_path)
             .map(|e| BatchProcessor::start(Box::new(e), batch))
             .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
@@ -243,6 +256,21 @@ fn build_metrics_exporter(cfg: &AgentConfig) -> Option<OtlpMetricsExporter> {
         exp = exp.with_ca_file(ca).ok()?;
     }
     Some(exp)
+}
+
+// Distroless images do not ship the mkfifo command.
+#[cfg(target_os = "linux")]
+fn create_fifo(path: &Path) -> bool {
+    unsafe extern "C" {
+        fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    }
+    CString::new(path.as_os_str().as_encoded_bytes())
+        .is_ok_and(|name| unsafe { mkfifo(name.as_ptr(), 0o600) == 0 })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_fifo(path: &Path) -> bool {
+    Command::new("mkfifo").arg(path).status().is_ok_and(|s| s.success())
 }
 
 fn is_musl_interp(interp: Option<&str>) -> bool {
@@ -283,13 +311,14 @@ impl CaptureStats {
 fn probe_secure(o: &Opts, dir: &Path) -> Result<(), String> {
     let service = o.cfg.resolved_service_name();
     let spans = agent_runner::quinn_probe::run(dir, &service).map_err(|e| e.to_string())?;
-    let batch = build_batcher(&o.cfg)?;
+    let batch = build_batcher(&o.cfg, false)?;
     let count = spans.len() as u64;
     for span in spans {
         batch.enqueue(span);
     }
     let stats = batch.processor.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms));
     let meta = json!({
+        "startup": if o.original_argv.is_some() { "ld_preload" } else { "launcher" },
         "agent_runner": true, "service": service, "role": "client",
         "strategies": ["quinn_active_probe"], "spans_exported": stats.exported,
         "export_stats": {"enqueued": stats.enqueued, "exported": stats.exported,
@@ -326,6 +355,7 @@ fn main() -> ExitCode {
         };
     }
     let _ = &o.config_path;
+    if o.original_argv.is_some() { preload_start::install(); }
     let svc_name = o.cfg.resolved_service_name();
     let sensors = &o.cfg.sensors;
     let grpc_server = sensors.grpc && sensors.roles.enabled("grpc_server") && !matches!(o.role, Role::Client);
@@ -397,7 +427,9 @@ fn main() -> ExitCode {
         tower_bin: tool("tower-events").exists(),
     };
     let strategies = select(&facts, sensors.mode);
-    let batcher = match build_batcher(&o.cfg) {
+    let log_json = o.original_argv.is_some() && o.cfg.exporter == ExporterKind::Jsonl
+        && o.cfg.jsonl_path == AgentConfig::default().jsonl_path;
+    let batcher = match build_batcher(&o.cfg, log_json) {
         Ok(e) => e,
         Err(e) => { eprintln!("rust-agent-run: exporter: {e}"); return ExitCode::from(1); }
     };
@@ -405,8 +437,12 @@ fn main() -> ExitCode {
 
     let sampler = o.cfg.sampler;
     let sampled_out = Arc::new(AtomicU64::new(0));
-    let tmp = env::temp_dir().join(format!("rust-agent-run-{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp);
+    let tmp = env::temp_dir().join(format!("rust-agent-run-{}-{}", std::process::id(), now_ns()));
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&tmp) {
+        eprintln!("rust-agent-run: cannot create private runtime directory {}: {error}", tmp.display());
+        return ExitCode::FAILURE;
+    }
     let has = |s: Strategy| strategies.contains(&s);
     let has_tokio = marker("/src/runtime/task/harness.rs");
     let use_tokio_corr = has(Strategy::PreloadTls)
@@ -425,7 +461,11 @@ fn main() -> ExitCode {
     let mut memfd_parent_fds: Vec<i32> = vec![];
 
     let mut cmd = Command::new(&target);
-    cmd.args(&o.cmd[1..]);
+    if let Some(argv) = &o.original_argv {
+        cmd.arg0(&argv[0]).args(&argv[1..]);
+    } else {
+        cmd.args(&o.cmd[1..]);
+    }
     for (enabled, threshold) in [
         (sensors.lock_contention, "RUST_AGENT_LOCK_WAIT_MS"),
         (sensors.long_poll, "RUST_AGENT_LONG_POLL_MS"),
@@ -438,7 +478,7 @@ fn main() -> ExitCode {
     if has(Strategy::PreloadTls) {
         let fifo_path = tmp.join("tls.fifo");
         let _ = fs::remove_file(&fifo_path);
-        let mk_ok = Command::new("mkfifo").arg(&fifo_path).status().is_ok_and(|s| s.success());
+        let mk_ok = create_fifo(&fifo_path);
         if mk_ok
             && let Ok(rw_read) = fs::OpenOptions::new().read(true).write(true).open(&fifo_path)
             && let Ok(rw_wake) = rw_read.try_clone()
@@ -726,12 +766,15 @@ fn main() -> ExitCode {
             _ => notes.push("static_memfd_setup_failed".into()),
         }
     }
-    let tls_owns_plain_http = has(Strategy::PreloadTls)
-        && (use_tokio_corr
-            || (!has(Strategy::Preload) && sensors.http_plain)
-            || env::var("RUST_AGENT_CAPTURE_PLAIN_HTTP").ok().as_deref() == Some("1"));
+    // Route the entrypoint and nested protocol events through one decoder.
+    // The independent HTTP adapter cannot parent database or broker spans.
+    let tls_owns_plain_http = tls_fifo.is_some() && has(Strategy::PreloadTls)
+        && sensors.http_plain && (use_tokio_corr || !has(Strategy::Preload)
+            || env::var("RUST_AGENT_CAPTURE_PLAIN_HTTP").as_deref() != Ok("0"));
     if tls_owns_plain_http {
         cmd.env("RUST_AGENT_CAPTURE_PLAIN_HTTP", "1");
+    } else {
+        cmd.env_remove("RUST_AGENT_CAPTURE_PLAIN_HTTP");
     }
     if use_tokio_corr {
         preload_libs.push(tokio_corr_lib.display().to_string());
@@ -763,10 +806,12 @@ fn main() -> ExitCode {
             preload_libs.push(lib.display().to_string());
             cmd.env("RUST_AGENT_CONFIG", &cfg_file);
         }
-        if !preload_libs.is_empty() {
-            if let Some(old) = env::var_os("LD_PRELOAD").filter(|s| !s.is_empty()) {
-                preload_libs.push(old.to_string_lossy().into_owned());
-            }
+        if let Ok(old) = env::var("LD_PRELOAD") {
+            preload_libs.extend(preload_start::inherited(&old));
+        }
+        if preload_libs.is_empty() {
+            cmd.env_remove("LD_PRELOAD");
+        } else {
             cmd.env("LD_PRELOAD", preload_libs.join(":"));
         }
         cmd.stderr(Stdio::piped());
@@ -786,6 +831,7 @@ fn main() -> ExitCode {
             }
         };
 
+        if o.original_argv.is_some() { preload_start::child(child.id()); }
         let mut tower = None;
         if has(Strategy::Tower) {
             let role = if o.role == Role::Client { "https-client" } else { "https-server" };
@@ -814,12 +860,13 @@ fn main() -> ExitCode {
             loop {
                 buf.clear();
                 if !matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) { break; }
-                let _ = stderr.write_all(&buf);
+                let mut sensor_record = false;
                 if buf.starts_with(b"{")
                     && let Ok(s) = std::str::from_utf8(&buf)
                 {
                     if buf.windows(9).any(|w| w == b"\"span_id\"") {
                         if let Some(rec) = SpanRecord::from_json_line(s) {
+                            sensor_record = true;
                             b_tee.enqueue(rec);
                         }
                     } else if let Some(ref mexp) = metrics_exp
@@ -828,6 +875,9 @@ fn main() -> ExitCode {
                         let _ = mexp.export_snapshot(&snap);
                     }
                 }
+                if !log_json || !sensor_record {
+                    let _ = stderr.write_all(&buf);
+                }
                 if let Some(t) = tower_in.as_mut() {
                     if t.write_all(&buf).is_err() { tower_in = None; }
                 }
@@ -835,6 +885,7 @@ fn main() -> ExitCode {
         });
 
     let status = child.wait().ok();
+    if o.original_argv.is_some() { preload_start::child(0); }
     let exit_sig = status.and_then(|s| s.signal());
     let code = match (status.and_then(|s| s.code()), exit_sig) {
         (Some(c), _) => c,
@@ -883,7 +934,7 @@ fn main() -> ExitCode {
         Ok(b) => b.processor.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms)),
         Err(arc) => arc.processor.stats(),
     };
-    let total = if o.cfg.exporter == ExporterKind::Jsonl || o.cfg.exporter == ExporterKind::OneAgent {
+    let total = if (!log_json && o.cfg.exporter == ExporterKind::Jsonl) || o.cfg.exporter == ExporterKind::OneAgent {
         fs::read_to_string(&o.cfg.jsonl_path).map_or(0, |s| s.lines().count())
     } else {
         stats.exported as usize
@@ -891,6 +942,7 @@ fn main() -> ExitCode {
     let mut limitations = vec!["in_process_server_to_client_async_correlation"];
     if strategies.is_empty() { limitations.push("no_sensor_available"); }
     let mut meta = json!({
+        "startup": if o.original_argv.is_some() { "ld_preload" } else { "launcher" },
         "agent_runner": true, "binary": target, "service": svc_name,
         "config_source": o.cfg.config_source,
         "role": o.role.as_str(),

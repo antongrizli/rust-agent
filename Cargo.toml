@@ -19,5 +19,5 @@ tower = { version = "0.5", features = ["util"] }
 
 [workspace]
 members = ["sensors/capture/preload"]
-exclude = ["experiments"]
+exclude = ["experiments", "core/span-export"]
 resolver = "3"

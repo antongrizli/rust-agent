@@ -33,6 +33,11 @@ impl SpanRecord {
         self.start_unix_ns.saturating_add(self.duration_ns)
     }
 
+    /// Convert a sensor record using the same schema as the JSONL bridge.
+    pub fn from_sensor(record: &impl Serialize) -> serde_json::Result<Self> {
+        serde_json::from_value(serde_json::to_value(record)?)
+    }
+
     pub fn from_json_line(line: &str) -> Option<Self> {
         serde_json::from_str::<Self>(line).ok()
     }

@@ -34,6 +34,18 @@ jobs:
           tag="$IMAGE:$GITHUB_SHA-$RUST_AGENT_ARCH"
           docker build -f deploy/Dockerfile --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$tag" target/dist
           docker run --rm "$tag" -- /bin/true
+      - name: Verify the same preload selector on glibc and musl
+        run: |
+          bundle="$PWD/target/dist/rust-agent-linux-$RUST_AGENT_ARCH"
+          docker run --rm --network none -v "$bundle:/opt/rust-agent:ro" \
+            -v "$PWD/scripts/e2e:/tests:ro" rust:1-bookworm sh -ec '
+              rustc -O /tests/preload_app.rs -o /tmp/orders
+              python3 /tests/check_auto_preload.py /tmp/orders glibc'
+          docker run --rm -v "$bundle:/opt/rust-agent:ro" \
+            -v "$PWD/scripts/e2e:/tests:ro" alpine:3.25 sh -ec '
+              apk add --no-cache rust gcc musl-dev python3
+              rustc -O -C target-feature=-crt-static /tests/preload_app.rs -o /tmp/orders
+              python3 /tests/check_auto_preload.py /tmp/orders musl'
       - name: Push architecture image
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -2,14 +2,19 @@
 
 ## Environment-only setup
 
-With runner 0.1.2 or later, pass a quoted list to the application container.
+The same sensor list works with [automatic preload](docker.md#keep-the-existing-entrypoint)
+on dynamic glibc or musl and with the explicit launcher. Use
+`LD_PRELOAD=/opt/rust-agent/libagent_auto.so` to keep the application
+entrypoint. The agent probes the executable to determine which hooks apply.
+
+Pass a quoted list to the application container.
 See [Docker and Kubernetes examples](deployment.md#run-without-a-configuration-file).
 
 ```sh
 export RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'
 export OTEL_SERVICE_NAME=orders
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
-/opt/rust-agent/rust-agent-run -- /app/orders --port 8080
+LD_PRELOAD=/opt/rust-agent/libagent_auto.so /app/orders --port 8080
 ```
 
 - Separate clauses with semicolons and sensor names with commas. Names and actions are case-insensitive. Surrounding whitespace is ignored.

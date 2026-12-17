@@ -8,6 +8,7 @@ on:
       - deploy/injection.md
       - deploy/kubernetes.patch.yaml
       - deploy/kubernetes-env.patch.yaml
+      - deploy/kubernetes-preload.patch.yaml
       - deploy/rust-agent.example.json
       - zensical.toml
       - .github/workflows/docs.yml

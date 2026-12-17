@@ -1,5 +1,5 @@
-//! Linux/glibc preload adapter. The core stays portable.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+//! Linux preload adapter. The core stays portable.
+#![cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
 #[cfg(feature = "alloc-profile")]
 mod alloc_profile;
 mod config;
@@ -11,6 +11,7 @@ mod hooks_profile;
 mod logging;
 mod metrics;
 mod settings;
+mod standalone;
 mod tls;
 use libc::{c_int, sockaddr, socklen_t};
 use rust_agent::span::Kind;

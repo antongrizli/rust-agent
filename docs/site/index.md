@@ -13,8 +13,8 @@ and ARM64 with glibc, musl and fully static binaries.
 With Docker running, pull the versioned image and run a short process.
 
 ```sh
-docker pull ghcr.io/antongrizli/rust-agent:0.1.2
-docker run --rm ghcr.io/antongrizli/rust-agent:0.1.2 -- /bin/true
+docker pull ghcr.io/antongrizli/rust-agent:0.1.3
+docker run --rm ghcr.io/antongrizli/rust-agent:0.1.3 -- /bin/true
 ```
 
 Look for `"agent_runner":true` and exit code 0. This verifies startup.

@@ -373,3 +373,49 @@ fn https_proxy_requires_explicit_loopback_endpoint() {
         }
     }
 }
+
+#[test]
+fn standalone_otlp_redacts_and_preserves_partial_and_error_responses() {
+    let sensor = Sensor::default();
+    for kind in [Kind::Client, Kind::Server] {
+        for complete in [true, false] {
+            let mut x = Exchange::new(kind);
+            let mut events = vec![];
+            for chunk in b"GET /item?token=TEST_SECRET HTTP/1.1\r\nHost: local\r\nAuthorization: TEST_SECRET\r\n\r\n".chunks(3) {
+                send(&mut x, true, chunk, &sensor, &mut events);
+            }
+            send(&mut x, false, b"HTTP/1.1 503", &sensor, &mut events);
+            if complete {
+                send(
+                    &mut x,
+                    false,
+                    b" Unavailable\r\nContent-Length: 0\r\n\r\n",
+                    &sensor,
+                    &mut events,
+                );
+            }
+            x.end(true, |e| events.push(e));
+            assert_eq!(events.len(), 1);
+            let record = events
+                .pop()
+                .unwrap()
+                .record(
+                    &Recorder::new("orders"),
+                    &mut Builder::new(&sensor),
+                    &sensor,
+                )
+                .unwrap();
+            let span = span_export::SpanRecord::from_sensor(&record).unwrap();
+            if complete {
+                assert_eq!(span.attributes["http.response.status_code"], 503);
+                assert_eq!(span.status, "ERROR");
+            } else if kind == Kind::Client {
+                assert_eq!(span.attributes["error.type"], "unexpected_eof");
+            } else {
+                assert_eq!(span.outcome.as_deref(), Some("dropped"));
+            }
+            let payload = span_export::encode_otlp_json(&[span]);
+            assert!(!payload.to_string().contains("TEST_SECRET"));
+        }
+    }
+}

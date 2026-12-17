@@ -8,6 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+span-export = { path = "../../../core/span-export" }
 rust-agent = { path = "../../.." }
 libc = "0.2"
 http = "1"

@@ -2341,6 +2341,17 @@ pub fn scenario_native_otel(base: u128, service: &str) -> SensorScenario {
     }
 }
 
+pub fn scenario_preload_otlp(base: u128, service: &str) -> SensorScenario {
+    let mut scenario = scenario_databases_and_caches(base, service);
+    scenario.name = "preload_otlp";
+    scenario.spans = scenario.spans.iter().map(|record| {
+        let span = SpanRecord::from_sensor(record).unwrap();
+        assert_eq!(&span, record);
+        span
+    }).collect();
+    scenario
+}
+
 pub fn scenario_env_sensors() -> SensorScenario {
     let mut config = agent_runner::config::AgentConfig::default();
     config.apply_env(|key| {

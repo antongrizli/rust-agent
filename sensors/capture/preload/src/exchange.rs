@@ -371,7 +371,10 @@ pub fn export(
     stats: &Stats,
     params: &Runtime,
     stopping: &AtomicBool,
+    mut otlp: Option<span_export::OtlpHttpExporter>,
 ) {
+    use span_export::SpanExporter;
+    let mut spans = Vec::with_capacity(4);
     let recorder = Recorder::new(service);
     let mut builders = [Kind::Server, Kind::Client].map(|kind| Builder::new(sensors.get(kind)));
     let mut out = std::io::stderr();
@@ -425,6 +428,18 @@ pub fn export(
                 continue;
             };
             phase(&mut clock, &stats.build_cpu);
+            if otlp.is_some() {
+                match span_export::SpanRecord::from_sensor(&record) {
+                    Ok(span) => {
+                        spans.push(span);
+                        batch += 1;
+                    }
+                    Err(_) => {
+                        stats.failed.fetch_add(1, Relaxed);
+                    }
+                }
+                continue;
+            }
             let offset = line.len();
             let encoded = {
                 #[cfg(feature = "alloc-profile")]
@@ -442,8 +457,19 @@ pub fn export(
             drop(record);
             phase(&mut clock, &stats.drop_cpu);
         }
+        if batch == 0 {
+            continue;
+        }
         let wall = params.profile_export.then(Instant::now);
-        let result = out.write_all(&line);
+        let result = if let Some(exporter) = &mut otlp {
+            let result = exporter
+                .export_batch(&spans)
+                .map_err(|_| std::io::ErrorKind::Other);
+            spans.clear();
+            result
+        } else {
+            out.write_all(&line).map_err(|e| e.kind())
+        };
         if let Some(start) = wall {
             stats
                 .write_wall
@@ -453,7 +479,13 @@ pub fn export(
         }
         if result.is_err() {
             stats.failed.fetch_add(batch, Relaxed);
-            stats.write_errors.fetch_add(1, Relaxed);
+            let failures = stats.write_errors.fetch_add(1, Relaxed) + 1;
+            if otlp.is_some() && failures.is_power_of_two() {
+                let _ = writeln!(
+                    out,
+                    "rust-agent: OTLP trace export failed ({failures} batches)"
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         } else {
             stats.exported.fetch_add(batch, Relaxed);

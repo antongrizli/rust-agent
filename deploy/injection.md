@@ -1,13 +1,15 @@
 # Inject the Rust agent into Docker and Kubernetes
 
-Use `ghcr.io/antongrizli/rust-agent:0.1.2` for Linux AMD64 or ARM64.
+Use `ghcr.io/antongrizli/rust-agent:0.1.3` for Linux AMD64 or ARM64.
 The image supplies a launcher and matching sensors for glibc, musl and static binaries.
-Wrap each Rust process at startup. Pass its original executable and arguments after
+For dynamic glibc or musl, the [preload patch](kubernetes-preload.patch.yaml)
+keeps the existing command and starts the full sensor pipeline automatically.
+For static binaries or unknown linkage, use the explicit launcher. Pass its original executable and arguments after
 `--`. The examples assume the original command is `/app/orders --port 8080`.
 Use the actual binary path inside the application container. Preserve any required
 startup script by wrapping the final application invocation in that script.
 
-Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.2`.
+Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.3`.
 If the package requires authentication, use a GitHub account with package read
 access and a classic token with `read:packages`. Pass the token through stdin.
 
@@ -31,32 +33,34 @@ the semicolon.
 
 ### Docker with environment variables
 
-Extract the bundle into a fresh directory, then wrap the original command.
-Replace `orders:1.0`, its executable and the network name for your service.
+Extract the bundle into a fresh directory. For dynamic applications use
+the original entrypoint. Replace `orders:1.0` and the network name.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.2)
-mkdir -p agent-0.1.2
-docker cp "$agent:/opt/rust-agent/." ./agent-0.1.2/
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.3)
+mkdir -p agent-0.1.3
+docker cp "$agent:/opt/rust-agent/." ./agent-0.1.3/
 docker rm "$agent"
 docker run --rm --network observability -p 8080:8080 \
-  -v "$PWD/agent-0.1.2:/opt/rust-agent:ro" \
+  -v "$PWD/agent-0.1.3:/opt/rust-agent:ro" \
   -e OTEL_SERVICE_NAME=orders \
   -e OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
   -e 'RUST_AGENT_SENSORS=enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns' \
-  --entrypoint /opt/rust-agent/rust-agent-run orders:1.0 \
-  -- /app/orders --port 8080
+  -e LD_PRELOAD=/opt/rust-agent/libagent_auto.so orders:1.0
 ```
 
 ### Kubernetes with environment variables
 
-Download the [environment-only Deployment patch](kubernetes-env.patch.yaml).
-Set the target container name, service name, collector address and original
-command in the patch. From the repository root, apply it to a Deployment.
+Use the [automatic preload patch](kubernetes-preload.patch.yaml) for a dynamic
+executable. It preserves the existing command and arguments. For static
+binaries or unknown linkage, use the [launcher patch](kubernetes-env.patch.yaml).
+Set the target container name, service name and collector address. Only the
+launcher patch needs the application executable and arguments. Apply the
+selected patch from the repository root.
 
 ```sh
 kubectl -n production patch deployment orders --type=strategic \
-  --patch-file deploy/kubernetes-env.patch.yaml
+  --patch-file deploy/kubernetes-preload.patch.yaml
 kubectl -n production rollout status deployment/orders
 ```
 
@@ -67,6 +71,10 @@ the settings directly through `env`. To change them after injection, run
 kubectl -n production set env deployment/orders --containers=orders \
   'RUST_AGENT_SENSORS=enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'
 ```
+
+When switching from a launcher patch to automatic preload, restore the
+application's original `command` and `args` in the Deployment. A strategic
+merge preserves fields omitted by the new patch.
 
 When migrating from the file-based patch, remove the `--config` argument
 and its path, the configuration mount, its ConfigMap volume and any
@@ -108,7 +116,7 @@ Copy the bundle into an existing application image at build time. Save this as
 `Dockerfile.agent` and substitute your application image and original command.
 
 ```dockerfile
-FROM ghcr.io/antongrizli/rust-agent:0.1.2 AS agent
+FROM ghcr.io/antongrizli/rust-agent:0.1.3 AS agent
 FROM orders:1.0
 COPY --from=agent /opt/rust-agent/ /opt/rust-agent/
 ENTRYPOINT ["/opt/rust-agent/rust-agent-run","--config","/etc/rust-agent/config.json","--","/app/orders"]
@@ -126,7 +134,7 @@ To use the original image without rebuilding it, extract the bundle once per
 host architecture and mount it read-only. Use an existing network shared with the collector.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.2)
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.3)
 mkdir -p agent-bundle
 docker cp "$agent:/opt/rust-agent/." ./agent-bundle/
 docker rm "$agent"
@@ -209,19 +217,3 @@ Send a request to the app and search your tracing backend for service
 `orders`. If traces are missing, check the init container checksums, application
 logs, collector DNS and HTTP receiver path. A 401 or 403 points to credentials.
 A 404 often means a signal path was appended twice.
-
-## Build the image locally
-
-Run on a matching native Linux Docker architecture. Set `RUST_AGENT_ARCH=amd64`
-for x86-64 or `arm64` for AArch64. The Docker build context is the release directory.
-
-```sh
-RUST_AGENT_ARCH=arm64 sh build-release.sh
-docker build -f deploy/Dockerfile -t rust-agent:0.1.2 target/dist
-docker run --rm rust-agent:0.1.2 -- /bin/true
-```
-
-Maintainers can run **Publish agent image** from the Actions tab on main.
-The workflow builds both platforms, checks each bundle, runs the launcher,
-then publishes the runner crate version and `latest`. Bump the crate version
-before publishing a new release.

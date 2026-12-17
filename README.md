@@ -5,6 +5,8 @@
 
 rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Optionally configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
 
+For dynamic glibc or musl applications, [set LD_PRELOAD to /opt/rust-agent/libagent_auto.so](docs/site/docker.md#keep-the-existing-entrypoint) to select sensors and send OTLP traces without a config file or entrypoint change. This starts the same supervisor and sensor pipeline as the explicit launcher.
+
 [Native OTel for stripped binaries, with or without a compact symbol file keyed by build ID](core/agent-runner/README.md#native-otel-after-stripping).
 
 **HTTP/3 support with AES-128-GCM on Linux ARM64 is partial.** When monitoring traffic passively through `LD_PRELOAD`, the agent can correlate CLIENT and SERVER requests via `traceparent` yet miss a short response. In that case, the HTTP status and duration are unknown. See [passive monitoring limitations and their effect on metrics](docs/http3-zero-code.md#passive-monitoring-limitations).
@@ -43,3 +45,8 @@ sh build-release.sh
 ```
 
 The last command starts Docker, tests the components on glibc and musl, and builds a single dual-ABI archive at `target/dist/rust-agent-linux-arm64.tar.gz`. It contains static musl CLI binaries (`rust-agent-run`, `sensor-probe`, and `tower-events`), glibc sensors at the archive root, `musl/*.so` for Alpine Linux, and `static-sensor.bin` for fully static binaries in `FROM scratch` or `distroless` images. `rust-agent-run` automatically selects the strategy and ABI based on the target application's `PT_INTERP`. For x86-64, run `RUST_AGENT_ARCH=amd64 sh build-release.sh`.
+
+For maintainers, the **Publish agent image** workflow builds both platforms,
+verifies the bundle and tests `libagent_auto.so` against glibc and musl.
+It publishes the runner crate version and `latest` from main. Bump the
+crate version before publishing a new release.
