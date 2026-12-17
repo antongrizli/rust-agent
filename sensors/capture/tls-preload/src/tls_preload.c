@@ -77,7 +77,7 @@ static uint8_t pg_fds[4096];
 static uint8_t redis_fds[4096];
 #include "http_status.h"
 static unsigned http_status_fds[2][4096];
-static uint8_t http_hdr_fds[4096];
+static unsigned http_hdr_fds[2][4096];
 
 /* ---------- Thread-local async context bridge (C ABI for rust-agent::scope) ---------- */
 struct agent_tls_ctx {
@@ -410,7 +410,8 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
         const char *ctid = use_tls ? tls_ctx.trace_id : one_tid;
         const char *csid = use_tls ? tls_ctx.span_id : one_sid;
         uint8_t cfl = use_tls ? tls_ctx.flags : one_flags;
-        if (tls_enqueue_binary(dir, now_mono_ns(), key, buf, len, has_ctx, ctid, csid, cfl))
+        if (tls_enqueue_owned(tls_ctx.active ? tls_ctx.span_id : NULL,
+                              parent == 2 ? 'N' : dir, now_mono_ns(), key, buf, len, has_ctx, ctid, csid, cfl))
             return;
     }
     size_t cap = len > CAP ? CAP : len;
@@ -461,6 +462,18 @@ void rust_agent_emit_runtime_event(const char *buf, size_t len)
     if (out_fd < 0 || !buf || len == 0 || len > 512)
         return;
     emit_event('W', (const uint8_t *)buf, len, (const void *)0x2);
+}
+
+/* The wait may finish in a different ambient context. Restore even an
+ * inactive TLS slot exactly, without adopting a blocking worker fallback. */
+__attribute__((visibility("default")))
+void rust_agent_emit_owned_runtime_event(const char *buf, size_t len,
+                                         const char *tid, const char *sid, uint8_t flags)
+{
+    struct agent_tls_ctx saved = tls_ctx;
+    rust_agent_set_context(tid, sid, flags);
+    rust_agent_emit_runtime_event(buf, len);
+    tls_ctx = saved;
 }
 
 /* Key 0x7 is reserved for QUIC routing metadata and 1-RTT frames. */
@@ -1187,20 +1200,19 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
             }
         }
     }
-    if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && len < 4)
+    unsigned *header = fd < 4096 && capture_plain_http ? &http_hdr_fds[dir == 'W'][fd] : NULL;
+    unsigned pending_header = header ? __atomic_load_n(header, __ATOMIC_RELAXED) : 0;
+    int is_http_cont = pending_header && !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis;
+    if (!is_http_cont && !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && len < 4)
         return;
-    int is_nats = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
-    int is_http_cont = !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && capture_plain_http
-                       && dir == 'R' && fd < 4096 && http_hdr_fds[fd];
+    int is_nats = !is_http_cont && !is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && enable_nats && looks_like_nats(dir, buf, len);
     int is_http = is_http_cont || (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && !is_nats && capture_plain_http && looks_like_plain_http(buf, len));
     if (is_http && enable_websocket && fd < 4096 && len >= 12 && memcmp(buf, "HTTP/1.1 101", 12) == 0) {
         ws_fds[fd] = 1;
     }
-    if (is_http && dir == 'R' && fd < 4096) {
-        if (is_http1_request(buf, len) && !memmem(buf, len, "\r\n\r\n", 4))
-            http_hdr_fds[fd] = 1;
-        else if (is_http_cont && memmem(buf, len, "\r\n\r\n", 4))
-            http_hdr_fds[fd] = 0;
+    if (is_http && header && (is_http_cont || is_http1_request(buf, len))) {
+        unsigned next = header_fragment(pending_header, buf, len);
+        __atomic_store_n(header, next, __ATOMIC_RELAXED);
     }
     if (!is_h2c && !is_mysql && !is_amqp && !is_kafka && !is_mongo && !is_cql && !is_pg && !is_redis && !is_nats && !is_http)
         return;
@@ -1788,7 +1800,8 @@ int close(int fd)
         redis_fds[fd] = 0;
         for (int i = 0; i < 2; ++i)
             __atomic_store_n(&http_status_fds[i][fd], 0, __ATOMIC_RELAXED);
-        http_hdr_fds[fd] = 0;
+        for (int i = 0; i < 2; ++i)
+            __atomic_store_n(&http_hdr_fds[i][fd], 0, __ATOMIC_RELAXED);
         peer_cache_store(fd, 0);
     }
     return real_close ? real_close(fd) : -1;

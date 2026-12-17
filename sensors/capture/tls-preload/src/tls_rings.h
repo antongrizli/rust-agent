@@ -86,7 +86,7 @@ static struct tls_lane *tls_claim_lane(void)
     return NULL;
 }
 
-static int tls_enqueue_binary(char dir, uint64_t ts, const void *key,
+static int tls_enqueue_owned(const char *request_sid, char dir, uint64_t ts, const void *key,
                               const uint8_t *buf, size_t total_len,
                               int has_ctx, const char *tid, const char *sid,
                               uint8_t flags)
@@ -103,8 +103,12 @@ static int tls_enqueue_binary(char dir, uint64_t ts, const void *key,
     unsigned pos = atomic_load_explicit(&q->head, memory_order_relaxed);
     unsigned tail = atomic_load_explicit(&q->tail, memory_order_acquire);
     uint16_t cap = total_len > CAP ? CAP : (uint16_t)total_len;
+    /* An SDK write can also carry the request ID restored by Tokio.
+     * Keep the two identities atomic even if another ring overflows. */
+    unsigned extra = dir == 'N' && has_ctx && request_sid ? 16 : 0;
+    if (cap > CAP - extra) cap = CAP - extra;
     unsigned off = has_ctx ? 80u : 32u;
-    unsigned need = off + cap;
+    unsigned need = off + cap + extra;
     unsigned available = (tail > pos ? tail : tail + TLS_RING_BYTES) - pos;
     if (need >= available) {
         atomic_fetch_add_explicit(&tls_ring_dropped, 1, memory_order_relaxed);
@@ -115,15 +119,17 @@ static int tls_enqueue_binary(char dir, uint64_t ts, const void *key,
     uint64_t id = (uintptr_t)key;
     uint32_t len = (uint32_t)total_len;
     memcpy(dst, "\036TL1", 4);
-    /* Preserve R for older readers. Byte 7 marks a fresh broker binding. */
-    dst[4] = (uint8_t)(dir == 'B' ? 'R' : dir);
+    /* Byte 7 marks a broker read (1), SDK write (2), or SDK write
+     * with a 16-byte request SID at the end of the captured data (3). */
+    dst[4] = (uint8_t)(dir == 'B' ? 'R' : dir == 'N' ? 'W' : dir);
     dst[5] = has_ctx != 0;
     dst[6] = flags;
-    dst[7] = dir == 'B';
+    dst[7] = extra ? 3 : dir == 'N' ? 2 : dir == 'B';
     memcpy(dst + 8, &ts, 8);
     memcpy(dst + 16, &id, 8);
     memcpy(dst + 24, &len, 4);
-    memcpy(dst + 28, &cap, 2);
+    uint16_t frame_len = cap + extra;
+    memcpy(dst + 28, &frame_len, 2);
     dst[30] = dst[31] = 0;
     if (has_ctx) {
         memcpy(dst + 32, tid, 32);
@@ -131,6 +137,8 @@ static int tls_enqueue_binary(char dir, uint64_t ts, const void *key,
     }
     if (cap)
         memcpy(dst + off, buf, cap);
+    if (extra)
+        memcpy(dst + off + cap, request_sid, extra);
     atomic_store_explicit(&q->head, tls_advance(pos, need), memory_order_release);
     return 1;
 }

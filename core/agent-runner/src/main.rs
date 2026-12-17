@@ -315,6 +315,7 @@ fn main() -> ExitCode {
     let svc_name = o.cfg.resolved_service_name();
     let sensors = &o.cfg.sensors;
     let h3_wait = sensors.http3_fallback_wait_ms;
+    let (dns, memcached, panic_sensor) = (sensors.dns, sensors.memcached, sensors.rust_panic);
     let bin_dir = env::var_os("RUST_AGENT_BIN_DIR").map(PathBuf::from)
         .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf)).unwrap_or_default();
     let tool = |n: &str| bin_dir.join(n);
@@ -322,6 +323,7 @@ fn main() -> ExitCode {
     let target = o.cmd[0].clone();
 
     let mut probe_cmd = Command::new(tool("sensor-probe"));
+    probe_cmd.env("RUST_AGENT_NATIVE_OTEL", if sensors.native_otel { "1" } else { "0" });
     probe_cmd.arg(&target).args(["--format", "json"]);
     if let Some(sp) = &sensors.signatures_file {
         probe_cmd.arg("--signatures").arg(sp);
@@ -390,6 +392,17 @@ fn main() -> ExitCode {
     let tmp = env::temp_dir().join(format!("rust-agent-run-{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let has = |s: Strategy| strategies.contains(&s);
+    let has_tokio = marker("/src/runtime/task/harness.rs");
+    let use_tokio_corr = has(Strategy::PreloadTls)
+        && tokio_corr_lib.exists()
+        && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio));
+    let static_native = has(Strategy::StaticMemfd) && sensors.native_otel
+        && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio))
+        && ["otel_tp", "otel_alloc_shim", "otel_alloc", "otel_dealloc"].iter()
+            .all(|k| elf["hook_vaddrs"][*k].as_u64().is_some_and(|v| v != 0));
+    let native_otel = static_native || use_tokio_corr
+        && sensors.native_otel
+        && elf["hook_vaddrs"]["otel_tls"].as_u64().is_some_and(|offset| offset > 0 && offset % 8 == 0);
     let mut notes: Vec<String> = vec![];
 
     let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(CaptureStats, LiveDecoder)>)> = None;
@@ -397,6 +410,14 @@ fn main() -> ExitCode {
 
     let mut cmd = Command::new(&target);
     cmd.args(&o.cmd[1..]);
+    for (enabled, threshold) in [
+        (sensors.lock_contention, "RUST_AGENT_LOCK_WAIT_MS"),
+        (sensors.long_poll, "RUST_AGENT_LONG_POLL_MS"),
+        (sensors.blocking_fsync, "RUST_AGENT_FSYNC_MS"),
+        (sensors.large_alloc, "RUST_AGENT_LARGE_ALLOC_MB"),
+    ] {
+        if !enabled { cmd.env(threshold, "0"); }
+    }
     let mut preload_libs: Vec<String> = vec![];
     if has(Strategy::PreloadTls) {
         let fifo_path = tmp.join("tls.fifo");
@@ -421,7 +442,10 @@ fn main() -> ExitCode {
                     cmd.env("RUST_AGENT_HOOK_OFFSETS", encoded.join(","));
                 }
             }
-            if sensors.traceparent_inject {
+            // The SDK owns propagation. Never overwrite its client span ID.
+            if native_otel {
+                cmd.env_remove("RUST_AGENT_INJECT_W3C");
+            } else if sensors.traceparent_inject {
                 cmd.env("RUST_AGENT_INJECT_W3C", "1");
             }
             if !sensors.tls_rustls {
@@ -499,7 +523,8 @@ fn main() -> ExitCode {
                     if is_rustls { "preload_rustls_trampoline" } else { "preload_ssl_interpose" }.into(),
                     is_rustls,
                 )
-                .with_sensors(s_srv, s_cli, s_tp)
+                .with_native_otel(native_otel)
+                .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp)
                 .with_postgres(s_pg)
                 .with_redis(s_rd)
                 .with_mysql(s_my)
@@ -584,7 +609,7 @@ fn main() -> ExitCode {
         if sensors.tls_rustls && ((enc_v != 0 && dec_v != 0) || (cc_seal_v != 0 && cc_open_v != 0)) {
             sflags |= memfd_inject::FLAG_RUSTLS;
         }
-        if sensors.traceparent_inject {
+        if sensors.traceparent_inject && !static_native {
             sflags |= memfd_inject::FLAG_INJECT_W3C;
         }
         if sensors.http_plain || sensors.postgres || sensors.redis || sensors.mysql || sensors.nats
@@ -607,6 +632,10 @@ fn main() -> ExitCode {
                     cc_open_vaddr: cc_open_v,
                     cc_seal_avx2: vaddr("chacha20_poly1305_seal_avx2"),
                     cc_open_avx2: vaddr("chacha20_poly1305_open_avx2"),
+                    otel_tp: if static_native { vaddr("otel_tp") } else { 0 },
+                    otel_alloc_shim: vaddr("otel_alloc_shim"),
+                    otel_alloc: vaddr("otel_alloc"),
+                    otel_dealloc: vaddr("otel_dealloc"),
                     ctr32_vaddr: vaddr("aes_hw_ctr32_encrypt_blocks"),
                     ..Default::default()
                 };
@@ -643,7 +672,8 @@ fn main() -> ExitCode {
                                 if is_rustls { "static_memfd_rustls" } else { "static_memfd_seccomp" }.into(),
                                 is_rustls,
                             )
-                            .with_sensors(s_srv, s_cli, s_tp)
+                            .with_native_otel(static_native)
+                            .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp)
                             .with_postgres(s_pg).with_redis(s_rd).with_mysql(s_my)
                             .with_nats(s_na).with_kafka(s_kf).with_rabbitmq(s_rmq)
                             .with_mongodb(s_mongo).with_mqtt(s_mqtt).with_tds(s_tds).with_cql(s_cql).with_websocket(s_ws)
@@ -680,10 +710,6 @@ fn main() -> ExitCode {
             _ => notes.push("static_memfd_setup_failed".into()),
         }
     }
-    let has_tokio = marker("/src/runtime/task/harness.rs");
-    let use_tokio_corr = has(Strategy::PreloadTls)
-        && tokio_corr_lib.exists()
-        && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio));
     let tls_owns_plain_http = has(Strategy::PreloadTls)
         && (use_tokio_corr
             || (!has(Strategy::Preload) && sensors.http_plain)
@@ -854,11 +880,14 @@ fn main() -> ExitCode {
         "role": o.role.as_str(),
         "sensors": {
             "http_server": sensors.http_server, "http_client": sensors.http_client,
-            "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject,
+            "traceparent_extract": sensors.traceparent_extract, "traceparent_inject": sensors.traceparent_inject && !native_otel, "native_otel": native_otel,
             "tls_rustls": sensors.tls_rustls, "tls_openssl": sensors.tls_openssl,
             "http_plain": sensors.http_plain, "postgres": sensors.postgres,
             "redis": sensors.redis, "mysql": sensors.mysql, "nats": sensors.nats, "kafka": sensors.kafka, "rabbitmq": sensors.rabbitmq, "mongodb": sensors.mongodb, "mqtt": sensors.mqtt, "tds": sensors.tds, "cql": sensors.cql, "websocket": sensors.websocket, "sqlite": sensors.sqlite, "quic": sensors.quic, "grpc": sensors.grpc,
             "tokio_corr": if use_tokio_corr || has(Strategy::StaticMemfd) && sensors.tokio_corr != "off" { "enabled" } else if sensors.tokio_corr == "off" { "disabled" } else { "skipped" },
+            "dns": dns, "memcached": memcached, "rust_panic": panic_sensor,
+            "lock_contention": sensors.lock_contention, "long_poll": sensors.long_poll,
+            "blocking_fsync": sensors.blocking_fsync, "large_alloc": sensors.large_alloc,
             "static_memfd": sensors.static_memfd,
             "tower_events": sensors.tower_events,
             "metrics": sensors.metrics, "crash_flush": sensors.crash_flush

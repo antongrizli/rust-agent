@@ -177,7 +177,32 @@ static void test_fragment_fallback(void) {
 }
 #endif
 
+static void test_owned_lock_context(void) {
+    FILE *events = tmpfile();
+    assert(events);
+    out_fd = fileno(events);
+    enable_binary_events = 0;
+    const char *tid = "1234567890abcdef1234567890abcdef";
+    const char *sid = "0123456789abcdef";
+    rust_agent_set_context("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", 0);
+    struct agent_tls_ctx before = tls_ctx;
+    const char lock[] = "LOCK 15000000 0x1";
+    rust_agent_emit_owned_runtime_event(lock, sizeof lock - 1, tid, sid, 1);
+    assert(!memcmp(&before, &tls_ctx, sizeof before));
+    rust_agent_clear_context();
+    rust_agent_emit_owned_runtime_event(lock, sizeof lock - 1, tid, sid, 0);
+    assert(!tls_ctx.active);
+    rewind(events);
+    char line[512];
+    assert(fgets(line, sizeof line, events) && strstr(line, "1234567890abcdef1234567890abcdef-0123456789abcdef-01"));
+    assert(fgets(line, sizeof line, events) && strstr(line, "1234567890abcdef1234567890abcdef-0123456789abcdef-00"));
+    assert(fgetc(events) == EOF);
+    out_fd = -1;
+    fclose(events);
+}
+
 int main(void) {
+    test_owned_lock_context();
 #ifdef BROKER_CODEC
     test_fragment_fallback();
 #endif

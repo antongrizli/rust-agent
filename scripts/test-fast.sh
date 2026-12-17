@@ -30,6 +30,8 @@ gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_broker.c -o /
 cargo build --manifest-path /src/sensors/capture/tls-preload/codec/Cargo.toml --release --locked --offline --quiet
 gcc -DBROKER_CODEC -O2 -Wall -Werror sensors/capture/tls-preload/src/test_native.c /target/http-events/release/libbroker_codec.a -ldl -pthread -lm -o /tmp/test_native
 /tmp/test_native
+gcc -O2 -Wall -Wextra -Werror sensors/capture/static-sensor/src/test_native.c -o /tmp/test_static_native
+/tmp/test_static_native
 
 if [ "$(uname -m)" = aarch64 ]; then
     # Both ARM64 consumers must build with the shared state machine.

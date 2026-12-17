@@ -14,6 +14,13 @@ static int snapshot(word address, void *out, size_t size) {
 struct pool_oneshot {
   word strong, weak, tx_vtable, tx_task, rx_vtable, rx_task, state;
 };
+// Native ownership comes from the allocation itself. The sender can
+// write before the receiver first polls, or while it registers its waker.
+static int native_sender(const struct pool_oneshot *c) {
+  return c->strong == 2 && c->weak == 1 && (c->state == 8 || c->state == 9) &&
+         c->tx_task == current.task && c->tx_vtable >= relro_start &&
+         c->tx_vtable < relro_end;
+}
 static int valid_waiter(const struct pool_oneshot *c, word driver) {
   // Tokio oneshot: RX_TASK_SET | TX_TASK_SET, neither closed nor complete.
   return c->strong == 2 && c->weak == 1 && c->state == 9 &&
@@ -44,6 +51,7 @@ static int scan_waiter(struct task_ctx *out) {
   // Match a unique live oneshot on each write. No offset cache across requests.
   struct pool_oneshot match = {0}, second;
   word callback = 0;
+  struct task_ctx native = {0};
   int pending_rx = 0;
   // Multiple fields may alias a single Arc. Distinct live channels remain
   // ambiguous, even if they happen to have the same waiting task.
@@ -79,7 +87,14 @@ static int scan_waiter(struct task_ctx *out) {
     for (size_t j = 0; j < complete; j++) {
       struct pool_oneshot candidate = candidates[j];
       word ptr = boxed[base + j];
-      if (!valid_waiter(&candidate, current.task)) {
+      struct task_ctx owner = {0};
+      if (candidate.strong == 2 && candidate.weak == 1 && native_owner(ptr, &owner)) {
+        // This Hyper layout stores a 224-byte result before the wakers.
+        // Validate the same sender, receiver and state as the regular layout.
+        if (!snapshot(ptr + 240, &candidate.tx_vtable, 5 * sizeof(word)))
+          return 0;
+      }
+      if (owner.valid ? !native_sender(&candidate) : !valid_waiter(&candidate, current.task)) {
         if (candidate.tx_task == current.task &&
             candidate.tx_vtable >= relro_start &&
             candidate.tx_vtable < relro_end) {
@@ -92,6 +107,7 @@ static int scan_waiter(struct task_ctx *out) {
         return 0;
       }
       callback = ptr;
+      native = owner;
       match = candidate;
     }
     base += complete + (complete < len);
@@ -100,6 +116,15 @@ static int scan_waiter(struct task_ctx *out) {
     return -1;
   if (!callback)
     return 0;
+  if (native.valid) {
+    if (!snapshot(callback, &second, 2 * sizeof(word)) ||
+        !snapshot(callback + 240, &second.tx_vtable, 5 * sizeof(word)) ||
+        !native_sender(&second) || match.tx_vtable != second.tx_vtable ||
+        !native_owner(callback, out) ||
+        memcmp(&native, out, sizeof native))
+      return 0;
+    return 1;
+  }
   pthread_mutex_lock(stripe(match.rx_task));
   struct entry *e = slot(match.rx_task);
   int found = e->key == match.rx_task && e->ctx.valid == 1;

@@ -209,17 +209,13 @@ pub(crate) fn status(p: &[u8]) -> Option<u16> {
 }
 
 pub(crate) fn traceparent(p: &[u8]) -> Option<(String, String, u8)> {
-    // Scan bytes without allocating a lower-case copy of the entire payload.
-    let mut offset = 0;
-    for part in p.split_inclusive(|&b| b == b':') {
-        offset += part.len();
-        if part.len() < 12 || !part[part.len() - 12..].eq_ignore_ascii_case(b"traceparent:") {
-            continue;
+    for line in p.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() { break; }
+        if line.len() >= 12 && line[..12].eq_ignore_ascii_case(b"traceparent:") {
+            let value = std::str::from_utf8(&line[12..]).ok()?.trim();
+            return parse_context(value.strip_prefix("00-")?);
         }
-        let rest = &p[offset..];
-        let start = rest.iter().position(|b| !b.is_ascii_whitespace())?;
-        let v = rest.get(start..start + 55)?;
-        return parse_context(std::str::from_utf8(v.strip_prefix(b"00-")?).ok()?);
     }
     None
 }

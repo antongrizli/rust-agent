@@ -415,3 +415,26 @@ fn compressed_batch_and_tls_mars_preserve_owners() {
     assert!(sessions.iter().all(|s| s.attributes["tls.established"] == true));
     assert_scenario(sc);
 }
+
+#[test]
+fn native_context_preserves_uncovered_requests_and_suppresses_exact_duplicates() {
+    let sc = fixtures::scenario_native_otel(BASE_WALL_NS, "controller-agent");
+    let shipping = sc.spans.iter().find(|s| s.name == "native shipping").unwrap();
+    let quote = sc.spans.iter().find(|s| s.name == "native quote").unwrap();
+    assert_eq!(quote.parent_span_id.as_ref(), Some(&shipping.span_id));
+    assert_eq!(sc.spans.iter().filter(|s| s.kind == "SERVER").count(), 3);
+    let sibling = sc.spans.iter().find(|s| s.kind == "SERVER" && s.attributes["url.path"] == "/get-quote").unwrap();
+    assert_eq!(sibling.parent_span_id, shipping.parent_span_id);
+    assert_ne!(sibling.span_id, shipping.span_id);
+    let locks: Vec<_> = sc.spans.iter().filter(|s| s.name == "lock.contention").collect();
+    assert_eq!(locks.len(), 2);
+    assert_ne!(locks[0].parent_span_id, locks[1].parent_span_id);
+    let writes: Vec<_> = sc.spans.iter().filter(|s| s.kind == "CLIENT" && matches!(s.name.as_str(), "POST" | "PATCH")).collect();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].parent_span_id, writes[1].parent_span_id);
+    assert_ne!(writes[1].parent_span_id, writes[2].parent_span_id);
+    assert!(writes.iter().all(|s| !format!("{:?}", s.attributes).contains("TEST_SECRET")));
+    assert_eq!(writes[1].attributes["http.response.status_code"], 201);
+    assert_eq!(writes[2].attributes["http.response.status_code"], 409);
+    assert_scenario(sc);
+}

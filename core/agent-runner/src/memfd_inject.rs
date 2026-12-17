@@ -54,7 +54,11 @@ pub struct StaticSensorConfig {
     pub cc_open_avx2: u64,
     pub syscall_cp_vaddr: u64,
     pub ctr32_vaddr: u64,
-    pub reserved: [u64; 12],
+    pub otel_tp: u64,
+    pub otel_alloc_shim: u64,
+    pub otel_alloc: u64,
+    pub otel_dealloc: u64,
+    pub reserved: [u64; 8],
 }
 
 impl StaticSensorConfig {
@@ -81,6 +85,7 @@ impl StaticSensorConfig {
             self.cc_open_avx2,
             self.syscall_cp_vaddr,
             self.ctr32_vaddr,
+            self.otel_tp, self.otel_alloc_shim, self.otel_alloc, self.otel_dealloc,
         ];
         for (i, v) in fields.iter().enumerate() {
             buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
@@ -500,10 +505,18 @@ mod tests {
     fn serializes_ctr32_vaddr_at_abi_offset_152() {
         let cfg = StaticSensorConfig {
             ctr32_vaddr: 0x18c240,
+            otel_tp: (-728i64) as u64,
+            otel_alloc_shim: 0x1120,
+            otel_alloc: 0x1840,
+            otel_dealloc: 0x18a0,
             ..Default::default()
         };
         let bytes = cfg.to_bytes();
         assert_eq!(bytes.len(), 256);
         assert_eq!(r64(&bytes, 152), 0x18c240);
+        assert_eq!(r64(&bytes, 160) as i64, -728);
+        assert_eq!(r64(&bytes, 168), 0x1120);
+        assert_eq!(r64(&bytes, 176), 0x1840);
+        assert_eq!(r64(&bytes, 184), 0x18a0);
     }
 }

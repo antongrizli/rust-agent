@@ -39,7 +39,7 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     /target/musl-c/test_rings
     gcc -O2 -Wall -shared -fPIC sensors/capture/tls-preload/src/tls_preload.c -ldl -o /out/musl/libtls_preload.so.new
     mv /out/musl/libtls_preload.so.new /out/musl/libtls_preload.so
-    gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /out/musl/libtokio_corr.so.new sensors/capture/tokio-corr/src/tokio_corr.c -ldl -lpthread
+    gcc -O2 -Wall -Wextra -Werror -shared -fasynchronous-unwind-tables -Wl,--eh-frame-hdr -static-libgcc -fPIC -o /out/musl/libtokio_corr.so.new sensors/capture/tokio-corr/src/tokio_corr.c -ldl -lpthread
     mv /out/musl/libtokio_corr.so.new /out/musl/libtokio_corr.so
     gcc -O2 -Wall -Wextra -Werror -rdynamic -o /target/musl-c/test-tokio-corr sensors/capture/tokio-corr/src/test.c -ldl -lpthread
     /target/musl-c/test-tokio-corr

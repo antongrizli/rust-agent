@@ -326,8 +326,11 @@ static void lazy_init_tokio(void) {
     if (waker) {
         tokio_wake_val = (tokio_poll_fn)(uintptr_t)waker[1];
         tokio_wake_ref = (tokio_poll_fn)(uintptr_t)waker[2];
-        waker[1] = (uint64_t)(uintptr_t)tokio_observed_wake;
-        waker[2] = (uint64_t)(uintptr_t)tokio_observed_wake_ref;
+        /* A vectorized constant pair embeds link-time addresses in this
+         * relocation-free blob. Force individual PC-relative stores. */
+        volatile uint64_t *slots = waker;
+        slots[1] = (uint64_t)(uintptr_t)tokio_observed_wake;
+        slots[2] = (uint64_t)(uintptr_t)tokio_observed_wake_ref;
     }
     (void)sc3(S_SYS_mprotect, (int64_t)p_start, (int64_t)(p_end - p_start), 1 /* R */);
 }
@@ -411,6 +414,8 @@ static int parse_http1_traceparent(const uint8_t *buf, size_t len, char tid_out[
     return 0;
 }
 
+#include "native_otel.h"
+
 static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key) {
     if (g_out_fd < 0 || !buf || len == 0)
         return;
@@ -426,6 +431,15 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     }
 
     int use_ctx = ctx->active ? 1 : (dir == 'W' && ctx->disp_active ? 2 : 0);
+
+    struct tid_ctx_state local;
+    if (g_cfg->otel_tp && dir == 'W' && is_http1_request(buf,len)) {
+        local = *ctx;
+        if (native_write(&local)) {
+            ctx = &local;
+            use_ctx = 1;
+        }
+    }
 
     /* Format: <dir> <mono_ns> <tid>[@<tid32>-<sid16>-<fl2>] <key_hex> <len> <escaped>\n */
     char line[CAP * 4 + 192];
@@ -753,6 +767,16 @@ static void write_jump14_x86(uint8_t *at, void *target) {
 
 static void *install_x86_tramp(uint8_t *target_fn, size_t copy_len, void *hook_fn, uint8_t *slot) {
     s_memcpy(slot, target_fn, copy_len);
+    /* AES-GCM short records take a relative JB. Relocate its destination
+     * via a second absolute jump in the same 64-byte trampoline slot. */
+    if (copy_len == 16 || copy_len == 14) {
+        size_t next = copy_len == 16 ? 16 : 13;
+        if (slot[next-6] != 0x0f || slot[next-5] != 0x82) return NULL;
+        int32_t displacement, local = (int32_t)(32-next);
+        s_memcpy(&displacement, slot+next-4, sizeof displacement);
+        s_memcpy(slot+next-4, &local, sizeof local);
+        write_jump14_x86(slot+32, target_fn+next+displacement);
+    }
     write_jump14_x86(slot + copy_len, target_fn + copy_len);
     uintptr_t page = (uintptr_t)target_fn & ~0xfffULL;
     size_t span = (((uintptr_t)(target_fn + copy_len) - page) + 0xfffULL) & ~0xfffULL;
@@ -957,6 +981,47 @@ static void install_seccomp_trap(void) {
     (void)sc3(S_SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (int64_t)(uintptr_t)&prog);
 }
 
+/* Redirect only the verified Rust allocator tail calls, before any
+ * threads start. Leave the allocator bodies and the on-disk ELF intact. */
+static void install_native(void) {
+    uintptr_t pc = g_load_bias + g_cfg->otel_alloc_shim;
+    volatile uintptr_t dest[2];
+    dest[0] = (uintptr_t)native_alloc;
+    dest[1] = (uintptr_t)native_dealloc;
+    uintptr_t orig[] = {g_load_bias + g_cfg->otel_alloc, g_load_bias + g_cfg->otel_dealloc};
+    uint32_t branches[2];
+    uintptr_t lo = g_load_bias + g_cfg->text_vaddr;
+    if (pc < lo || g_cfg->text_memsz < 16 || pc-lo > g_cfg->text_memsz-16) return;
+    for (unsigned i=0; i<2; ++i) {
+        uint32_t ins;
+#if defined(__aarch64__)
+        uintptr_t at = pc + i*4;
+        s_memcpy(&ins,(void *)at,4);
+        intptr_t delta = (intptr_t)(dest[i]-at);
+        if ((ins>>26) != 5 || at + ((int32_t)(ins<<6)>>4) != orig[i] ||
+            delta % 4 || delta < -(1<<27) || delta >= (1<<27)) return;
+        branches[i] = 0x14000000u | ((uint32_t)(delta/4)&0x3ffffff);
+#else
+        uintptr_t at = pc + i*8;
+        s_memcpy(&ins,(void *)(at+1),4);
+        intptr_t delta = (intptr_t)(dest[i]-at-5);
+        if (*(uint8_t *)at != 0xe9 || at+5+(int32_t)ins != orig[i] ||
+            delta != (int32_t)delta) return;
+        branches[i] = (uint32_t)delta;
+#endif
+    }
+    uintptr_t page = pc & ~4095ULL, len = ((pc+16+4095)&~4095ULL)-page;
+    if (sc3(S_SYS_mprotect,page,len,3)) return;
+#if defined(__aarch64__)
+    s_memcpy((void *)pc,branches,8);
+    s_clear_icache((void *)pc,(void *)(pc+8));
+#else
+    s_memcpy((void *)(pc+1),branches,4);
+    s_memcpy((void *)(pc+9),branches+1,4);
+#endif
+    (void)sc3(S_SYS_mprotect,page,len,5);
+}
+
 /* ---------- Entry point called from entry.S ---------- */
 
 uint64_t static_sensor_init(struct static_sensor_cfg *cfg) {
@@ -970,6 +1035,7 @@ uint64_t static_sensor_init(struct static_sensor_cfg *cfg) {
     g_sensor_lo = (uint64_t)(uintptr_t)cfg;
     g_sensor_hi = g_sensor_lo + cfg->sensor_memsz;
 
+    if (cfg->otel_tp) install_native();
     if (g_flags & FLAG_RUSTLS)
         install_rustls_hooks();
     if (g_flags & FLAG_SECCOMP_TRAP)

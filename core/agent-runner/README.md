@@ -28,3 +28,123 @@ In supported builds of Hyper, the connection task may outlive the original reque
 The choice of this logic depends on markers and structure placement in the binary. Supported profiles include Tokio 1.54.2 with Hyper 1.13.1 and Tokio 1.54.1 with Hyper 1.12.0. For other profiles, standard task correlation is retained, and link accuracy through the pool is not guaranteed. HTTP/2 is not included in this check.
 
 After building the release bundle, run `sh scripts/test-http1-pool.sh`. The test uses Docker without network and a local dependency cache `experiments/tokio-preload`. It sends 2,000 requests through a shared Reqwest client and verifies for each CLIENT the trace and parent identifiers, as well as the start time of the request. For another build, specify the absolute path in `RUST_AGENT_TEST_BUNDLE`.
+
+## Sensor settings
+
+All sensors must be explicitly configured in the `sensors` section of the `rust-agent.json` file. Copy the [complete template](../../deploy/rust-agent.example.json) and set values for your application. For backward compatibility, the runner uses default values for omitted fields. Command-line arguments take precedence over environment variables, and environment variables override the file.
+
+For each logical switch in JSON use `true` or `false` without quotes. The short name `native_otel` and full name `RUST_AGENT_NATIVE_OTEL` are equivalent. Specify one of them. The full name is formed from the prefix `RUST_AGENT_` and the field name in uppercase. This rule also applies to environment variables, for example `RUST_AGENT_NATIVE_OTEL=true` and `RUST_AGENT_NATIVE_OTEL=false`. For the environment, both `1` and `0` are supported.
+
+| Group | Fields in `sensors` |
+|---|---|
+| Context | `native_otel`, `traceparent_extract`, `traceparent_inject`, `tokio_corr` |
+| HTTP and encryption | `http_server`, `http_client`, `http_plain`, `tls_rustls`, `tls_openssl`, `quic`, `grpc`, `websocket`, `dns` |
+| Databases and caching | `postgres`, `mysql`, `mongodb`, `cql`, `tds`, `sqlite`, `redis`, `memcached` |
+| Messaging | `nats`, `kafka`, `rabbitmq`, `mqtt` |
+| Anomalies | `lock_contention`, `long_poll`, `blocking_fsync`, `large_alloc`, `rust_panic` |
+| Collection and export | `static_memfd`, `tower_events`, `metrics`, `crash_flush` |
+
+The `tokio_corr` field also accepts `"auto"`, `"on"`, and `"off"`. The `mode`, `http3_fallback_wait_ms`, and `signatures_file` fields define the startup mode, fallback wait time, and path to signature file. The switch enables tracing when a suitable sensor is present in the selected mode.
+
+### Native OpenTelemetry context (experimental mode)
+
+By default, `native_otel` is disabled. For `kube-rs/controller-rs` 0.16.1 with the `telemetry` feature, modify the following fields inside the `sensors` full template.
+
+```json
+{
+  "native_otel": true,
+  "tokio_corr": "auto",
+  "lock_contention": true,
+  "traceparent_inject": false
+}
+```
+
+Set the `exporter.otlp.traces_endpoint` to the address `http://jaeger:4318/v1/traces`. The controller exporter address is set separately.
+
+```sh
+OPENTELEMETRY_ENDPOINT_URL=http://jaeger:4317 \
+  rust-agent-run --config ./rust-agent.json -- /controller
+```
+
+While waiting for a lock, the sensor preserves an active local context until the start of the wait. The span `lock.contention` receives its trace ID, parent span ID, and sampling flag. If no suitable context is available, the event is stored without an artificial parent. On glibc, if Tokio symbols are present, the sensor checks the long-wait futex stack and excludes parking via `tokio::loom::std::parking_lot::Condvar::wait`, and in the optimized build via `parking_lot::condvar::Condvar::wait_until_internal`. If the stack is unavailable or no suitable profile is present, such parking can be treated as a lock wait.
+
+Use jointly updated `sensor-probe`, `libtokio_corr.so`, and `rust-agent-run`. Tested on Linux with glibc, Rust 1.100.1, and OpenTelemetry 0.33.1. Tested on ARM64 with both debug and release builds, on x86_64 with release build after strip without symbol file. HTTP/1 transmission via pool was verified with Tokio 1.54.2 and Hyper 1.13.1. Rust does not guarantee build stability. Retesting is required for a different compiler, feature set, request body type, or optimization mode.
+
+The sensor reads span identifiers and sampling flags from the SDK's context. Upon sending through the pool, it retains the response channel owner and locates the same channel in the Hyper task. In the absence of a clear owner, the agent sends the request without native binding. SDK export and its timestamp for matching are not used. SDK batch sending parameters do not need to be changed.
+
+In this mode, the SDK manages W3C headers, agent injection is disabled. The agent skips OTLP/gRPC export calls and does not create a client-side span when both the incoming `traceparent` trace ID and parent span ID match the active context or when the parent's sampled flag is unset. For Actix Web and awc, a client span may be passed in the header while a server-side span is active. In this case, the preload sensor passes along with the SDK context a temporary request ID restored from the Tokio task. The agent uses this ID to select the corresponding request, even if multiple requests share the same trace ID and parent, or if the SDK created a new trace without an incoming `traceparent`. To suppress both copies, the outgoing `traceparent` must point to a different span within the same trace as the active SDK span. If the request ID has expired, the agent retains the spans. If the sensor did not pass the request ID at all, matching is possible only for a single open request.
+With a suitable incoming `traceparent`. Update `libtls_preload.so`, `libtokio_corr.so`, and `rust-agent-run` together.
+
+In native OTel mode, the OTLP/HTTP filter excludes outgoing POST requests to `/v1/traces`, `/v1/metrics`, and `/v1/logs` with Content-Type `application/x-protobuf` or `application/json` for HTTP/1 and HTTP/2. The filter does not inspect the body content. When using the same endpoints and data types for regular API calls, their outgoing POST requests will also be excluded. Incoming requests to these endpoints are not affected by the exporter filter.
+
+If the SDK created a client span without a header, it is impossible to definitively determine a duplicate using this method. Matching by name or URL does not apply.
+
+## Native OTel after stripping
+
+### Prebuilt binary without symbols
+
+For supported release builds, simply enable `sensors.native_otel` and leave `sensors.tokio_corr` in `"auto"` mode. Use the full JSON configuration from the example above. No recompilation of the application is required. If no symbol table and build ID file are available, the agent automatically checks the machine code. The GNU build ID is not required for this check. Exact version numbers are not required when locating source paths for OpenTelemetry, Tokio, and parking_lot. Instruction checks, TLS boundaries, and context structure are preserved. The mere presence of a path does not confirm compatibility with another ABI.
+
+In Shipping from OpenTelemetry Demo (commit `0c682831`, Linux ARM64, Tokio 1.54.1, OpenTelemetry 0.33.1) regular and fully stripped release builds were verified. In each run, 20 requests with a local stub Quote were made, including 500 responses. Eight requests lacked `traceparent`. In two groups of six concurrent requests, the first group had matching trace IDs, and the second group had matching parent IDs. In both builds, Jaeger showed 20 native server spans and one child client span per request.
+
+Trace detection without application execution can be verified using the command
+
+```sh
+RUST_AGENT_NATIVE_OTEL=true sensor-probe /controller | jq '.elf.hook_sources'
+```
+
+The value `aarch64_release` or `x86_64_release` in the `otel_tls` field means that at least two calls to the SDK's thread context point to the same region within PT_TLS and one initialization function. When discrepancies are detected, the agent disables native binding. Separate checks for Tokio's poll function and the futex call site for waiting on Condvar are performed. Enabling these checks does not require sending the application or symbols to external services.
+
+On x86_64, the agent checks the signed offset relative to FS and the PT_TLS block boundary, taking into account alignment. To exclude thread parking, exact return locations from futex in parking_lot and std::thread are verified. If a mismatch occurs, the filter for this location is disabled.
+
+### Verified builds of controller-rs
+
+Jaeger v2 for Linux glibc coverage includes 12 builds [kube-rs/controller-rs](https://github.com/kube-rs/controller-rs/tree/f15e4bdeef3c067314323fdf00dfab1dc916aebe) 0.16.1 with the `telemetry` feature, OpenTelemetry 0.33.1, Tokio 1.54.2, Hyper 1.13.1, and parking_lot 0.12.5. In each case, `strip --strip-all` was used without an external symbol file. x86_64 builds were run via Rosetta on ARM64.
+
+| Rust | Linux ARM64 | Linux x86_64 |
+|---|---|---|
+| 1.99.1 | release, ThinLTO, fat LTO | release, ThinLTO, fat LTO |
+| 1.100.1 | release, ThinLTO, fat LTO | release, ThinLTO, fat LTO |
+
+In the `release` column, it means default Cargo settings. To reverify, execute the commands in the controller-rs directory for each compiler and each target architecture. Example for ThinLTO with native toolchain.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_STRIP=none \
+  cargo +1.99.1 build --locked --release --features telemetry --bin controller
+strip --strip-all -o controller.stripped target/release/controller
+RUST_AGENT_NATIVE_OTEL=true sensor-probe ./controller.stripped \
+  | jq '.elf | {has_symtab, has_debug_info, source: .hook_sources.otel_tls, slot: .hook_vaddrs.otel_tls}'
+```
+
+For fat LTO set `CARGO_PROFILE_RELEASE_LTO=fat`, for regular builds unset the variable. Verify the offset against the TLS symbol `CURRENT_CONTEXT` specifically for this build. After startup, verify the trace ID and immediate parent span ID of each PATCH and POST request against the native `reconcile` of the relevant object. Successful detection of TLS by itself does not verify context propagation through connection pools.
+
+Changes to dependency versions, compiler flags, and removal of source paths may affect recognition. With a source artifact available, you can preserve a compact symbol file prior to strip.
+
+### Linux musl and native OTel
+
+We tested four builds of controller-rs 0.16.1 with Rust 1.100.1, `--release --features telemetry`, and the default LTO settings. After running `strip --strip-all`, we left the symbol files out of both the container and the VM. For each build, we checked a single run and concurrent processing of six objects in Jaeger. In all four cases, 42 of 42 records mapped to the expected 35 native `reconcile` operations.
+
+| Target platform | Dynamic musl | Static musl |
+|---|---|---|
+| `aarch64-unknown-linux-musl` | Linux ARM64 | Linux ARM64 |
+| `x86_64-unknown-linux-musl` | Rosetta | Linux x86_64 in QEMU |
+
+Use consistent versions of `sensor-probe`, `rust-agent-run`, and sensors. In full JSON, set `sensors.native_otel: true`, `tokio_corr: "auto"`, and `tls_rustls: true`. For dynamic musl, libraries from the `musl/` directory are required. For static musl, additionally require `static_memfd: true`, `static-sensor.bin`, and support for Linux memfd, execveat, and seccomp. In the Rosetta local environment, launching a static x86_64 via memfd resulted in error EINVAL. A full VM was used for verification.
+
+For static linking, the agent additionally checks transitions to the Rust system allocator. In the probe output, expect `otel_alloc_shim`, `otel_alloc`, `otel_dealloc`, and `otel_tp` together with `otel_tls`. The sensor works with a copy of the ELF in memory. Upon transmission via Hyper, it verifies the response channel and request owner. For reading context, a privileged `process_vm_readv` is required for the own process. Other allocators, versions, and LTO for musl were not tested.
+
+### Symbol file preparation in CI
+
+For Linux with glibc, prepare the release prior to symbol table removal. In the example for x86_64, replace `linux-arm64` with `linux-amd64`. The script runs on Linux with GNU binutils and coreutils. In the `AGENT_REPO` variable, specify the absolute path to the agent repository. Example for controller-rs from the root of its project (the `image-root` directory must be new).
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --features telemetry --bin controller
+SENSOR_PROBE="$AGENT_REPO/target/linux-arm64/sensor-probe" \
+  sh "$AGENT_REPO/scripts/package-native-otel.sh" target/release/controller image-root
+```
+
+Copy the contents of `image-root/` to the root of the image. The script creates `/usr/bin/controller` and `/usr/lib/debug/.build-id/xx/<rest-of-ID>.debug`. Enable `sensors.native_otel` and `sensors.lock_contention` in the full JSON file. When running `rust-agent-run --config /agent/rust-agent.json -- /usr/bin/controller`, the agent automatically locates the file by GNU build ID. The binutils are not needed inside the container.
+
+If strip is already performing CI, add before it `sensor-probe target/release/controller --emit-companion staging/usr/lib/debug`. For another directory set `RUST_AGENT_DEBUG_ROOT` at the level above `.build-id`. Use the trusted directory only for reading. Build ID verification confirms build correspondence but not file integrity. An explicit path `RUST_AGENT_BROKER_SYMBOLS` takes priority for native OTel.
+
+The generator preserves OTel context symbols, Tokio poll function symbols, and recognized Condvar wait expectations. It revalidates addresses prior to publication. If OTel or poll symbols are unavailable, the package build fails. In the absence of Condvar symbols, false wait events may occur. A symbol table prior to strip is required for generating the symbol file itself.

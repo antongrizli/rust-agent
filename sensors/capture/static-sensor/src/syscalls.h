@@ -32,7 +32,8 @@ struct static_sensor_cfg {
     uint64_t cc_open_avx2;
     uint64_t syscall_cp_vaddr;
     uint64_t ctr32_vaddr;
-    uint64_t reserved[12];
+    uint64_t otel_tp, otel_alloc_shim, otel_alloc, otel_dealloc;
+    uint64_t reserved[8];
 };
 _Static_assert(sizeof(struct static_sensor_cfg) == 256, "static_sensor_cfg must be 256 bytes");
 

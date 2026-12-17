@@ -32,3 +32,19 @@ static inline int status_fragment(unsigned *state, const uint8_t *buf, size_t le
     *state = (unsigned)n | (out[7] << 4) | (out[9] << 12) | (out[10] << 20);
     return 1;
 }
+
+/* Per direction, retain only the byte budget and CRLFCRLF prefix length.
+ * Zero means no continuation. Never follow a request into its body. */
+static inline unsigned header_fragment(unsigned state, const uint8_t *buf, size_t len)
+{
+    unsigned matched = state & 3u;
+    unsigned budget = state ? state >> 2 : 16384u;
+    for (size_t i = 0; i < len && budget; ++i, --budget) {
+        if (buf[i] == (uint8_t)"\r\n\r\n"[matched]) {
+            if (++matched == 4) return 0;
+        } else {
+            matched = buf[i] == '\r';
+        }
+    }
+    return budget ? (budget << 2) | matched : 0;
+}

@@ -44,6 +44,15 @@ rust_agent_emit_runtime_event(const char *buf, size_t len) {
   stub_last_rt[n] = '\0';
 }
 
+static struct task_ctx captured_owner;
+void rust_agent_emit_owned_runtime_event(const char *buf, size_t len,
+                                         const char *tid, const char *sid, uint8_t flags) {
+  memcpy(captured_owner.trace_id, tid, 33);
+  memcpy(captured_owner.span_id, sid, 17);
+  captured_owner.flags = flags;
+  rust_agent_emit_runtime_event(buf, len);
+}
+
 static word fake_vtable[10];
 static word fake_task_a[4];
 static word fake_task_b[4];
@@ -224,6 +233,40 @@ static void test_pool_parent(void) {
   channel.state = 9;
   drop_task((word)receiver);
   assert(!response_waiter(&request));
+  // Native IDs are little-endian Rust integers. A failed read must not
+  // replace an existing context, even when only the span ID is zero.
+  uint8_t ids[26] = {[0] = 1, [15] = 0xfe, [16] = 2, [25] = 1};
+  struct task_ctx native = {0};
+  assert(decode_native_ids(ids, &native));
+  assert(!strcmp(native.trace_id, "fe000000000000000000000000000001"));
+  assert(!strcmp(native.span_id, "0000000000000002") && native.flags == 1);
+  ids[16] = 0;
+  assert(!decode_native_ids(ids, &native));
+  ids[16] = 3;
+  ids[24] = 1;
+  assert(!decode_native_ids(ids, &native));
+  ids[24] = ids[25] = 0;
+  struct task_ctx unsampled = {0};
+  assert(decode_native_ids(ids, &unsampled) && !unsampled.flags);
+
+  word arc[35] = {2, 1};
+  memcpy(arc + 30, &channel.tx_vtable, 5 * sizeof(word));
+  fields[0] = (word)arc;
+  record_spawn_hint((word)arc, &native);
+  assert(response_waiter(&request) && !strcmp(request.span_id, native.span_id));
+  fields[1] = (word)&other;
+  assert(!response_waiter(&request));
+  fields[1] = 0;
+  arc[34] = 8;
+  assert(response_waiter(&request) && !strcmp(request.span_id, native.span_id));
+  arc[34] = 1;
+  assert(!response_waiter(&request));
+  arc[34] = 9;
+  clear_spawn_hint((word)arc);
+  assert(!response_waiter(&request));
+  record_spawn_hint((word)arc, &unsampled);
+  assert(response_waiter(&request) && !request.flags);
+  clear_spawn_hint((word)arc);
   drop_task((word)driver);
   current = (struct frame){0};
   layout.vtable = layout.size = 0;
@@ -247,10 +290,53 @@ static void test_sqlite_dispatch(void) {
 }
 
 int main(void) {
+  word slots[] = {7, 11, 12, 11};
+  assert(!redirect_alloc_pair(slots, slots + 4, 11, 12, 21, 22));
+  assert(!redirect_alloc_pair(slots, slots + 2, 11, 12, 21, 22));
+  assert(slots[1] == 11 && slots[2] == 12);
+  assert(redirect_alloc_pair(slots, slots + 3, 11, 12, 21, 22));
+  assert(slots[0] == 7 && slots[1] == 21 && slots[2] == 22 && slots[3] == 11);
   test_sqlite_dispatch();
 #if defined(__aarch64__)
+  /* Direct local-task poll variants, including a frame-address instruction
+   * between the discriminant branches. Reject truncated and near matches. */
+  uint32_t local[][32] = {
+    {0xd10383ff,0xa90b7bfd,0xa90c57f6,0xa90d4ff4,0x9102c3fd,0xaa0003f3,
+     0x94248201,0x12001c08,0x7100051f,0x5400054c,0xd10103b5,0x35000628},
+    {0xa9bd7bfd,0xa90157fc,0xa9024ff4,0x910003fd,0xd10e43ff,0xaa0003f3,
+     0x94247dd9,0x12001c08,0x7100051f,0x5400034c,0x35000448},
+    {0xa9bd7bfd,0xa90157fc,0xa9024ff4,0x910003fd,0xd11743ff,0xf94003ff,
+     0xaa0003f3,0x942480e2,0x12001c08,0x7100051f,0x5400034c,0x35000448},
+    {0xa9bd7bfd,0xa90157fc,0xa9024ff4,0x910003fd,0xd14007ff,0xf94003ff,
+     0xd114c3ff,0xf94003ff,0xaa0003f3,0x94247fe2,0x12001c08,0x7100051f,0x5400034c,0x35000468}
+  };
+  for (size_t n=0; n<sizeof local/sizeof local[0]; n++) {
+    word pc=(word)local[n];
+    assert(poll_shape(pc,pc,pc+128)==SHAPE_OUTLINED);
+    assert(poll_shape(pc,pc,pc+124)==SHAPE_UNKNOWN);
+    local[n][n ? 2 : 10] ^= 1;
+    assert(poll_shape(pc,pc,pc+128)==SHAPE_UNKNOWN);
+  }
+  uint32_t compact[32] = {0xd10283ff, 0xa9087bfd, 0xa9094ff4, 0x910203fd, 0xaa0003f3,
+                          0x94100541, 0x12001c08, 0x7100051f, 0x5400034c, 0x35000428};
+  word entry = (word)compact;
+  assert(poll_shape(entry,entry,entry+sizeof compact)==SHAPE_OUTLINED);
+  compact[2]^=1;
+  assert(poll_shape(entry,entry,entry+sizeof compact)==SHAPE_UNKNOWN);
+  uint32_t fat[36] = {[30]=0xf240069f,0x54fffea0,0xf100fe9f,0x54001989};
+  entry=(word)fat;
+  assert(poll_shape(entry,entry,entry+sizeof fat)==SHAPE_INLINED);
+  assert(poll_shape(entry,entry,entry+128)==SHAPE_UNKNOWN);
+  uint32_t optimized[36] = {0xd102c3ff, 0xa9087bfd, 0xa90957f6, 0xa90a4ff4,
+                            0x910203fd, 0xaa0003f3, 0x940fe978, 0x12001c08,
+                            0x7100051f, 0x540006ac, 0x35000828};
+  word opt = (word)optimized;
+  assert(poll_shape(opt, opt, opt + sizeof optimized) == SHAPE_OUTLINED);
+  assert(poll_shape(opt, opt, opt + 39) == SHAPE_UNKNOWN);
+  optimized[5] ^= 1;
+  assert(poll_shape(opt, opt, opt + sizeof optimized) == SHAPE_UNKNOWN);
   /* Direct poll entry from the stripped SQLx/SeaORM runtime matrix. */
-  uint32_t direct[32] = {0xa9bd7bfd, 0xf9000bfc, 0xa9024ff4, 0x910003fd,
+  uint32_t direct[36] = {0xa9bd7bfd, 0xf9000bfc, 0xa9024ff4, 0x910003fd,
                          0xd11083ff, 0xf94003ff, 0xaa0003f3, 0x9402f1f9,
                          0x12001c08, 0x7100051f, 0x5400034c, 0x35000448};
   word pc = (word)direct;
@@ -262,6 +348,21 @@ int main(void) {
   direct[0] = 0;
   assert(poll_shape(pc, pc, pc + sizeof direct) == SHAPE_UNKNOWN);
 #elif defined(__x86_64__)
+  uint8_t direct[96] = {0x55,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x81,0xec,0x80,0,0,0,
+                        0x48,0x89,0xfb,0xff,0x15,1,2,3,4,0x0f,0xb6,0xc0,0x48,0x8d,0x0d,
+                        5,6,7,8,0x48,0x63,0x04,0x81,0x48,0x01,0xc8,0xff,0xe0};
+  word start = (word)direct;
+  assert(poll_shape(start,start,start+sizeof direct)==SHAPE_OUTLINED);
+  assert(poll_shape(start,start,start+40)==SHAPE_UNKNOWN);
+  direct[17]^=1;
+  assert(poll_shape(start,start,start+sizeof direct)==SHAPE_UNKNOWN);
+  uint8_t compact[96] = {0x41,0x57,0x41,0x56,0x53,0x48,0x81,0xec,0x50,6,0,0};
+  direct[17]^=1;
+  memcpy(compact+12,direct+15,28);
+  start=(word)compact;
+  assert(poll_shape(start,start,start+sizeof compact)==SHAPE_OUTLINED);
+  compact[8]^=1;
+  assert(poll_shape(start,start,start+sizeof compact)==SHAPE_UNKNOWN);
   uint8_t large[112] = {0xe9, 0, 0, 0, 0};
   uint8_t dispatch[] = {0x0f,0xb6,0xc0,0x48,0x8d,0x0d,1,2,3,4,
                         0x48,0x63,0x04,0x81,0x48,0x01,0xc8,0xff,0xe0};
@@ -439,7 +540,30 @@ int main(void) {
   {
     int before_ev = stub_rt_events;
     int dummy_mutex = 0;
-    record_lock_contention(&dummy_mutex, 15ULL * 1000ULL * 1000ULL);
+    condvar_pc = 100;
+    condvar_end = 150;
+    assert(!is_condvar_frame(100) && is_condvar_frame(101));
+    assert(is_condvar_frame(150) && !is_condvar_frame(151));
+    condvar_pc = condvar_end = 0;
+    thread_park_return = 200;
+    assert(!is_condvar_frame(199) && is_condvar_frame(200) && !is_condvar_frame(201));
+    thread_park_return = 0;
+    channel_park_return = 300;
+    assert(!is_condvar_frame(299) && is_condvar_frame(300) && !is_condvar_frame(301));
+    channel_park_return = 0;
+    inline_parks[0]=400;
+    inline_parks[1]=500;
+    inline_park_count=2;
+    assert(is_condvar_frame(400) && !is_condvar_frame(450) && is_condvar_frame(500));
+    inline_park_count=0;
+    struct task_ctx owner = {.valid = 1, .native = 1, .flags = 1,
+                             .trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                             .span_id = "bbbbbbbbbbbbbbbb"};
+    record_lock_contention(&dummy_mutex, 1, &owner);
+    assert(stub_rt_events == before_ev);
+    record_lock_contention(&dummy_mutex, 15000000, &owner);
+    assert(!strcmp(captured_owner.trace_id, owner.trace_id));
+    assert(!strcmp(captured_owner.span_id, owner.span_id) && captured_owner.flags == 1);
     assert(stub_rt_events == before_ev + 1);
     assert(strncmp(stub_last_rt, "LOCK 15000000 ", 14) == 0);
     uint64_t m[7] = {0};

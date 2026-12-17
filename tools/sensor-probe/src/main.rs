@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: sensor-probe <binary> [--pid N] [--log-sample FILE] [--signatures FILE] [--learn] [--http-proxy] [--format json|text]"
+        "usage: sensor-probe <binary> [--pid N] [--log-sample FILE] [--signatures FILE] [--learn] [--emit-companion DEBUG_ROOT] [--http-proxy] [--format json|text]"
     );
     ExitCode::from(2)
 }
@@ -16,6 +16,7 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let (mut path, mut pid, mut log, mut sigs_path, mut learn, mut proxy, mut text) =
         (None, None, None, None, false, false, false);
+    let mut emit = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--pid" => match args.next().and_then(|v| v.parse::<u32>().ok()) {
@@ -28,6 +29,10 @@ fn main() -> ExitCode {
             },
             "--signatures" => match args.next() {
                 Some(v) => sigs_path = Some(v),
+                None => return usage(),
+            },
+            "--emit-companion" => match args.next() {
+                Some(root) => emit = Some(root),
                 None => return usage(),
             },
             "--learn" => learn = true,
@@ -49,6 +54,12 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(root) = emit {
+        return match elf::brokers::generate(&data, std::path::Path::new(&root)) {
+            Ok(file) => { println!("{}", file.display()); ExitCode::SUCCESS }
+            Err(e) => { eprintln!("{path}: {e}"); ExitCode::FAILURE }
+        };
+    }
     if learn {
         match elf::learn_signatures(&data) {
             Ok(sigs) => {
@@ -89,7 +100,15 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if brokers && !portable && let Err(e) = elf::brokers::discover(&mut elf, &data) {
+    let native = matches!(std::env::var("RUST_AGENT_NATIVE_OTEL").as_deref(), Ok("1" | "true"));
+    let discovery = if (brokers || native) && !portable {
+        elf::brokers::discover(&mut elf, &data, false)
+    } else if elf.markers.get("/src/runtime/task/harness.rs") == Some(&true) {
+        elf::brokers::discover(&mut elf, &data, true)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = discovery {
         eprintln!("{path}: {e}");
         return ExitCode::FAILURE;
     }

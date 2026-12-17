@@ -41,12 +41,62 @@ pub struct SensorsConfig {
     pub quic: bool,
     pub http3_fallback_wait_ms: u64,
     pub grpc: bool,
+    pub native_otel: bool,
+    pub dns: bool,
+    pub memcached: bool,
+    pub lock_contention: bool,
+    pub long_poll: bool,
+    pub blocking_fsync: bool,
+    pub large_alloc: bool,
+    pub rust_panic: bool,
+
     pub tokio_corr: String,
     pub static_memfd: bool,
     pub tower_events: bool,
     pub metrics: bool,
     pub crash_flush: bool,
     pub signatures_file: Option<PathBuf>,
+}
+
+impl SensorsConfig {
+    // One registry for JSON and environment forms of each boolean switch.
+    fn switches(&mut self) -> impl Iterator<Item = (&'static str, &mut bool)> {
+        [
+            ("http_server", &mut self.http_server),
+            ("http_client", &mut self.http_client),
+            ("traceparent_extract", &mut self.traceparent_extract),
+            ("traceparent_inject", &mut self.traceparent_inject),
+            ("tls_rustls", &mut self.tls_rustls),
+            ("tls_openssl", &mut self.tls_openssl),
+            ("http_plain", &mut self.http_plain),
+            ("postgres", &mut self.postgres),
+            ("redis", &mut self.redis),
+            ("mysql", &mut self.mysql),
+            ("nats", &mut self.nats),
+            ("kafka", &mut self.kafka),
+            ("rabbitmq", &mut self.rabbitmq),
+            ("mongodb", &mut self.mongodb),
+            ("cql", &mut self.cql),
+            ("mqtt", &mut self.mqtt),
+            ("tds", &mut self.tds),
+            ("websocket", &mut self.websocket),
+            ("sqlite", &mut self.sqlite),
+            ("quic", &mut self.quic),
+            ("grpc", &mut self.grpc),
+            ("native_otel", &mut self.native_otel),
+            ("dns", &mut self.dns),
+            ("memcached", &mut self.memcached),
+            ("lock_contention", &mut self.lock_contention),
+            ("long_poll", &mut self.long_poll),
+            ("blocking_fsync", &mut self.blocking_fsync),
+            ("large_alloc", &mut self.large_alloc),
+            ("rust_panic", &mut self.rust_panic),
+            ("static_memfd", &mut self.static_memfd),
+            ("tower_events", &mut self.tower_events),
+            ("metrics", &mut self.metrics),
+            ("crash_flush", &mut self.crash_flush),
+        ].into_iter()
+    }
 }
 
 impl Default for SensorsConfig {
@@ -75,6 +125,15 @@ impl Default for SensorsConfig {
             quic: true,
             http3_fallback_wait_ms: crate::http3::DEFAULT_FALLBACK_WAIT_MS,
             grpc: true,
+            native_otel: false,
+            dns: true,
+            memcached: true,
+            lock_contention: true,
+            long_poll: true,
+            blocking_fsync: true,
+            large_alloc: true,
+            rust_panic: true,
+
             tokio_corr: "auto".into(),
             static_memfd: true,
             tower_events: true,
@@ -267,42 +326,30 @@ impl AgentConfig {
             }
         }
         if let Some(s) = root.get("sensors").and_then(Value::as_object) {
+            for (name, enabled) in self.sensors.switches() {
+                let alias = format!("RUST_AGENT_{}", name.to_ascii_uppercase());
+                match (s.get(name), s.get(&alias)) {
+                    (Some(_), Some(_)) => return Err(format!("duplicate sensors.{name} and {alias}")),
+                    (Some(v), _) | (_, Some(v)) => {
+                        *enabled = v.as_bool().ok_or_else(|| format!("sensors.{name} must be true or false"))?;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(m) = s.get("mode").and_then(Value::as_str) {
                 self.sensors.mode = parse_mode(m).ok_or_else(|| format!("unknown sensors.mode: {m}"))?;
             }
-            if let Some(v) = s.get("http_server").and_then(Value::as_bool) { self.sensors.http_server = v; }
-            if let Some(v) = s.get("http_client").and_then(Value::as_bool) { self.sensors.http_client = v; }
-            if let Some(v) = s.get("traceparent_extract").and_then(Value::as_bool) { self.sensors.traceparent_extract = v; }
-            if let Some(v) = s.get("traceparent_inject").and_then(Value::as_bool) { self.sensors.traceparent_inject = v; }
-            if let Some(v) = s.get("tls_rustls").and_then(Value::as_bool) { self.sensors.tls_rustls = v; }
-            if let Some(v) = s.get("tls_openssl").and_then(Value::as_bool) { self.sensors.tls_openssl = v; }
-            if let Some(v) = s.get("http_plain").and_then(Value::as_bool) { self.sensors.http_plain = v; }
-            if let Some(v) = s.get("postgres").and_then(Value::as_bool) { self.sensors.postgres = v; }
-            if let Some(v) = s.get("redis").and_then(Value::as_bool) { self.sensors.redis = v; }
-            if let Some(v) = s.get("mysql").and_then(Value::as_bool) { self.sensors.mysql = v; }
-            if let Some(v) = s.get("nats").and_then(Value::as_bool) { self.sensors.nats = v; }
-            if let Some(v) = s.get("kafka").and_then(Value::as_bool) { self.sensors.kafka = v; }
-            if let Some(v) = s.get("rabbitmq").and_then(Value::as_bool) { self.sensors.rabbitmq = v; }
-            if let Some(v) = s.get("mongodb").and_then(Value::as_bool) { self.sensors.mongodb = v; }
-            if let Some(v) = s.get("cql").and_then(Value::as_bool) { self.sensors.cql = v; }
-            if let Some(v) = s.get("mqtt").and_then(Value::as_bool) { self.sensors.mqtt = v; }
-            if let Some(v) = s.get("tds").and_then(Value::as_bool) { self.sensors.tds = v; }
-            if let Some(v) = s.get("websocket").and_then(Value::as_bool) { self.sensors.websocket = v; }
-            if let Some(v) = s.get("sqlite").and_then(Value::as_bool) { self.sensors.sqlite = v; }
             if let Some(ms) = s.get("http3_fallback_wait_ms").and_then(Value::as_u64) {
                 self.sensors.http3_fallback_wait_ms = ms;
             }
-            if let Some(v) = s.get("quic").and_then(Value::as_bool) { self.sensors.quic = v; }
-            if let Some(v) = s.get("grpc").and_then(Value::as_bool) { self.sensors.grpc = v; }
-            if let Some(v) = s.get("tokio_corr").and_then(Value::as_str)
-                && matches!(v, "auto" | "on" | "off")
-            {
-                self.sensors.tokio_corr = v.to_owned();
+            if let Some(v) = s.get("tokio_corr").or_else(|| s.get("RUST_AGENT_TOKIO_CORR")) {
+                self.sensors.tokio_corr = match v {
+                    Value::Bool(true) => "on",
+                    Value::Bool(false) => "off",
+                    Value::String(mode) if matches!(mode.as_str(), "auto" | "on" | "off") => mode,
+                    _ => return Err("sensors.tokio_corr must be auto, on, off, true or false".into()),
+                }.to_owned();
             }
-            if let Some(v) = s.get("static_memfd").and_then(Value::as_bool) { self.sensors.static_memfd = v; }
-            if let Some(v) = s.get("tower_events").and_then(Value::as_bool) { self.sensors.tower_events = v; }
-            if let Some(v) = s.get("metrics").and_then(Value::as_bool) { self.sensors.metrics = v; }
-            if let Some(v) = s.get("crash_flush").and_then(Value::as_bool) { self.sensors.crash_flush = v; }
             if let Some(v) = s.get("signatures_file").and_then(Value::as_str).filter(|p| !p.is_empty()) {
                 self.sensors.signatures_file = Some(PathBuf::from(v));
             }
@@ -408,16 +455,25 @@ impl AgentConfig {
         if let Some(m) = get("RUST_AGENT_MODE").and_then(|s| parse_mode(&s)) {
             self.sensors.mode = m;
         }
-        if let Some(tc) = get("RUST_AGENT_TOKIO_CORR")
-            && matches!(tc.as_str(), "auto" | "on" | "off")
-        {
-            self.sensors.tokio_corr = tc;
+        if let Some(tc) = get("RUST_AGENT_TOKIO_CORR") {
+            match tc.to_ascii_lowercase().as_str() {
+                "auto" => self.sensors.tokio_corr = "auto".into(),
+                "true" | "on" | "1" => self.sensors.tokio_corr = "on".into(),
+                "false" | "off" | "0" => self.sensors.tokio_corr = "off".into(),
+                _ => {}
+            }
         }
         if let Some(v) = get("RUST_AGENT_INJECT_W3C") {
             self.sensors.traceparent_inject = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
         }
-        if let Some(v) = get("RUST_AGENT_STATIC_MEMFD") {
-            self.sensors.static_memfd = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        for (name, enabled) in self.sensors.switches() {
+            if let Some(v) = get(&format!("RUST_AGENT_{}", name.to_ascii_uppercase())) {
+                match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" => *enabled = true,
+                    "false" | "0" | "off" => *enabled = false,
+                    _ => {}
+                }
+            }
         }
         if get("RUST_AGENT_NO_STATIC_MEMFD").as_deref() == Some("1") {
             self.sensors.static_memfd = false;
@@ -470,6 +526,31 @@ impl AgentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_sensor_switches_are_documented_and_configurable() {
+        let example: Value = serde_json::from_str(include_str!("../../../deploy/rust-agent.example.json")).unwrap();
+        let mut cfg = AgentConfig::default();
+        for (name, default) in SensorsConfig::default().switches() {
+            assert_eq!(example["sensors"][name].as_bool(), Some(*default), "{name}");
+            let key = format!("RUST_AGENT_{}", name.to_ascii_uppercase());
+            for value in [true, false] {
+                for field in [name, key.as_str()] {
+                    let json = serde_json::json!({"sensors":{(field):value}});
+                    cfg.apply_json_str(&json.to_string(), "test").unwrap();
+                    assert_eq!(*cfg.sensors.switches().find(|(k,_)| *k == name).unwrap().1, value);
+                }
+                cfg.apply_env(|k| (k == key).then(|| (!value).to_string()));
+                assert_eq!(*cfg.sensors.switches().find(|(k,_)| *k == name).unwrap().1, !value);
+            }
+        }
+        cfg.apply_json_str(r#"{"sensors":{"tokio_corr":false}}"#, "test").unwrap();
+        assert_eq!(cfg.sensors.tokio_corr, "off");
+        cfg.apply_env(|k| (k == "RUST_AGENT_TOKIO_CORR").then(|| "true".into()));
+        assert_eq!(cfg.sensors.tokio_corr, "on");
+        assert!(cfg.apply_json_str(r#"{"sensors":{"native_otel":"false"}}"#, "invalid").is_err());
+        assert!(cfg.apply_json_str(r#"{"sensors":{"native_otel":true,"RUST_AGENT_NATIVE_OTEL":false}}"#, "duplicate").is_err());
+    }
 
     #[test]
     fn otlp_buffer_budget_accepts_byte_limits_and_explicit_disable() {

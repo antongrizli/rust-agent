@@ -2,6 +2,7 @@
 //! Never use a symbol map from a different link, even for the same crate set.
 use super::{ElfInfo, Section, cstr, sections, u16_at, u32_at, u64_at};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 fn bytes<'a>(file: &'a [u8], section: &Section<'_>) -> Option<&'a [u8]> {
     file.get(section.offset..section.offset.checked_add(section.size)?)
@@ -68,30 +69,98 @@ fn entry(raw: &str) -> Option<&'static str> {
     }
 }
 
-pub fn discover(info: &mut ElfInfo, app: &[u8]) -> Result<(), String> {
-    let path = std::env::var_os("RUST_AGENT_BROKER_SYMBOLS").filter(|p| !p.is_empty());
-    let file = if let Some(path) = path {
+fn companion_path(root: &Path, app: &[u8]) -> Option<PathBuf> {
+    let hex = super::encode_hex(build_id(app).filter(|id| id.len() <= 64)?);
+    Some(
+        root.join(".build-id")
+            .join(&hex[..2])
+            .join(format!("{}.debug", &hex[2..])),
+    )
+}
+
+pub fn discover(info: &mut ElfInfo, app: &[u8], scheduler_only: bool) -> Result<(), String> {
+    let explicit = std::env::var_os("RUST_AGENT_BROKER_SYMBOLS").filter(|p| !p.is_empty());
+    let root = std::env::var_os("RUST_AGENT_DEBUG_ROOT")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/lib/debug"));
+    let file = if !scheduler_only && let Some(path) = explicit {
         Some(std::fs::read(path).map_err(|e| e.to_string())?)
     } else if !info.has_symtab
-        && let Some(id) = build_id(app).filter(|id| id.len() <= 64)
+        && let Some(path) = companion_path(&root, app)
     {
-        let hex = super::encode_hex(id);
-        let path = format!("/usr/lib/debug/.build-id/{}/{}.debug", &hex[..2], &hex[2..]);
-        std::fs::read(path).ok()
+        match std::fs::read(&path) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
     } else {
         None
     };
-    resolve(info, app, file.as_deref())
+    resolve(info, app, file.as_deref(), scheduler_only, None)
 }
 
-fn resolve(info: &mut ElfInfo, app: &[u8], companion: Option<&[u8]>) -> Result<(), String> {
+// STT_TLS values are offsets in the main executable's TLS module, not code.
+// Source paths identify the crate, not its ABI. The stripped profiles
+// still require matching instruction sequences and a bounded TLS cell.
+fn crate_path(app: &[u8], name: &[u8], suffix: &[u8]) -> bool {
+    app.windows(name.len()).enumerate().any(|(i, part)| {
+        if part != name { return false; }
+        let tail = &app[i + name.len()..];
+        if tail.starts_with(suffix) { return true; }
+        let Some(version) = tail.strip_prefix(b"-") else { return false; };
+        let Some(end) = version.iter().take(96).position(|&b| b == b'/') else { return false; };
+        version[end..].starts_with(suffix)
+            && version[0].is_ascii_digit()
+            && version[..end].iter().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(b))
+    })
+}
+
+#[test]
+fn crate_paths_accept_release_and_prerelease_versions() {
+    for s in ["tokio-1.54.1/src/runtime", "tokio-2.0.0-rc.2/src/runtime", "tokio/src/runtime"] {
+        assert!(crate_path(s.as_bytes(), b"tokio", b"/src/runtime"));
+    }
+    for s in ["tokio-util-1.0/src/runtime", "tokio-1.54.2/src/run", "tokio-1.54.2/x/src/runtime"] {
+        assert!(!crate_path(s.as_bytes(), b"tokio", b"/src/runtime"));
+    }
+}
+
+mod companion;
+mod stripped;
+pub use companion::generate;
+
+fn condvar_symbol(name: &str) -> bool {
+    name.starts_with("<tokio::loom::std::parking_lot::Condvar>::wait::")
+        || name == "<parking_lot::condvar::Condvar>::wait_until_internal"
+        || name == "<std::sys::sync::condvar::futex::Condvar>::wait"
+}
+
+fn resolve(
+    info: &mut ElfInfo,
+    app: &[u8],
+    companion: Option<&[u8]>,
+    scheduler_only: bool,
+    mut keep: Option<&mut BTreeSet<String>>,
+) -> Result<(), String> {
     let (data, source) = match companion {
         Some(file) if same_link(app, file) => (file, "build-id"),
         Some(_) => return Err("broker symbol file does not match executable GNU Build ID".into()),
         None => (app, "symtab"),
     };
+    let native = (keep.is_some()
+        || matches!(
+            std::env::var("RUST_AGENT_NATIVE_OTEL").as_deref(),
+            Ok("1" | "true")
+        ))
+        && matches!(u16_at(app, 18), Some(183 | 62))
+        && crate_path(app, b"opentelemetry", b"/src/context.rs");
+    if companion.is_none() && !info.has_symtab && keep.is_none() && (native || scheduler_only) {
+        stripped::discover(info, app, native && !scheduler_only);
+    }
     let secs = sections(data);
     let mut candidates = BTreeMap::<_, BTreeSet<u64>>::new();
+    let mut waits = BTreeMap::<u8, BTreeSet<(u64, u64)>>::new();
     for sym in secs.iter().filter(|s| matches!(s.kind, 2 | 11)) {
         let Some(strings) = secs.get(sym.link).and_then(|s| bytes(data, s)) else {
             continue;
@@ -100,11 +169,60 @@ fn resolve(info: &mut ElfInfo, app: &[u8], companion: Option<&[u8]>) -> Result<(
             continue;
         };
         for row in table.chunks_exact(24) {
+            // A parked Tokio worker waits on a condition variable. It is
+            // not contending for the mutex that protects the scheduler.
+            if row[4] & 15 == 2
+                && u16_at(row, 6) != Some(0)
+                && let Some(n) = cstr(strings, u32_at(row, 0).unwrap() as usize)
+                && n.contains("Condvar")
+                && let Ok(d) = rustc_demangle::try_demangle(n)
+                && condvar_symbol(&format!("{d:#}"))
+                && let (Some(pc), Some(size)) = (u64_at(row, 8), u64_at(row, 16))
+                && size > 0
+                && pc.checked_add(size).is_some()
+            {
+                // Prefer the Tokio wrapper when available. Release builds inline
+                // it into the scheduler and retain parking_lot's inner wait.
+                let priority = if n.contains("tokio") {
+                    0
+                } else if n.contains("parking_lot") {
+                    1
+                } else {
+                    2
+                };
+                waits.entry(priority).or_default().insert((pc, pc + size));
+                if let Some(names) = &mut keep {
+                    names.insert(n.into());
+                }
+                continue;
+            }
+            if scheduler_only {
+                continue;
+            }
+            if native
+                && row[4] & 15 == 6
+                && u16_at(row, 6) != Some(0)
+                && u64_at(row, 16) == Some(64)
+                && let Some(n) = cstr(strings, u32_at(row, 0).unwrap() as usize)
+                && n.contains("13opentelemetry7context15CURRENT_CONTEXT")
+                && n.ends_with("___RUST_STD_INTERNAL_VAL")
+            {
+                if let Some(names) = &mut keep {
+                    names.insert(n.into());
+                }
+                candidates
+                    .entry("otel_tls")
+                    .or_default()
+                    .insert(u64_at(row, 8).unwrap());
+            }
             if row[4] & 15 != 2 || u16_at(row, 6) == Some(0) {
                 continue;
             }
             let va = u64_at(row, 8).unwrap();
-            let Some(name) = cstr(strings, u32_at(row, 0).unwrap() as usize).and_then(entry) else {
+            let Some(raw) = cstr(strings, u32_at(row, 0).unwrap() as usize) else {
+                continue;
+            };
+            let Some(name) = entry(raw) else {
                 continue;
             };
             if va == 0
@@ -113,8 +231,20 @@ fn resolve(info: &mut ElfInfo, app: &[u8], companion: Option<&[u8]>) -> Result<(
             {
                 continue;
             }
+            if name == "bt_poll"
+                && let Some(names) = &mut keep
+            {
+                names.insert(raw.into());
+            }
             candidates.entry(name).or_default().insert(va);
         }
+    }
+    if let Some(ranges) = waits.values().next()
+        && ranges.len() == 1
+    {
+        let &(pc, end) = ranges.first().unwrap();
+        candidates.entry("condvar_pc").or_default().insert(pc);
+        candidates.entry("condvar_end").or_default().insert(end);
     }
     for (name, values) in candidates {
         let poll = name == "bt_poll";
@@ -154,6 +284,25 @@ mod tests {
         let elf = super::super::parse_with_signatures(&app, &[], false).unwrap();
         assert!(elf.hook_sources.is_empty());
         assert!(elf.rustls_ring_offsets.is_empty());
+    }
+    #[test]
+    fn condvar_wait_excludes_mutex_and_unrelated_functions() {
+        assert!(condvar_symbol(
+            "<parking_lot::condvar::Condvar>::wait_until_internal"
+        ));
+        assert!(!condvar_symbol(
+            "<parking_lot::condvar::Condvar>::wait_until_internal_extra"
+        ));
+        assert!(super::condvar_symbol(
+            "<std::sys::sync::condvar::futex::Condvar>::wait"
+        ));
+        assert!(super::condvar_symbol(
+            "<tokio::loom::std::parking_lot::Condvar>::wait::<()>"
+        ));
+        assert!(!super::condvar_symbol(
+            "<std::sys::sync::mutex::futex::Mutex>::lock_contended"
+        ));
+        assert!(!super::condvar_symbol("<app::Condvar>::wait"));
     }
     #[test]
     fn only_exact_c_functions() {

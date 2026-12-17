@@ -42,14 +42,26 @@
     "rabbitmq": true,
     "mongodb": true,
     "cql": true,
+    "mqtt": true,
+    "tds": true,
     "websocket": true,
     "sqlite": true,
     "quic": true,
     "grpc": true,
-    "tokio_corr": "auto",
+    "native_otel": false,
+    "dns": true,
+    "memcached": true,
+    "lock_contention": true,
+    "long_poll": true,
+    "blocking_fsync": true,
+    "large_alloc": true,
+    "rust_panic": true,
     "static_memfd": true,
     "tower_events": true,
     "metrics": true,
-    "crash_flush": true
+    "crash_flush": true,
+    "tokio_corr": "auto",
+    "http3_fallback_wait_ms": 30000,
+    "signatures_file": null
   }
 }

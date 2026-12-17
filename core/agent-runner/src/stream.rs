@@ -13,7 +13,42 @@ const MAX_CONNS: usize = 1024;
 // Match the fd range cached by tls-preload so live peers survive socket churn.
 const MAX_PEERS: usize = 4096;
 
+fn otlp_path(method: &str, path: &str) -> bool {
+    method == "POST" && matches!(path, "/v1/traces" | "/v1/logs" | "/v1/metrics")
+}
+
+fn otlp_media_type(value: &str) -> bool {
+    let mime = value.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("application/x-protobuf") ||
+        mime.eq_ignore_ascii_case("application/json")
+}
+
+fn otlp_headers(buf: &[u8]) -> bool {
+    buf.split(|&b| b == b'\n').take_while(|line| !line.is_empty() && *line != b"\r")
+        .any(|line| std::str::from_utf8(line).ok().and_then(|v| v.split_once(':'))
+            .is_some_and(|(key, value)| key.eq_ignore_ascii_case("content-type") && otlp_media_type(value)))
+}
+
+// Retain only incomplete propagation/media fields. Never buffer a request
+// body or unrelated headers such as Authorization while waiting for the rest.
+fn header_tail(buf: &[u8]) -> Option<Vec<u8>> {
+    if buf.starts_with(b"\r\n") || buf.windows(4).any(|p| p == b"\r\n\r\n") {
+        return None;
+    }
+    let tail = buf.rsplit(|&b| b == b'\n').next()?;
+    let keep = tail.len() <= 128 && [b"traceparent:".as_slice(), b"content-type:"].iter()
+        .any(|field| {
+            let n = field.len().min(tail.len());
+            tail[..n].eq_ignore_ascii_case(&field[..n])
+        });
+    Some(if keep { tail.to_vec() } else { Vec::new() })
+}
+
 struct Pending {
+    header_tail: Option<Vec<u8>>,
+    sdk_write: bool,
+    request_owner: Option<[u8; 16]>,
+    native_covered: bool,
     is_server: bool,
     is_grpc: bool,
     http_status: Option<u16>,
@@ -62,6 +97,10 @@ pub struct LiveDecoder {
     fifo_h1: bool,
     http_server: bool,
     http_client: bool,
+    native_otel: bool,
+    dns_enabled: bool,
+    memcached_enabled: bool,
+    panic_enabled: bool,
     traceparent_extract: bool,
     postgres_enabled: bool,
     pg: postgres::PgDecoder,
@@ -135,6 +174,10 @@ impl LiveDecoder {
             fifo_h1,
             http_server: true,
             http_client: true,
+            native_otel: false,
+            dns_enabled: true,
+            memcached_enabled: true,
+            panic_enabled: true,
             traceparent_extract: true,
             postgres_enabled: true,
             pg,
@@ -186,6 +229,18 @@ impl LiveDecoder {
     #[cfg(test)]
     pub fn new(server: bool, service: String, source: String, fifo_h1: bool) -> Self {
         Self::new_auto(service, source, fifo_h1).with_sensors(server, !server, true)
+    }
+
+    pub fn with_auxiliary(mut self, dns: bool, memcached: bool, panic: bool) -> Self {
+        self.dns_enabled = dns;
+        self.memcached_enabled = memcached;
+        self.panic_enabled = panic;
+        self
+    }
+
+    pub fn with_native_otel(mut self, enabled: bool) -> Self {
+        self.native_otel = enabled;
+        self
     }
 
     pub fn with_sensors(mut self, http_server: bool, http_client: bool, traceparent_extract: bool) -> Self {
@@ -401,7 +456,9 @@ impl LiveDecoder {
         }
     }
 
-    fn process_h1(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>) {
+    // Actix/awc injects the SDK client ID without attaching it. The
+    // synchronous write still runs under the local SDK server context.
+    fn process_h1(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>, sdk_write: bool, request_owner: Option<[u8; 16]>) {
         // Reassemble HTTP/1.1 request lines split across two read() calls
         // (e.g. hyper_util::server::conn::auto 24-byte peek cutting off "POST /v1/auth/login HTTP").
         let merged_storage;
@@ -477,7 +534,14 @@ impl LiveDecoder {
                     parent_ctx = c.resolve_client(fd, &path);
                 }
             }
+            let native_covered = self.native_otel && !is_server &&
+                ((otlp_path(&method, &path) && otlp_headers(&l.payload))
+                 || (sdk_write && self.native_http_pair(&l.parent_ctx, &ctx, request_owner)));
             let item = Pending {
+                header_tail: if self.native_otel || is_server { header_tail(&l.payload) } else { None },
+                sdk_write,
+                request_owner,
+                native_covered,
                 is_server,
                 is_grpc: false,
                 http_status: None,
@@ -512,23 +576,6 @@ impl LiveDecoder {
                 }
                 self.h1_by_conn.insert((is_server, l.conn.clone()), item);
             }
-        } else if l.dir == 'R'
-            && let Some((wt, ws, wf)) = http1::traceparent(&l.payload)
-        {
-            // Continuation read of split HTTP/1.1 request headers (e.g. hyper auto::Builder 24B peek).
-            let target = if self.fifo_h1 {
-                self.h1_fifo_srv.back_mut()
-            } else {
-                self.h1_by_conn.get_mut(&(true, l.conn.clone()))
-            };
-            if let Some(p) = target
-                && p.ctx.is_none()
-            {
-                p.ctx = Some((wt.clone(), ws.clone(), wf));
-                if let Some((_, in_s, _, _)) = &p.assigned_server_ctx {
-                    p.assigned_server_ctx = Some((wt, in_s.clone(), Some(ws), wf));
-                }
-            }
         } else if let Some(code) = http1::status(&l.payload) {
             if (100..200).contains(&code) && code != 101 {
                 return;
@@ -541,9 +588,38 @@ impl LiveDecoder {
                 self.h1_by_conn.remove(&(is_server, l.conn.clone()))
             };
             if let Some(p) = p {
+                if self.covered_by_native(&p) { return; }
                 let sp = self.build_span(p, l.ts, Some(code), None, None);
                 if self.emitted_sdk.is_empty() || !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
                     out.push(sp);
+                }
+            }
+        } else {
+            let server = l.dir == 'R';
+            let target = if self.fifo_h1 {
+                if server { self.h1_fifo_srv.back_mut() } else { self.h1_fifo_cli.back_mut() }
+            } else {
+                self.h1_by_conn.get_mut(&(server, l.conn.clone()))
+            };
+            let Some(p) = target else { return };
+            let Some(mut buf) = p.header_tail.take() else { return };
+            buf.extend_from_slice(&l.payload);
+            p.header_tail = header_tail(&buf);
+            if !server && otlp_path(&p.method, &p.path) && otlp_headers(&buf) {
+                p.native_covered = true;
+            }
+            if p.ctx.is_none() && let Some((t, id, f)) = http1::traceparent(&buf) {
+                p.ctx = Some((t.clone(), id.clone(), f));
+                if let Some((_, assigned, _, _)) = &p.assigned_server_ctx {
+                    p.assigned_server_ctx = Some((t, assigned.clone(), Some(id), f));
+                }
+                if !server && p.sdk_write && self.native_otel {
+                    let (parent, wire, owner) = (p.parent_ctx.clone(), p.ctx.clone(), p.request_owner);
+                    if self.native_http_pair(&parent, &wire, owner) {
+                        let client = if self.fifo_h1 { self.h1_fifo_cli.back_mut() }
+                            else { self.h1_by_conn.get_mut(&(false, l.conn.clone())) };
+                        if let Some(client) = client { client.native_covered = true; }
+                    }
                 }
             }
         }
@@ -641,6 +717,7 @@ impl LiveDecoder {
             let stream_id = frag.stream;
             let (mut method, mut path, mut status_code, mut ctx) = (None, None, None, None);
             let (mut is_grpc, mut grpc_status, mut grpc_message) = (false, None, None);
+            let mut otlp_type = false;
             let mut meta = http1::HttpMeta::default();
             for (k, v) in hdrs {
                 match k.as_str() {
@@ -674,6 +751,7 @@ impl LiveDecoder {
                     ":status" => status_code = v.parse::<u16>().ok(),
                     "traceparent" => ctx = http2::parse_traceparent(&v),
                     "content-type" => {
+                        otlp_type = otlp_media_type(&v);
                         if v.to_ascii_lowercase().starts_with("application/grpc") {
                             is_grpc = true;
                         }
@@ -751,6 +829,10 @@ impl LiveDecoder {
                     self.h2_pending.insert(
                         key_for(is_server, stream_id),
                         Pending {
+                            header_tail: None,
+                            sdk_write: false,
+                            request_owner: None,
+                            native_covered: !is_server && otlp_type && otlp_path(&method, &path),
                             is_server,
                             is_grpc,
                             http_status: None,
@@ -808,6 +890,7 @@ impl LiveDecoder {
             }
         }
         for (p, code, gcode) in completed {
+            if self.covered_by_native(&p) { continue; }
             let sp = self.build_span(p, l.ts, code, gcode, None);
             if self.emitted_sdk.is_empty() || !self.emitted_sdk.contains(&(sp.trace_id.clone(), sp.span_id.clone())) {
                 out.push(sp);
@@ -816,6 +899,16 @@ impl LiveDecoder {
     }
 
     fn dispatch(&mut self, mut line: http1::Line, out: &mut Vec<SpanRecord>) {
+        // TL1 marker 3 appends the provisional inbound span ID to the
+        // captured bytes. Remove it before any protocol decoder runs.
+        let request_owner = if line.dir == 'P' {
+            let Some(n) = line.payload.len().checked_sub(16) else { return };
+            let id: [u8; 16] = line.payload[n..].try_into().unwrap();
+            line.payload.truncate(n);
+            Some(id)
+        } else { None };
+        let sdk_write = matches!(line.dir, 'N' | 'P');
+        if sdk_write { line.dir = 'W'; }
         let mut bound = line.dir == 'B';
         if bound {
             line.dir = 'R';
@@ -852,7 +945,7 @@ impl LiveDecoder {
         }
         let start_out = out.len();
         if self.http_server || self.http_client {
-            self.process_h1(&line, out);
+            self.process_h1(&line, out, sdk_write, request_owner);
             self.process_h2(&line, out, &mut bound);
         }
         if self.postgres_enabled
@@ -917,9 +1010,11 @@ impl LiveDecoder {
             if self.http3_enabled {
                 self.h3.process(&line, out, &mut next_id);
             }
-            self.runtime.process(&line, out, &mut next_id);
-            self.dns.process(&line, out, &mut next_id);
-            self.memcached.process(&line, out, &mut next_id);
+            if self.panic_enabled || !line.payload.starts_with(b"PANC ") {
+                self.runtime.process(&line, out, &mut next_id);
+            }
+            if self.dns_enabled { self.dns.process(&line, out, &mut next_id); }
+            if self.memcached_enabled { self.memcached.process(&line, out, &mut next_id); }
             self.rnd_seq = rnd_seq;
         }
         if let Some((addr, port)) = self.peers.get(&line.conn) {
@@ -1074,6 +1169,7 @@ impl LiveDecoder {
         let h1_fc: Vec<_> = self.h1_fifo_cli.drain(..).collect();
         let h2_p: Vec<_> = self.h2_pending.drain().map(|(_, v)| v).collect();
         for p in h1_c.into_iter().chain(h1_fs).chain(h1_fc).chain(h2_p) {
+            if self.covered_by_native(&p) { continue; }
             out.push(self.build_span(p, end_ts, None, None, Some(sig_name)));
         }
         if self.postgres_enabled || self.redis_enabled || self.mysql_enabled || self.mongodb_enabled || self.cql_enabled || self.kafka_enabled {
@@ -1119,7 +1215,12 @@ pub fn read_tls1_frame(r: &mut impl std::io::Read, wall_ns: u128) -> std::io::Re
     if (dir != 'R' && dir != 'W') || cap_len > 4096 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TLS1 header"));
     }
-    let dir = if dir == 'R' && has_ctx && hdr[7] == 1 { 'B' } else { dir };
+    let dir = match (dir, has_ctx, hdr[7]) {
+        ('R', true, 1) => 'B',
+        ('W', true, 2) => 'N',
+        ('W', true, 3) => 'P',
+        _ => dir,
+    };
     let parent_ctx = if has_ctx {
         let mut cbuf = [0u8; 48];
         r.read_exact(&mut cbuf)?;
@@ -1144,6 +1245,142 @@ pub fn read_tls1_frame(r: &mut impl std::io::Read, wall_ns: u128) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(dir: char, conn: &str, data: &str, parent: Option<(String, String, u8)>) -> http1::Line {
+        http1::Line {
+            dir, ts: 1, wall_ns: 1, conn: conn.into(),
+            payload: data.as_bytes().to_vec(), parent_ctx: parent,
+        }
+    }
+
+    #[test]
+    fn native_owner_selects_only_its_headerless_request() {
+        let tid = "aa".repeat(16);
+        let owner = "22".repeat(8);
+        let sibling = "33".repeat(8);
+        let payload = format!("POST /quote HTTP/1.1\r\ntraceparent: 00-{tid}-4444444444444444-01\r\n\r\n{owner}");
+        let mut frame = vec![0u8; 32];
+        frame[..4].copy_from_slice(b"\x1eTL1");
+        frame[4..8].copy_from_slice(&[b'W', 1, 1, 3]);
+        frame[28..30].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        frame.extend_from_slice(format!("{tid}5555555555555555{payload}").as_bytes());
+        assert!(read_tls1_frame(&mut &frame[..frame.len()-1], 1).is_err());
+        for stale in [false, true] {
+            let mut d = LiveDecoder::new_auto("test".into(), "ssl".into(), false).with_native_otel(true);
+            let request = "GET / HTTP/1.1\r\nAuthorization: TEST_SECRET\r\n\r\n";
+            if !stale {
+                d.push_parsed_line(event('R', "fd:1", request, Some(("bb".repeat(16), owner.clone(), 1))));
+            }
+            // Even a unique trace match must not override a stale owner.
+            let incoming = format!("GET / HTTP/1.1\r\ntraceparent: 00-{tid}-6666666666666666-01\r\n\r\n");
+            d.push_parsed_line(event('R', "fd:2", if stale { &incoming } else { request },
+                Some((if stale { tid.clone() } else { "cc".repeat(16) }, sibling.clone(), 1))));
+            d.push_parsed_line(read_tls1_frame(&mut frame.as_slice(), 1).unwrap().unwrap());
+            let spans = d.drain_in_flight_on_crash("SIGABRT");
+            assert_eq!(spans.len(), if stale { 2 } else { 1 });
+            assert!(spans.iter().any(|s| s.span_id == sibling));
+            assert!(spans.iter().all(|s| !format!("{:?}", s.attributes).contains("TEST_SECRET")));
+            assert!(d.drain_in_flight_on_crash("SIGABRT").is_empty());
+        }
+    }
+
+    #[test]
+    fn native_pair_needs_sensor_provenance_and_unambiguous_propagation() {
+        let tid = "aa".repeat(16);
+        let remote = "11".repeat(8);
+        let server = "22".repeat(8);
+        let client = "33".repeat(8);
+        let request = format!("GET / HTTP/1.1\r\ntraceparent: 00-{tid}-{remote}-01\r\n\r\n");
+        for (dir, incoming, wire, expected) in [
+            ('N', 1, client.as_str(), 0),
+            ('W', 1, client.as_str(), 2),
+            ('N', 2, client.as_str(), 3),
+            ('N', 0, client.as_str(), 1),
+            ('N', 1, remote.as_str(), 2),
+            ('N', 1, "truncated", 2),
+        ] {
+            let mut d = LiveDecoder::new_auto("test".into(), "ssl".into(), false).with_native_otel(true);
+            for fd in 0..incoming {
+                d.push_parsed_line(event('R', &format!("fd:{fd}"), &request, None));
+            }
+            let outbound = format!("GET /x HTTP/1.1\r\ntraceparent: 00-{tid}-{wire}-01\r\n\r\n");
+            d.push_parsed_line(event(dir, "fd:9", &outbound, Some((tid.clone(), server.clone(), 1))));
+            assert_eq!(d.drain_in_flight_on_crash("SIGABRT").len(), expected);
+            assert!(d.drain_in_flight_on_crash("SIGABRT").is_empty());
+        }
+    }
+
+    #[test]
+    fn otlp_http_filter_consumes_only_outbound_exports_and_drains_once() {
+        for path in ["/v1/traces", "/v1/logs", "/v1/metrics"] {
+            for (enabled, dir, method, media, suppressed) in [
+                (true, 'W', "POST", "application/x-protobuf", true),
+                (true, 'W', "POST", "Application/Json; charset=utf-8", true),
+                (false, 'W', "POST", "application/x-protobuf", false),
+                (true, 'R', "POST", "application/x-protobuf", false),
+                (true, 'W', "GET", "application/json", false),
+                (true, 'W', "POST", "text/plain", false),
+            ] {
+                let mut d = LiveDecoder::new_auto("test".into(), "ssl".into(), false).with_native_otel(enabled);
+                let req = format!("{method} {path} HTTP/1.1\r\nContent-Type: {media}\r\n\r\n");
+                d.push_parsed_line(event(dir, "fd:3", &req, None));
+                assert_eq!(d.drain_in_flight_on_crash("SIGABRT").is_empty(), suppressed);
+            }
+        }
+        let mut d = LiveDecoder::new_auto("test".into(), "ssl".into(), true).with_native_otel(true);
+        let mut spans = vec![];
+        for (dir, data) in [
+            ('W', "POST /v1/traces HTTP/1.1\r\nAuthorization: TEST_SECRET\r\nContent-T"),
+            ('W', "ype: application/x-protobuf\r\n\r\n"),
+            ('R', "HTTP/1.1 503 Failure\r\n\r\n"),
+            ('W', "POST /v1/traces/other HTTP/1.1\r\nContent-Type: application/json\r\n\r\n"),
+            ('R', "HTTP/1.1 201 Created\r\n\r\n"),
+        ] {
+            d.push_parsed_into(event(dir, "fd:8", data, None), &mut spans);
+        }
+        spans.extend(d.finish());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].attributes["http.response.status_code"], 201);
+        assert!(!format!("{spans:?}").contains("TEST_SECRET"));
+    }
+
+    #[test]
+    fn native_otel_crash_dedup_is_exact_and_sampling_is_respected() {
+        let tid = "de".repeat(16);
+        let sid = "af".repeat(8);
+        let req = format!(
+            "GET /items HTTP/1.1\r\ntraceparent: 00-{tid}-{sid}-01\r\nAuthorization: Bearer TEST_SECRET\r\n\r\n"
+        );
+        let run = |enabled, wire: &str, parent: String, flags| {
+            let mut d =
+                LiveDecoder::new_auto("test".into(), "ssl".into(), false).with_native_otel(enabled);
+            let line = http1::Line {
+                dir: 'W',
+                ts: 1,
+                wall_ns: 1,
+                conn: "fd:8".into(),
+                payload: wire.as_bytes().to_vec(),
+                parent_ctx: Some((tid.clone(), parent, flags)),
+            };
+            assert!(d.push_parsed_line(line).is_empty());
+            let spans = d.drain_in_flight_on_crash("SIGABRT");
+            assert!(d.drain_in_flight_on_crash("SIGABRT").is_empty());
+            assert!(!format!("{spans:?}").contains("TEST_SECRET"));
+            spans
+        };
+        assert!(run(true, &req, sid.clone(), 1).is_empty());
+        assert_eq!(run(false, &req, sid.clone(), 1).len(), 1);
+        assert!(run(true, "GET / HTTP/1.1\r\n\r\n", sid.clone(), 0).is_empty());
+        let uncovered = run(true, &req, "12".repeat(8), 1);
+        assert_eq!(uncovered.len(), 1);
+        assert_eq!(uncovered[0].span_id, sid);
+        assert_eq!(uncovered[0].parent_span_id, Some("12".repeat(8)));
+        // A truncated traceparent is not evidence that the SDK owns a request.
+        let truncated = run(true, &req[..req.find(&sid).unwrap() + 5], sid.clone(), 1);
+        assert_eq!(truncated.len(), 1);
+        assert_eq!(truncated[0].parent_span_id, Some(sid));
+    }
+
 
     #[test]
     fn loopback_mapping_expires_on_fd_reuse_and_ignores_remote_peers() {

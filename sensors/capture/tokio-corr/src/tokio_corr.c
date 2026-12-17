@@ -11,6 +11,9 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#ifdef __GLIBC__
+#include <execinfo.h>
+#endif
 #include <link.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -30,6 +33,7 @@
 struct task_ctx {
   uint8_t valid; /* 0 = empty, 1 = valid, 2 = conflict */
   uint8_t flags;
+  uint8_t native;
   char trace_id[33];
   char span_id[17];
 };
@@ -170,12 +174,15 @@ static set_ctx_fn tls_set_ctx;
 static clear_ctx_fn tls_clear_ctx;
 static get_ctx_fn tls_get_ctx;
 static emit_rt_fn tls_emit_rt;
+typedef void (*emit_owned_fn)(const char *, size_t, const char *, const char *, uint8_t);
+static emit_owned_fn tls_emit_owned;
 static pthread_once_t bridge_once = PTHREAD_ONCE_INIT;
 
 static void resolve_bridge(void) {
   tls_set_ctx = (set_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_set_context");
   tls_clear_ctx = (clear_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_clear_context");
   tls_get_ctx = (get_ctx_fn)dlsym(RTLD_DEFAULT, "rust_agent_get_context");
+  tls_emit_owned = (emit_owned_fn)dlsym(RTLD_DEFAULT, "rust_agent_emit_owned_runtime_event");
   tls_emit_rt = (emit_rt_fn)dlsym(RTLD_DEFAULT, "rust_agent_emit_runtime_event");
 }
 
@@ -185,14 +192,19 @@ static inline void emit_runtime_event(const char *buf, size_t len) {
     tls_emit_rt(buf, len);
 }
 
-static void record_lock_contention(void *mutex, uint64_t dur_ns) {
+static void record_lock_contention(void *mutex, uint64_t dur_ns, const struct task_ctx *owner) {
   __atomic_fetch_add(&metric_mutex_contentions_total, 1, __ATOMIC_RELAXED);
   if (lock_wait_threshold_ns && dur_ns >= lock_wait_threshold_ns) {
     char rec[96];
     int n = snprintf(rec, sizeof(rec), "LOCK %llu %p",
                      (unsigned long long)dur_ns, mutex);
-    if (n > 0)
-      emit_runtime_event(rec, (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(rec))
+      return;
+    pthread_once(&bridge_once, resolve_bridge);
+    if (owner->valid && tls_emit_owned)
+      tls_emit_owned(rec, (size_t)n, owner->trace_id, owner->span_id, owner->flags);
+    else
+      emit_runtime_event(rec, (size_t)n);
   }
 }
 
@@ -277,6 +289,7 @@ static void *thread_trampoline(void *raw) {
   return ret;
 }
 
+#include "native_otel.h"
 #include "waker.h"
 
 static struct frame poll_frame(word p, const void *owner_token) {
@@ -323,6 +336,21 @@ static void drop_task(word p) {
   pthread_mutex_unlock(stripe(p));
 }
 
+/* The sender and driver share the exact same live Arc. free() clears
+ * ownership before the address can be reused. No thread or wake matching. */
+static int native_owner(word ptr, struct task_ctx *out) {
+  uint32_t i = hint_idx(ptr);
+  if (!ptr || __atomic_load_n(&spawn_hints[i].key, __ATOMIC_ACQUIRE) != ptr)
+    return 0;
+  pthread_mutex_lock(&hint_stripes[i & 63]);
+  int hit = __atomic_load_n(&spawn_hints[i].key, __ATOMIC_RELAXED) == ptr &&
+            spawn_hints[i].ctx.native && spawn_hints[i].ctx.valid == 1;
+  if (hit)
+    *out = spawn_hints[i].ctx;
+  pthread_mutex_unlock(&hint_stripes[i & 63]);
+  return hit;
+}
+
 #include "http1_pool.h"
 
 /* A payload can be copied more than once. Do not consume a Tokio task
@@ -352,9 +380,16 @@ int rust_agent_buffer_owner(const void *p, char *tid, char *sid, uint8_t *flags)
   return 1;
 }
 
-/* -1: conventional TLS, 0: unresolved driver, 1: per-request context. */
+/* -1: conventional TLS, 0: unresolved driver, 1: per-request context, 2: active SDK write. */
 __attribute__((visibility("default"))) int
 rust_agent_http1_parent(char *tid, char *sid, uint8_t *flags, int consume) {
+  struct task_ctx native = {0};
+  if (tid && sid && flags && native_context(&native)) {
+    memcpy(tid, native.trace_id, 33);
+    memcpy(sid, native.span_id, 17);
+    *flags = native.flags;
+    return consume ? 2 : 1;
+  }
   if (!pool_profile || !current.task || !tid || !sid || !flags)
     return -1;
   struct task_ctx picked = current.dispatched;
@@ -460,6 +495,43 @@ static void observed_poll(word *task) {
   apply_tls_ctx(&prev_tls);
 }
 
+/* musl cannot interpose a partial allocator globally. Only redirect a
+ * unique malloc/free pair in the main executable's validated RELRO range.
+ * Both slots must be present so a reused address never keeps its owner. */
+#if !defined(__GLIBC__) || defined(TOKIO_CORR_UNIT_TEST)
+static int redirect_alloc_pair(word *start, word *end, word alloc, word release,
+                               word observer, word cleanup) {
+  word *a = NULL, *f = NULL;
+  if (!alloc || !release || alloc == release) return 0;
+  for (word *slot = start; slot < end; ++slot) {
+    if (*slot == alloc) {
+      if (a) return 0;
+      a = slot;
+    } else if (*slot == release) {
+      if (f) return 0;
+      f = slot;
+    }
+  }
+  if (!a || !f) return 0;
+  *a = observer;
+  *f = cleanup;
+  return 1;
+}
+#endif
+#if !defined(__GLIBC__) && defined(HAS_NATIVE_OTEL_TLS) && !defined(TOKIO_CORR_UNIT_TEST)
+static void *observe_native_alloc(size_t size) {
+  void *p = malloc(size);
+  struct task_ctx native;
+  if (p && size == 280 && native_context(&native))
+    record_spawn_hint((word)p, &native);
+  return p;
+}
+static void release_native_alloc(void *p) {
+  if (p) clear_spawn_hint((word)p);
+  free(p);
+}
+#endif
+
 /* Inherit active task context across tokio::spawn (posix_memalign align=128) & spawn_blocking.
  * Note: musl supports wrapping posix_memalign via RTLD_NEXT, but does NOT support partial
  * malloc/free wrapping (exporting malloc sets musl's malloc_replaced flag and makes RTLD_NEXT NULL). */
@@ -516,7 +588,13 @@ void *malloc(size_t size) {
     return NULL;
   void *p = real_malloc(size);
   if (rust_agent_forget_message && (short_messages || size >= 16)) rust_agent_forget_message(p);
-  if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
+  /* Tokio 1.54.2 / Hyper 1.13.1, 16-byte Arc header + 264-byte
+   * oneshot Inner<Result<Response<Incoming>, TrySendError<Request>>>.
+   * Size is a prefilter only. Validate the live channel at the write. */
+  struct task_ctx native;
+  if (p && pool_profile && size == 280 && native_context(&native)) {
+    record_spawn_hint((word)p, &native);
+  } else if (__builtin_expect(p && active_mask && current.ctx.valid == 1 &&
                        (size >= 16 || (short_messages && size)) && size <= 16384, 0)) {
     record_spawn_hint((word)p, &current.ctx);
   } else if (__builtin_expect(p && large_alloc_threshold_bytes &&
@@ -553,7 +631,46 @@ void free(void *p) {
 }
 #endif /* __GLIBC__ && !TOKIO_CORR_UNIT_TEST */
 
+static word condvar_pc, condvar_end, thread_park_return, channel_park_return;
+static word inline_parks[64];
+static size_t inline_park_count;
+static int is_condvar_frame(word return_pc) {
+  for (size_t i = 0; i < inline_park_count; ++i)
+    if (inline_parks[i] == return_pc)
+      return 1;
+  return (condvar_pc && return_pc > condvar_pc && return_pc <= condvar_end) ||
+         (thread_park_return && return_pc == thread_park_return) ||
+         (channel_park_return && return_pc == channel_park_return);
+}
+
 #ifndef TOKIO_CORR_UNIT_TEST
+#ifndef __GLIBC__
+#include <unwind.h>
+struct park_walk { unsigned frames; int found; };
+static _Unwind_Reason_Code park_frame(struct _Unwind_Context *ctx, void *data) {
+  struct park_walk *walk = data;
+  walk->found = is_condvar_frame(_Unwind_GetIP(ctx));
+  return walk->found || ++walk->frames >= 16 ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+#endif
+static int scheduler_park(void) {
+#ifdef __GLIBC__
+  if (condvar_pc || thread_park_return || channel_park_return || inline_park_count) {
+    void *stack[16];
+    int n = backtrace(stack, 16);
+    for (int i = 0; i < n; ++i)
+      if (is_condvar_frame((word)stack[i]))
+        return 1;
+  }
+#else
+  if (condvar_pc || thread_park_return || channel_park_return || inline_park_count) {
+    struct park_walk walk = {0};
+    _Unwind_Backtrace(park_frame, &walk);
+    return walk.found;
+  }
+#endif
+  return 0;
+}
 
 typedef int (*pthread_create_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 typedef int (*pthread_mutex_lock_fn)(pthread_mutex_t *);
@@ -635,11 +752,15 @@ long syscall(long number, ...) {
     in_lock_hook = 0;
     return rc;
   }
+  struct task_ctx owner = {0};
+  native_context(&owner);
   uint64_t t0 = tc_now_mono_ns();
   long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
   uint64_t dur = tc_now_mono_ns() - t0;
-  if (dur >= lock_wait_threshold_ns)
-    record_lock_contention((void *)(uintptr_t)a1, dur);
+  int saved_errno = errno;
+  if (dur >= lock_wait_threshold_ns && !scheduler_park())
+    record_lock_contention((void *)(uintptr_t)a1, dur, &owner);
+  errno = saved_errno;
   in_lock_hook = 0;
   return rc;
 }
@@ -667,11 +788,13 @@ int pthread_mutex_lock(pthread_mutex_t *mutex) {
     return 0;
   }
   /* Slow path: contended mutex — measure wait time and emit LOCK anomaly if above threshold. */
+  struct task_ctx owner = {0};
+  native_context(&owner);
   uint64_t t0 = tc_now_mono_ns();
   int rc = real_pthread_mutex_lock(mutex);
   uint64_t dur = tc_now_mono_ns() - t0;
   if (rc == 0)
-    record_lock_contention((void *)mutex, dur);
+    record_lock_contention((void *)mutex, dur, &owner);
   in_lock_hook = 0;
   return rc;
 }
@@ -828,6 +951,13 @@ rust_agent_rayon_exit_job(void) {
 __attribute__((visibility("default"))) int
 rust_agent_resolve_outgoing_context(char *trace_id_out, char *span_id_out,
                                     uint8_t *flags_out) {
+  struct task_ctx ctx = {0};
+  if (native_context(&ctx)) {
+    if (trace_id_out) memcpy(trace_id_out, ctx.trace_id, 33);
+    if (span_id_out) memcpy(span_id_out, ctx.span_id, 17);
+    if (flags_out) *flags_out = ctx.flags;
+    return 1;
+  }
   /* Metadata writes (e.g. PEER) must not consume a pool dispatch. */
   if (!active_mask || current.driver)
     return 0;
@@ -933,6 +1063,9 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   int by_name=strict || (symbols && strstr(symbols,"bt_poll0="));
   const char *mode=getenv("RUST_AGENT_BROKER_PORTABLE");
   int portable=mode && !strcmp(mode,"1");
+#ifdef HAS_NATIVE_OTEL_TLS
+  discover_native_tls(info, symbols);
+#endif
   struct unwind_table table=unwind_table_for(info);
   int has_tokio = 0;
   unsigned profile_bits = 0;
@@ -952,6 +1085,37 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     if (ph->p_type == PT_GNU_RELRO) {
       start = base;
       end = base + ph->p_memsz;
+    }
+  }
+  for (const char *p = symbols; p && (p = strstr(p, "inline_park")); ) {
+    p += strlen("inline_park");
+    while (*p >= '0' && *p <= '9')
+      ++p;
+    if (*p != '=')
+      continue;
+    word offset = strtoull(++p, NULL, 16);
+    if (offset > lo - info->dlpi_addr && offset < hi - info->dlpi_addr &&
+        inline_park_count < sizeof inline_parks / sizeof inline_parks[0])
+      inline_parks[inline_park_count++] = info->dlpi_addr + offset;
+  }
+  const char *park_keys[] = {"thread_park_return=", "channel_park_return="};
+  word *park_sites[] = {&thread_park_return, &channel_park_return};
+  for (size_t j = 0; symbols && j < sizeof park_keys / sizeof park_keys[0]; j++) {
+    const char *park = strstr(symbols, park_keys[j]);
+    if (!park)
+      continue;
+    word ret = info->dlpi_addr + strtoull(park + strlen(park_keys[j]), NULL, 16);
+    if (ret > lo && ret < hi)
+      *park_sites[j] = ret;
+  }
+  const char *begin = symbols ? strstr(symbols, "condvar_pc=") : NULL;
+  const char *limit = symbols ? strstr(symbols, "condvar_end=") : NULL;
+  if (begin && limit) {
+    word pc = info->dlpi_addr + strtoull(begin + strlen("condvar_pc="), NULL, 16);
+    word stop = info->dlpi_addr + strtoull(limit + strlen("condvar_end="), NULL, 16);
+    if (pc >= lo && pc < stop && stop <= hi) {
+      condvar_pc = pc;
+      condvar_end = stop;
     }
   }
   if (!has_tokio || !start || !lo || start % sizeof(word))
@@ -1023,6 +1187,11 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   relro_start = relro_lo;
   relro_end = relro_hi;
   pool_profile = profile_bits == 15 || profile_bits == 240;
+#if !defined(__GLIBC__) && defined(HAS_NATIVE_OTEL_TLS) && !defined(TOKIO_CORR_UNIT_TEST)
+  if (otel_tls && pool_profile)
+    redirect_alloc_pair((word *)relro_lo, (word *)end, (word)malloc, (word)free,
+                        (word)observe_native_alloc, (word)release_native_alloc);
+#endif
   text_lo = lo;
   text_hi = hi;
   active_mask = 1;

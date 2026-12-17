@@ -39,9 +39,9 @@ static void *worker_fn(void *p)
     atomic_store(&lane->tail, TLS_RING_BYTES - 7);
     atomic_store(&lane->head, TLS_RING_BYTES - 7);
     pthread_barrier_wait(&both_claimed);
-    assert(tls_enqueue_binary(a->ts1 == 1000 ? 'B' : 'R', a->ts1, (const void *)0x100000004ULL,
+    assert(tls_enqueue_owned(NULL, a->ts1 == 1000 ? 'B' : 'R', a->ts1, (const void *)0x100000004ULL,
                               (const uint8_t *)a->msg1, strlen(a->msg1), 1, tid, sid, 1) == 1);
-    assert(tls_enqueue_binary('W', a->ts2, (const void *)0x100000004ULL,
+    assert(tls_enqueue_owned(NULL, 'W', a->ts2, (const void *)0x100000004ULL,
                               (const uint8_t *)a->msg2, strlen(a->msg2), 0, NULL, NULL, 0) == 1);
     return NULL;
 }
@@ -76,7 +76,7 @@ static void test_short_bursts(struct tls_lane *lane)
         unsigned start = atomic_load(&lane->tail);
         for (unsigned i = 0; i < 4096; i++) {
             memset(bytes, i, sizeof(bytes));
-            assert(tls_enqueue_binary('R', i, NULL, bytes, 1 + i % sizeof(bytes),
+            assert(tls_enqueue_owned(NULL, 'R', i, NULL, bytes, 1 + i % sizeof(bytes),
                                       0, NULL, NULL, 0));
         }
         assert(!atomic_load(&tls_ring_dropped));
@@ -167,6 +167,12 @@ static void test_h2_retry(void)
 
 int main(void)
 {
+    const uint8_t headers[] = "POST /v1/traces HTTP/1.1\r\nContent-Type: application/x-protobuf\r\n\r\n";
+    for (size_t split=1; split < sizeof headers-1; ++split) {
+        unsigned state = header_fragment(0, headers, split);
+        assert(state && !header_fragment(state, headers+split, sizeof headers-1-split));
+    }
+    assert(!header_fragment(4, headers, 1));
     test_h2_retry();
     test_cql_rows();
     test_split_status();
@@ -191,7 +197,14 @@ int main(void)
     const char *tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const char *sid = "1111111111111111";
     for (unsigned i = 0; i < 256; i++)
-        assert(tls_enqueue_binary('W', i, NULL, payload, sizeof(payload), 1, tid, sid, 1));
+        assert(tls_enqueue_owned(i == 1 ? "2222222222222222" : NULL,
+                                 i > 1 ? 'W' : 'N', i, NULL, payload, sizeof(payload), 1, tid, sid, 1));
+    const uint8_t *owned = lane->items + TLS_FRAME_MAX;
+    assert(owned[4] == 'W' && owned[7] == 3);
+    assert(!memcmp(owned + 64, sid, 16));
+    assert(!memcmp(owned + 80, payload, CAP - 16));
+    assert(!memcmp(owned + TLS_FRAME_MAX - 16, "2222222222222222", 16));
+    assert(lane->items[4] == 'W' && lane->items[7] == 2);
     assert(atomic_load(&lane->head) == TLS_RING_BYTES - 1);
     assert(atomic_load(&tls_ring_dropped) == 0);
     uint16_t captured;
@@ -200,12 +213,12 @@ int main(void)
     memcpy(&original, lane->items + 24, 4);
     assert(captured == CAP && original == CAP + 1);
     assert(!memcmp(lane->items + 80, payload, CAP));
-    assert(tls_enqueue_binary('R', 1, NULL, (const uint8_t *)"x", 1, 0, NULL, NULL, 0) == 1);
+    assert(tls_enqueue_owned(NULL, 'R', 1, NULL, (const uint8_t *)"x", 1, 0, NULL, NULL, 0) == 1);
     assert(atomic_load(&tls_ring_dropped) == 1);
     assert(atomic_load(&lane->head) == TLS_RING_BYTES - 1);
     /* Release one frame. A wrapped write must leave frame 2 intact. */
     atomic_store(&lane->tail, TLS_FRAME_MAX);
-    assert(tls_enqueue_binary('W', 257, NULL, payload, CAP, 1, tid, sid, 1));
+    assert(tls_enqueue_owned(NULL, 'W', 257, NULL, payload, CAP, 1, tid, sid, 1));
     assert(atomic_load(&lane->head) == TLS_FRAME_MAX - 1);
     assert(tls_frame_ts(0, TLS_FRAME_MAX) == 1);
     assert(tls_frame_ts(0, TLS_RING_BYTES - 1) == 257);

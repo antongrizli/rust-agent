@@ -1494,6 +1494,7 @@ pub fn scenario_crash_draining(base_wall_ns: u128, service: &str) -> SensorScena
 pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<SensorScenario> {
     vec![
         scenario_http1(base_wall_ns, service),
+        scenario_native_otel(base_wall_ns, service),
         scenario_http1_pool(base_wall_ns, service),
         scenario_http2_grpc(base_wall_ns, service),
         scenario_tonic_loopback(base_wall_ns, service),
@@ -2146,5 +2147,196 @@ fn multiplexed(base: u128, service: &str, encrypted: bool) -> SensorScenario {
         allowed_roots: vec!["SERVER"],
         spans,
         expected_trees,
+    }
+}
+
+/// Supply the SDK records separately, as they arrive from the native exporter.
+/// Two identical paths: one covered by a native client, one uncovered.
+pub fn scenario_native_otel(base: u128, service: &str) -> SensorScenario {
+    let mut dec =
+        LiveDecoder::new_auto(service.into(), "test".into(), false).with_native_otel(true);
+    let tid = "ab".repeat(16);
+    let root = "11".repeat(8);
+    let reconcile = "22".repeat(8);
+    let sdk = "33".repeat(8);
+    let mut spans = vec![];
+    // Actix attaches its SERVER span and awc injects a distinct CLIENT ID.
+    // The local SDK context survives the split write only on its first piece.
+    let server = "55".repeat(8);
+    let client = "66".repeat(8);
+    let sibling = "77".repeat(8);
+    let binding = "88".repeat(8);
+    // Two live inbound requests share both W3C IDs. Only one sends an
+    // SDK-covered client request. Its sibling must remain visible.
+    let inbound = format!("POST /get-quote HTTP/1.1\r\ntraceparent: 00-{tid}-{root}-01\r\n\r\n");
+    dec.push_parsed_into(line('R', 0, base, "fd:82", inbound.clone().into_bytes(),
+        Some((tid.clone(), sibling.clone(), 1))), &mut spans);
+    for (ts, dir, fd, data, owner) in [
+        (1, 'R', "fd:80", inbound, Some((tid.clone(), binding.clone(), 1))),
+        (2, 'P', "fd:81", format!("POST /getquote HTTP/1.1\r\ntracepar{binding}"), Some((tid.clone(), server.clone(), 1))),
+        (3, 'W', "fd:81", format!("ent: 00-{tid}-{client}-01\r\n\r\n"), None),
+        (4, 'R', "fd:81", "HTTP/1.1 200 OK\r\n\r\n".into(), None),
+        (5, 'W', "fd:80", "HTTP/1.1 500 Error\r\n\r\n".into(), None),
+        (6, 'W', "fd:81", "POST /v1/logs HTTP/1.1\r\nContent-Type: application/x-protobuf\r\n\r\n".into(), None),
+        (7, 'R', "fd:81", "HTTP/1.1 404 Not Found\r\n\r\n".into(), None),
+    ] {
+        dec.push_parsed_into(line(dir, ts, base, fd, data.into_bytes(), owner), &mut spans);
+    }
+    assert!(spans.is_empty());
+
+    for (ts, parent, header) in [
+        (
+            10,
+            sdk.clone(),
+            format!("traceparent: 00-{tid}-{sdk}-01\r\n"),
+        ),
+        (30, reconcile.clone(), String::new()),
+    ] {
+        let request = format!(
+            "PATCH /documents HTTP/1.1\r\n{header}Authorization: Bearer TEST_SECRET\r\n\r\n"
+        );
+        dec.push_parsed_into(
+            line(
+                'W',
+                ts,
+                base,
+                "fd:5",
+                request.into_bytes(),
+                Some((tid.clone(), parent, 1)),
+            ),
+            &mut spans,
+        );
+        dec.push_parsed_into(
+            line(
+                'R',
+                ts + 1,
+                base,
+                "fd:5",
+                b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
+                None,
+            ),
+            &mut spans,
+        );
+    }
+    let mut headers = vec![0x83];
+    hpack_lit(
+        &mut headers,
+        ":path",
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+    );
+    hpack_lit(&mut headers, "content-type", "application/grpc");
+    let mut req = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    req.extend(h2_frame(1, 5, 1, &headers));
+    let mut resp = vec![0x88];
+    hpack_lit(&mut resp, "grpc-status", "0");
+    dec.push_parsed_into(line('W', 50, base, "fd:6", req, None), &mut spans);
+    dec.push_parsed_into(
+        line('R', 51, base, "fd:6", h2_frame(1, 5, 1, &resp), None),
+        &mut spans,
+    );
+    dec.push_parsed_into(
+        line('W', 15_000_052, base, "0x2", b"LOCK 15000000 0x9".to_vec(),
+             Some((tid.clone(), reconcile.clone(), 1))),
+        &mut spans,
+    );
+    // A real wait inside a nested SDK span must retain that exact owner.
+    dec.push_parsed_into(
+        line('W', 15_900_000, base, "0x3", b"LOCK 12000000 0xa".to_vec(),
+             Some((tid.clone(), sdk.clone(), 1))),
+        &mut spans,
+    );
+    // The pooled connection can carry another uninstrumented write after
+    // returning from an SDK client span. It belongs to reconcile again.
+    dec.push_parsed_into(
+        line('W', 15_910_000, base, "fd:5",
+             b"POST /events HTTP/1.1\r\nAuthorization: Bearer TEST_".to_vec(),
+             Some((tid.clone(), reconcile.clone(), 1))),
+        &mut spans,
+    );
+    dec.push_parsed_into(
+        // A later poll can finish the frame without another TLS sample.
+        line('W', 15_915_000, base, "fd:5",
+             b"SECRET\r\nContent-Length: 0\r\n\r\n".to_vec(), None),
+        &mut spans,
+    );
+    dec.push_parsed_into(
+        line('R', 15_920_000, base, "fd:5",
+             b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec(), None),
+        &mut spans,
+    );
+    // A later poll can reuse the same connection under a different native
+    // owner. Neither TLS address nor connection identity is a span ID.
+    let next = "44".repeat(8);
+    dec.push_parsed_into(
+        line('W', 15_930_000, base, "fd:5",
+             b"PATCH /documents/next HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec(),
+             Some((tid.clone(), next.clone(), 1))),
+        &mut spans,
+    );
+    dec.push_parsed_into(
+        line('R', 15_940_000, base, "fd:5", b"HTTP/1.1 409 Con".to_vec(), None),
+        &mut spans,
+    );
+    dec.push_parsed_into(
+        line('R', 15_945_000, base, "fd:5",
+             b"flict\r\nContent-Length: 0\r\n\r\n".to_vec(), None),
+        &mut spans,
+    );
+    dec.push_parsed_into(line('W', 15_950_000, base, "fd:82",
+        b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), None), &mut spans);
+    spans.extend(dec.finish());
+    assert_eq!(spans.len(), 6);
+    assert_eq!(spans[5].span_id, sibling);
+    assert_eq!(spans[5].parent_span_id.as_ref(), Some(&root));
+    assert_eq!(spans[4].parent_span_id.as_ref(), Some(&next));
+    assert_eq!(spans[3].parent_span_id.as_ref(), Some(&reconcile));
+    assert_eq!(spans[2].parent_span_id.as_ref(), Some(&sdk));
+    assert_eq!(spans[1].parent_span_id.as_ref(), Some(&reconcile));
+    assert_eq!(spans[0].trace_id, tid);
+    assert_eq!(spans[0].parent_span_id.as_ref(), Some(&reconcile));
+    assert_eq!(spans[0].attributes["http.response.status_code"], 403);
+    for (id, kind, name, parent) in [
+        (root.clone(), "SERVER", "controller", None),
+        (server.clone(), "SERVER", "native shipping", Some(root.clone())),
+        (client, "CLIENT", "native quote", Some(server)),
+        (next, "INTERNAL", "next reconcile", Some(root.clone())),
+        (reconcile.clone(), "INTERNAL", "reconcile", Some(root)),
+        (sdk, "CLIENT", "native PATCH", Some(reconcile)),
+    ] {
+        spans.push(SpanRecord {
+            service_name: service.into(),
+            trace_id: tid.clone(),
+            span_id: id,
+            parent_span_id: parent,
+            trace_flags: 1,
+            kind: kind.into(),
+            name: name.into(),
+            start_unix_ns: base as u64,
+            duration_ns: 16_000_000,
+            status: "UNSET".into(),
+            outcome: None,
+            attributes: Default::default(),
+        });
+    }
+    SensorScenario {
+        name: "native_otel",
+        spans,
+        allowed_roots: vec!["SERVER"],
+        expected_trees: vec![node(
+            "SERVER",
+            "controller",
+            vec![node("SERVER", "POST", vec![]),
+                 node("SERVER", "native shipping", vec![node("CLIENT", "native quote", vec![])]),
+                 node("INTERNAL", "next reconcile", vec![node("CLIENT", "PATCH", vec![])]), node(
+                "INTERNAL",
+                "reconcile",
+                vec![
+                    node("INTERNAL", "lock.contention", vec![]),
+                    node("CLIENT", "native PATCH", vec![node("INTERNAL", "lock.contention", vec![])]),
+                    node("CLIENT", "PATCH", vec![]),
+                    node("CLIENT", "POST", vec![]),
+                ],
+            )],
+        )],
     }
 }
