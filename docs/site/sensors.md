@@ -2,11 +2,11 @@
 
 ## Environment-only setup
 
-With runner 0.1.1 or later, pass a quoted list to the application container.
+With runner 0.1.2 or later, pass a quoted list to the application container.
 See [Docker and Kubernetes examples](deployment.md#run-without-a-configuration-file).
 
 ```sh
-export RUST_AGENT_SENSORS='enable:http,grpc;disable:mqtt,dns'
+export RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'
 export OTEL_SERVICE_NAME=orders
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
 /opt/rust-agent/rust-agent-run -- /app/orders --port 8080
@@ -18,6 +18,55 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
 - Precedence from lowest to highest is defaults, JSON, `RUST_AGENT_SENSORS`, individual variables such as `RUST_AGENT_DNS=true`, then CLI options.
 - Use the switch names below. Enabling or disabling `tokio_corr` sets it to on or off. Use `RUST_AGENT_TOKIO_CORR=auto` for automatic selection.
 - An unknown sensor, empty list item or invalid action stops startup. The error identifies the clause and, for invalid names, the item number. Count from one.
+
+## Select a direction
+
+Use these names in `RUST_AGENT_SENSORS`, as JSON booleans under `sensors`,
+or as individual variables such as `RUST_AGENT_GRPC_SERVER=false`.
+
+| Technology | Outbound | Inbound |
+| --- | --- | --- |
+| HTTP | `http_client` | `http_server` |
+| HTTP/1 | `http1_client` | `http1_server` |
+| HTTP/2 | `http2_client` | `http2_server` |
+| HTTP/3 | `http3_client` | `http3_server` |
+| gRPC | `grpc_client` | `grpc_server` |
+| Kafka | `kafka_producer` | `kafka_consumer` |
+| NATS | `nats_producer` | `nats_consumer` |
+| RabbitMQ | `rabbitmq_producer` | `rabbitmq_consumer` |
+| MQTT | `mqtt_producer` | `mqtt_consumer` |
+| WebSocket | `websocket_send` | `websocket_receive` |
+| Amazon SQS | `aws_sqs_producer` | `aws_sqs_consumer` |
+| Google Pub/Sub | `gcp_pubsub_producer` | `gcp_pubsub_consumer` |
+
+For example, `disable:kafka;enable:kafka_consumer` keeps Kafka receives.
+The group names `grpc`, `kafka`, `nats`, `rabbitmq`, `mqtt` and `websocket`
+set both roles. In JSON and individual environment variables, specific roles
+take precedence over the group at the same configuration level.
+
+HTTP version switches narrow the corresponding HTTP direction when the
+wire version is known. Keep `quic` enabled for HTTP/3. gRPC has its own
+switches even though it runs over HTTP/2. The CLI `--role` restricts both
+HTTP and gRPC. Keep the default auto role to mix directions.
+
+### Client technologies
+
+Database, cache and DNS sensors observe the application as a client. Use the
+existing names below. In the grouped variable, `postgres_client` and
+`redis_client` are also accepted, as are the other data store names and
+`dns` with the `_client` suffix. Libraries sharing a wire protocol share a
+switch, for example SQLx and Diesel using PostgreSQL.
+
+For decoded HTTP or gRPC operations, narrow exported spans by technology.
+Keep the underlying client direction enabled for these operations.
+
+- Data services and APIs — `clickhouse`, `elasticsearch`, `opensearch`, `qdrant`, `graphql`
+- Cloud — `aws`, `gcp`, `azure`, `aws_sns_producer`, `servicebus`
+- AI providers — `openai`, `azure_openai`, `anthropic`, `gemini`, `ollama`
+
+Role and technology filters apply to classified spans. Shared capture and
+trace propagation can continue while one role is disabled. A retained child
+can reference a suppressed parent. Keep both roles enabled for complete traces.
 
 ## Optional JSON file
 

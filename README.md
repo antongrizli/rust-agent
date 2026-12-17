@@ -9,7 +9,7 @@ rust-agent traces Rust applications without source changes, elevated privileges,
 
 **HTTP/3 support with AES-128-GCM on Linux ARM64 is partial.** When monitoring traffic passively through `LD_PRELOAD`, the agent can correlate CLIENT and SERVER requests via `traceparent` yet miss a short response. In that case, the HTTP status and duration are unknown. See [passive monitoring limitations and their effect on metrics](docs/http3-zero-code.md#passive-monitoring-limitations).
 
-Set `RUST_AGENT_SENSORS='enable:http,grpc;disable:mqtt,dns'` for [file-free Docker and Kubernetes deployments](deploy/injection.md#run-without-a-configuration-file). The [complete configuration example](deploy/rust-agent.example.json) and [sensor settings](core/agent-runner/README.md#sensor-settings) cover native OpenTelemetry context and anomaly detectors.
+Set `RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'` for [file-free Docker and Kubernetes deployments](deploy/injection.md#run-without-a-configuration-file). The [complete configuration example](deploy/rust-agent.example.json) and [sensor settings](core/agent-runner/README.md#sensor-settings) cover native OpenTelemetry context and anomaly detectors.
 
 ## Where to find the code
 

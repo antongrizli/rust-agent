@@ -3,7 +3,7 @@ spec:
     spec:
       initContainers:
         - name: install-rust-agent
-          image: ghcr.io/antongrizli/rust-agent:0.1.1
+          image: ghcr.io/antongrizli/rust-agent:0.1.2
           command: ["/bin/sh", "-ec"]
           args:
             - |
@@ -21,7 +21,7 @@ spec:
             - name: OTEL_SERVICE_NAME
               value: orders
             - name: RUST_AGENT_SENSORS
-              value: "enable:http,grpc;disable:mqtt,dns"
+              value: "enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://otel-collector:4318"
           volumeMounts:

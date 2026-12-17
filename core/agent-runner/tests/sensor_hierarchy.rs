@@ -443,3 +443,59 @@ fn native_context_preserves_uncovered_requests_and_suppresses_exact_duplicates()
 fn env_sensors_preserve_http_hierarchy_without_dns() {
     assert_scenario(fixtures::scenario_env_sensors());
 }
+
+#[test]
+fn mqtt_directions_preserve_http_and_tds_hierarchy() {
+    assert_scenario(fixtures::scenario_mqtt_role(BASE_WALL_NS, true));
+    assert_scenario(fixtures::scenario_mqtt_role(BASE_WALL_NS, false));
+}
+
+#[test]
+fn grpc_directions_work_independently_of_http() {
+    use agent_runner::{config::AgentConfig, stream::LiveDecoder};
+    let (_, inputs) = fixtures::record_inputs(fixtures::scenario_http2_grpc);
+    for (role, expected) in [("grpc_server", "SERVER"), ("grpc_client", "CLIENT")] {
+        let mut cfg = AgentConfig::default();
+        cfg.apply_env(|key| {
+            (key == "RUST_AGENT_SENSORS").then(|| format!("disable:http,grpc;enable:{role}"))
+        }).unwrap();
+        let sensors = cfg.sensors;
+        let mut decoder = LiveDecoder::new_auto("test".into(), "preload_plain".into(), false)
+            .with_sensors(sensors.http_server, sensors.http_client, true)
+            .with_grpc(sensors.roles.enabled("grpc_server"), sensors.roles.enabled("grpc_client"));
+        let mut spans = Vec::new();
+        for input in inputs.clone() {
+            decoder.push_parsed_into(input, &mut spans);
+        }
+        spans.extend(decoder.finish());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, expected);
+        assert!(sensors.allows_span(&spans[0]));
+    }
+}
+
+#[test]
+fn technology_switches_match_classified_spans() {
+    use agent_runner::config::AgentConfig;
+    let mut cfg = AgentConfig::default();
+    cfg.apply_env(|key| (key == "RUST_AGENT_SENSORS").then(||
+        "disable:openai,aws,gcp_pubsub_producer,websocket_receive,kafka_producer,http1_client;enable:http_client".into()
+    )).unwrap();
+    let web = fixtures::scenario_dns_ws_semantic(BASE_WALL_NS, "roles");
+    let retained = |name: &str| {
+        let span = web.spans.iter().find(|span| span.name == name).unwrap();
+        cfg.sensors.allows_span(span)
+    };
+    assert!(retained("POST"));
+    assert!(!retained("graphql mutation CreateOrder"));
+    assert!(retained("ws send /ws/stream"));
+    assert!(!retained("ws receive /ws/stream"));
+    cfg.apply_env(|key| (key == "RUST_AGENT_SENSORS").then(|| "enable:http1_client".into())).unwrap();
+    for span in &web.spans {
+        assert_eq!(cfg.sensors.allows_span(span),
+            !matches!(span.name.as_str(), "chat gpt-4o" | "S3.PutObject" | "PubSub.publish" | "ws receive /ws/stream"));
+    }
+    let crash = fixtures::scenario_crash_draining(BASE_WALL_NS, "roles");
+    let publish = crash.spans.iter().find(|span| span.kind == "PRODUCER").unwrap();
+    assert!(!cfg.sensors.allows_span(publish));
+}

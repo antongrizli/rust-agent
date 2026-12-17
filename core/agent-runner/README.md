@@ -31,7 +31,7 @@ After building the release bundle, run `sh scripts/test-http1-pool.sh`. The test
 
 ## Sensor settings
 
-Use `RUST_AGENT_SENSORS='enable:http,grpc;disable:mqtt,dns'` without a config file. The `http` alias controls both client and server. Later clauses override earlier ones, and individual environment variables override the list. See the [sensor reference](../../docs/site/sensors.md).
+Use `RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'` without a config file. The `http` alias controls both client and server. Later clauses override earlier ones, and individual environment variables override the list. See the [sensor reference](../../docs/site/sensors.md).
 
 For optional JSON configuration, use the `sensors` section of `rust-agent.json`. Copy the [complete template](../../deploy/rust-agent.example.json) and set values for your application. For backward compatibility, the runner uses default values for omitted fields. Command-line arguments take precedence over environment variables, and environment variables override the file.
 

@@ -97,6 +97,8 @@ pub struct LiveDecoder {
     fifo_h1: bool,
     http_server: bool,
     http_client: bool,
+    grpc_server: bool,
+    grpc_client: bool,
     native_otel: bool,
     dns_enabled: bool,
     memcached_enabled: bool,
@@ -174,6 +176,8 @@ impl LiveDecoder {
             fifo_h1,
             http_server: true,
             http_client: true,
+            grpc_server: true,
+            grpc_client: true,
             native_otel: false,
             dns_enabled: true,
             memcached_enabled: true,
@@ -246,7 +250,15 @@ impl LiveDecoder {
     pub fn with_sensors(mut self, http_server: bool, http_client: bool, traceparent_extract: bool) -> Self {
         self.http_server = http_server;
         self.http_client = http_client;
+        self.grpc_server = http_server;
+        self.grpc_client = http_client;
         self.traceparent_extract = traceparent_extract;
+        self
+    }
+
+    pub fn with_grpc(mut self, server: bool, client: bool) -> Self {
+        self.grpc_server = server;
+        self.grpc_client = client;
         self
     }
 
@@ -769,7 +781,13 @@ impl LiveDecoder {
             }
             if let (Some(method), Some(path)) = (method, path) {
                 let is_server = l.dir == 'R';
-                if (is_server && self.http_server) || (!is_server && self.http_client) {
+                let enabled = match (is_grpc, is_server) {
+                    (true, true) => self.grpc_server,
+                    (true, false) => self.grpc_client,
+                    (false, true) => self.http_server,
+                    (false, false) => self.http_client,
+                };
+                if enabled {
                     if self.h2_pending.len() >= MAX_PENDING {
                         self.h2_pending.clear();
                     }
@@ -946,6 +964,8 @@ impl LiveDecoder {
         let start_out = out.len();
         if self.http_server || self.http_client {
             self.process_h1(&line, out, sdk_write, request_owner);
+        }
+        if self.http_server || self.http_client || self.grpc_server || self.grpc_client {
             self.process_h2(&line, out, &mut bound);
         }
         if self.postgres_enabled

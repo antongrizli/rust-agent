@@ -190,13 +190,26 @@ fn now_ns() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
 }
 
-fn build_batcher(cfg: &AgentConfig) -> Result<BatchProcessor, String> {
+struct SensorBatcher {
+    processor: BatchProcessor,
+    sensors: config::SensorsConfig,
+}
+
+impl SensorBatcher {
+    fn enqueue(&self, span: SpanRecord) {
+        if self.sensors.allows_span(&span) {
+            self.processor.enqueue(span);
+        }
+    }
+}
+
+fn build_batcher(cfg: &AgentConfig) -> Result<SensorBatcher, String> {
     let batch = BatchConfig {
         max_batch_size: cfg.resolved_batch_size(),
         flush_interval: Duration::from_millis(cfg.flush_ms),
         max_queue_size: cfg.max_queue_size,
     };
-    match cfg.exporter {
+    let processor = match cfg.exporter {
         ExporterKind::Jsonl => JsonlExporter::open(&cfg.jsonl_path)
             .map(|e| BatchProcessor::start(Box::new(e), batch))
             .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
@@ -212,7 +225,8 @@ fn build_batcher(cfg: &AgentConfig) -> Result<BatchProcessor, String> {
         ExporterKind::OneAgent => JsonOneAgentSink::open(&cfg.jsonl_path)
             .map(|s| BatchProcessor::start(Box::new(OneAgentExporter::new(s)), batch))
             .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
-    }
+    }?;
+    Ok(SensorBatcher { processor, sensors: cfg.sensors.clone() })
 }
 
 fn build_metrics_exporter(cfg: &AgentConfig) -> Option<OtlpMetricsExporter> {
@@ -274,7 +288,7 @@ fn probe_secure(o: &Opts, dir: &Path) -> Result<(), String> {
     for span in spans {
         batch.enqueue(span);
     }
-    let stats = batch.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms));
+    let stats = batch.processor.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms));
     let meta = json!({
         "agent_runner": true, "service": service, "role": "client",
         "strategies": ["quinn_active_probe"], "spans_exported": stats.exported,
@@ -314,6 +328,8 @@ fn main() -> ExitCode {
     let _ = &o.config_path;
     let svc_name = o.cfg.resolved_service_name();
     let sensors = &o.cfg.sensors;
+    let grpc_server = sensors.grpc && sensors.roles.enabled("grpc_server") && !matches!(o.role, Role::Client);
+    let grpc_client = sensors.grpc && sensors.roles.enabled("grpc_client") && !matches!(o.role, Role::Server);
     let h3_wait = sensors.http3_fallback_wait_ms;
     let (dns, memcached, panic_sensor) = (sensors.dns, sensors.memcached, sensors.rust_panic);
     let bin_dir = env::var_os("RUST_AGENT_BIN_DIR").map(PathBuf::from)
@@ -524,7 +540,7 @@ fn main() -> ExitCode {
                     is_rustls,
                 )
                 .with_native_otel(native_otel)
-                .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp)
+                .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp).with_grpc(grpc_server, grpc_client)
                 .with_postgres(s_pg)
                 .with_redis(s_rd)
                 .with_mysql(s_my)
@@ -673,7 +689,7 @@ fn main() -> ExitCode {
                                 is_rustls,
                             )
                             .with_native_otel(static_native)
-                            .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp)
+                            .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp).with_grpc(grpc_server, grpc_client)
                             .with_postgres(s_pg).with_redis(s_rd).with_mysql(s_my)
                             .with_nats(s_na).with_kafka(s_kf).with_rabbitmq(s_rmq)
                             .with_mongodb(s_mongo).with_mqtt(s_mqtt).with_tds(s_tds).with_cql(s_cql).with_websocket(s_ws)
@@ -864,8 +880,8 @@ fn main() -> ExitCode {
     if let Some(r) = tower_reader { let _ = r.join(); }
 
     let stats = match Arc::try_unwrap(batcher) {
-        Ok(b) => b.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms)),
-        Err(arc) => arc.stats(),
+        Ok(b) => b.processor.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms)),
+        Err(arc) => arc.processor.stats(),
     };
     let total = if o.cfg.exporter == ExporterKind::Jsonl || o.cfg.exporter == ExporterKind::OneAgent {
         fs::read_to_string(&o.cfg.jsonl_path).map_or(0, |s| s.lines().count())
@@ -874,7 +890,7 @@ fn main() -> ExitCode {
     };
     let mut limitations = vec!["in_process_server_to_client_async_correlation"];
     if strategies.is_empty() { limitations.push("no_sensor_available"); }
-    let meta = json!({
+    let mut meta = json!({
         "agent_runner": true, "binary": target, "service": svc_name,
         "config_source": o.cfg.config_source,
         "role": o.role.as_str(),
@@ -910,6 +926,11 @@ fn main() -> ExitCode {
             "dropped": stats.dropped, "batches": stats.batches, "errors": stats.errors},
         "notes": notes, "limitations": limitations, "exit_code": code
     });
+    for (name, enabled) in sensors.roles.settings() {
+        meta["sensors"][name] = json!(enabled);
+    }
+    meta["sensors"]["grpc_server"] = json!(grpc_server);
+    meta["sensors"]["grpc_client"] = json!(grpc_client);
     match &o.meta_out {
         Some(p) => { let _ = fs::write(p, format!("{meta}\n")); }
         None => eprintln!("{meta}"),

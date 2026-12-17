@@ -1,13 +1,13 @@
 # Inject the Rust agent into Docker and Kubernetes
 
-Use `ghcr.io/antongrizli/rust-agent:0.1.1` for Linux AMD64 or ARM64.
+Use `ghcr.io/antongrizli/rust-agent:0.1.2` for Linux AMD64 or ARM64.
 The image supplies a launcher and matching sensors for glibc, musl and static binaries.
 Wrap each Rust process at startup. Pass its original executable and arguments after
 `--`. The examples assume the original command is `/app/orders --port 8080`.
 Use the actual binary path inside the application container. Preserve any required
 startup script by wrapping the final application invocation in that script.
 
-Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.1`.
+Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.2`.
 If the package requires authentication, use a GitHub account with package read
 access and a classic token with `read:packages`. Pass the token through stdin.
 
@@ -22,9 +22,10 @@ pull secrets.
 
 ## Run without a configuration file
 
-Starting with 0.1.1, set `RUST_AGENT_SENSORS` on the application container.
-The example enables HTTP client and server tracing and gRPC, disables MQTT
-and DNS, and leaves other switches at their defaults. Set the collector URL
+Starting with 0.1.2, set `RUST_AGENT_SENSORS` on the application container.
+The example traces incoming HTTP, outgoing gRPC and Kafka publishes. It disables
+outgoing HTTP, incoming gRPC, Kafka receives, MQTT and DNS. Other sensors keep
+their defaults. Set the collector URL
 to a reachable OTLP/HTTP receiver. Quote the value so the shell preserves
 the semicolon.
 
@@ -34,15 +35,15 @@ Extract the bundle into a fresh directory, then wrap the original command.
 Replace `orders:1.0`, its executable and the network name for your service.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.1)
-mkdir -p agent-0.1.1
-docker cp "$agent:/opt/rust-agent/." ./agent-0.1.1/
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.2)
+mkdir -p agent-0.1.2
+docker cp "$agent:/opt/rust-agent/." ./agent-0.1.2/
 docker rm "$agent"
 docker run --rm --network observability -p 8080:8080 \
-  -v "$PWD/agent-0.1.1:/opt/rust-agent:ro" \
+  -v "$PWD/agent-0.1.2:/opt/rust-agent:ro" \
   -e OTEL_SERVICE_NAME=orders \
   -e OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
-  -e 'RUST_AGENT_SENSORS=enable:http,grpc;disable:mqtt,dns' \
+  -e 'RUST_AGENT_SENSORS=enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns' \
   --entrypoint /opt/rust-agent/rust-agent-run orders:1.0 \
   -- /app/orders --port 8080
 ```
@@ -64,7 +65,7 @@ the settings directly through `env`. To change them after injection, run
 
 ```sh
 kubectl -n production set env deployment/orders --containers=orders \
-  'RUST_AGENT_SENSORS=enable:http,grpc;disable:mqtt,dns'
+  'RUST_AGENT_SENSORS=enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'
 ```
 
 When migrating from the file-based patch, remove the `--config` argument
@@ -107,7 +108,7 @@ Copy the bundle into an existing application image at build time. Save this as
 `Dockerfile.agent` and substitute your application image and original command.
 
 ```dockerfile
-FROM ghcr.io/antongrizli/rust-agent:0.1.1 AS agent
+FROM ghcr.io/antongrizli/rust-agent:0.1.2 AS agent
 FROM orders:1.0
 COPY --from=agent /opt/rust-agent/ /opt/rust-agent/
 ENTRYPOINT ["/opt/rust-agent/rust-agent-run","--config","/etc/rust-agent/config.json","--","/app/orders"]
@@ -125,7 +126,7 @@ To use the original image without rebuilding it, extract the bundle once per
 host architecture and mount it read-only. Use an existing network shared with the collector.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.1)
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.2)
 mkdir -p agent-bundle
 docker cp "$agent:/opt/rust-agent/." ./agent-bundle/
 docker rm "$agent"
@@ -216,8 +217,8 @@ for x86-64 or `arm64` for AArch64. The Docker build context is the release direc
 
 ```sh
 RUST_AGENT_ARCH=arm64 sh build-release.sh
-docker build -f deploy/Dockerfile -t rust-agent:0.1.1 target/dist
-docker run --rm rust-agent:0.1.1 -- /bin/true
+docker build -f deploy/Dockerfile -t rust-agent:0.1.2 target/dist
+docker run --rm rust-agent:0.1.2 -- /bin/true
 ```
 
 Maintainers can run **Publish agent image** from the Actions tab on main.

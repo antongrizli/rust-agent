@@ -2361,3 +2361,20 @@ pub fn scenario_env_sensors() -> SensorScenario {
     scenario.spans.extend(decoder.finish());
     scenario
 }
+
+pub fn scenario_mqtt_role(base: u128, producer: bool) -> SensorScenario {
+    let mut cfg = agent_runner::config::AgentConfig::default();
+    let setting = if producer { "disable:mqtt_consumer" } else { "disable:mqtt_producer" };
+    cfg.apply_env(|key| (key == "RUST_AGENT_SENSORS").then(|| setting.into())).unwrap();
+    let mut scenario = scenario_mqtt_tds(base, "role-filter");
+    scenario.spans.retain(|span| cfg.sensors.allows_span(span));
+    let message = if producer {
+        node("PRODUCER", "orders publish", vec![])
+    } else {
+        node("CONSUMER", "orders receive", vec![])
+    };
+    scenario.expected_trees = vec![node("SERVER", "GET", vec![
+        message, node("CLIENT", "SELECT", vec![]),
+    ])];
+    scenario
+}

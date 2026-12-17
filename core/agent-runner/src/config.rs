@@ -19,6 +19,7 @@ pub enum ExporterKind {
 #[derive(Clone, Debug)]
 pub struct SensorsConfig {
     pub mode: Mode,
+    pub roles: SensorRoles,
     pub http_server: bool,
     pub http_client: bool,
     pub traceparent_extract: bool,
@@ -58,7 +59,158 @@ pub struct SensorsConfig {
     pub signatures_file: Option<PathBuf>,
 }
 
+// Shared decoders stay active while either direction is enabled.
+#[derive(Clone, Debug, Default)]
+pub struct SensorRoles {
+    disabled: std::collections::BTreeSet<&'static str>,
+}
+
+const PAIRS: &[(&str, &str, &str)] = &[
+    ("grpc", "grpc_client", "grpc_server"),
+    ("kafka", "kafka_producer", "kafka_consumer"),
+    ("mqtt", "mqtt_producer", "mqtt_consumer"),
+    ("nats", "nats_producer", "nats_consumer"),
+    ("rabbitmq", "rabbitmq_producer", "rabbitmq_consumer"),
+    ("websocket", "websocket_send", "websocket_receive"),
+];
+
+const CLIENTS: &[&str] = &[
+    "postgres", "mysql", "mongodb", "tds", "cql", "redis", "sqlite", "memcached", "dns",
+];
+
+const EXTRA: &[&str] = &[
+    "http1_client", "http1_server", "http2_client", "http2_server", "http3_client", "http3_server",
+    "clickhouse", "elasticsearch", "opensearch", "qdrant", "graphql",
+    "aws_sqs_producer", "aws_sqs_consumer", "aws_sns_producer",
+    "gcp_pubsub_producer", "gcp_pubsub_consumer", "servicebus",
+    "aws", "gcp", "azure", "openai", "azure_openai", "anthropic", "gemini", "ollama",
+];
+
+impl SensorRoles {
+    fn set(&mut self, key: &'static str, enabled: bool) {
+        if enabled {
+            self.disabled.remove(key);
+        } else {
+            self.disabled.insert(key);
+        }
+    }
+
+    pub fn settings(&self) -> impl Iterator<Item = (&'static str, bool)> {
+        PAIRS.iter().flat_map(|&(_, first, second)| [first, second])
+            .chain(EXTRA.iter().copied())
+            .map(|name| (name, self.enabled(name)))
+    }
+
+    pub fn enabled(&self, key: &str) -> bool {
+        !self.disabled.contains(key)
+    }
+}
+
 impl SensorsConfig {
+    fn names(&mut self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.switches().map(|(key, _)| key).collect();
+        names.extend(self.roles.settings().map(|(key, _)| key));
+        names
+    }
+
+    fn set_switch(&mut self, name: &str, enabled: bool) -> bool {
+        let name = match name.strip_suffix("_client") {
+            Some(client) if CLIENTS.contains(&client) => client,
+            _ => name,
+        };
+        for &(group, first, second) in PAIRS {
+            if name == group || name == first || name == second {
+                if name != second {
+                    self.roles.set(first, enabled);
+                }
+                if name != first {
+                    self.roles.set(second, enabled);
+                }
+                let active = self.roles.enabled(first) || self.roles.enabled(second);
+                if let Some((_, switch)) = self.switches().find(|(key, _)| *key == group) {
+                    *switch = active;
+                    return true;
+                }
+            }
+        }
+        if let Some(&key) = EXTRA.iter().find(|&&key| key == name) {
+            self.roles.set(key, enabled);
+            return true;
+        }
+        if let Some((_, switch)) = self.switches().find(|(key, _)| *key == name) {
+            *switch = enabled;
+            return true;
+        }
+        false
+    }
+
+    /// Apply role controls after classification, including crash drains and Tower records.
+    pub fn allows_span(&self, span: &span_export::SpanRecord) -> bool {
+        if self.roles.disabled.is_empty() && self.http_client && self.http_server && self.grpc {
+            return true;
+        }
+        let attr = |key: &str| span.attributes.get(key).and_then(Value::as_str);
+        let server = span.kind == "SERVER";
+        let allowed = |key| self.roles.enabled(key);
+        if attr("rpc.system") == Some("grpc") {
+            if !self.grpc || !allowed(if server { "grpc_server" } else { "grpc_client" }) {
+                return false;
+            }
+        } else if attr("http.request.method").is_some() {
+            let enabled = if server { self.http_server } else { self.http_client };
+            if !enabled {
+                return false;
+            }
+            let version = match (attr("network.protocol.version"), server) {
+                (Some("1" | "1.0" | "1.1"), true) => "http1_server",
+                (Some("1" | "1.0" | "1.1"), false) => "http1_client",
+                (Some("2"), true) => "http2_server",
+                (Some("2"), false) => "http2_client",
+                (Some("3"), true) => "http3_server",
+                (Some("3"), false) => "http3_client",
+                _ => "",
+            };
+            if !allowed(version) {
+                return false;
+            }
+        }
+        if self.roles.disabled.is_empty() {
+            return true;
+        }
+        if let Some(system) = attr("messaging.system") {
+            let cloud_role = match (system, span.kind.as_str()) {
+                ("aws_sqs", "PRODUCER") => Some("aws_sqs_producer"),
+                ("aws_sqs", "CONSUMER") => Some("aws_sqs_consumer"),
+                ("aws_sns", "PRODUCER") => Some("aws_sns_producer"),
+                ("gcp_pubsub", "PRODUCER") => Some("gcp_pubsub_producer"),
+                ("gcp_pubsub", "CONSUMER") => Some("gcp_pubsub_consumer"),
+                ("servicebus", _) => Some("servicebus"),
+                _ => None,
+            };
+            if cloud_role.is_some_and(|role| !allowed(role)) {
+                return false;
+            }
+            for &(group, send, receive) in PAIRS {
+                if system == group {
+                    return match span.kind.as_str() {
+                        "PRODUCER" => allowed(send),
+                        "CONSUMER" => allowed(receive),
+                        _ => true,
+                    };
+                }
+            }
+        }
+        let provider = match attr("gen_ai.system") {
+            Some("az.ai.openai") => Some("azure_openai"),
+            Some("gcp.gemini") => Some("gemini"),
+            other => other,
+        };
+        provider.is_none_or(allowed)
+            && attr("cloud.provider").is_none_or(allowed)
+            && attr("db.system").is_none_or(allowed)
+            && (allowed("graphql") || attr("graphql.operation.type").is_none())
+    }
+
     fn apply_sensor_list(&mut self, value: &str) -> Result<(), String> {
         let mut next = self.clone();
         for (index, clause) in value.split(';').enumerate() {
@@ -81,15 +233,11 @@ impl SensorsConfig {
                         next.http_client = enabled;
                     }
                     "tokio_corr" => next.tokio_corr = if enabled { "on" } else { "off" }.into(),
-                    _ => {
-                        let Some((_, switch)) = next.switches().find(|(key, _)| *key == name) else {
-                            return Err(format!(
-                                "RUST_AGENT_SENSORS clause {position}, item {}: unknown or empty sensor",
-                                item + 1
-                            ));
-                        };
-                        *switch = enabled;
-                    }
+                    _ if next.set_switch(&name, enabled) => {}
+                    _ => return Err(format!(
+                        "RUST_AGENT_SENSORS clause {position}, item {}: unknown or empty sensor",
+                        item + 1
+                    )),
                 }
             }
         }
@@ -141,6 +289,7 @@ impl Default for SensorsConfig {
     fn default() -> Self {
         Self {
             mode: Mode::Auto,
+            roles: SensorRoles::default(),
             http_server: true,
             http_client: true,
             traceparent_extract: true,
@@ -364,12 +513,13 @@ impl AgentConfig {
             }
         }
         if let Some(s) = root.get("sensors").and_then(Value::as_object) {
-            for (name, enabled) in self.sensors.switches() {
+            for name in self.sensors.names() {
                 let alias = format!("RUST_AGENT_{}", name.to_ascii_uppercase());
                 match (s.get(name), s.get(&alias)) {
                     (Some(_), Some(_)) => return Err(format!("duplicate sensors.{name} and {alias}")),
                     (Some(v), _) | (_, Some(v)) => {
-                        *enabled = v.as_bool().ok_or_else(|| format!("sensors.{name} must be true or false"))?;
+                        let enabled = v.as_bool().ok_or_else(|| format!("sensors.{name} must be true or false"))?;
+                        self.sensors.set_switch(name, enabled);
                     }
                     _ => {}
                 }
@@ -422,11 +572,11 @@ impl AgentConfig {
         if let Some(v) = get("RUST_AGENT_INJECT_W3C") {
             self.sensors.traceparent_inject = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
         }
-        for (name, enabled) in self.sensors.switches() {
+        for name in self.sensors.names() {
             if let Some(v) = get(&format!("RUST_AGENT_{}", name.to_ascii_uppercase())) {
                 match v.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "on" => *enabled = true,
-                    "false" | "0" | "off" => *enabled = false,
+                    "true" | "1" | "on" => { self.sensors.set_switch(name, true); }
+                    "false" | "0" | "off" => { self.sensors.set_switch(name, false); }
                     _ => {}
                 }
             }
@@ -568,6 +718,25 @@ impl AgentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roles_can_be_overridden_independently() {
+        for &(group, first, second) in PAIRS {
+            let mut cfg = AgentConfig::default();
+            let list = format!("disable:{group};enable:{first}");
+            cfg.apply_env(|key| (key == "RUST_AGENT_SENSORS").then(|| list.clone())).unwrap();
+            assert!(cfg.sensors.roles.enabled(first));
+            assert!(!cfg.sensors.roles.enabled(second));
+            assert!(*cfg.sensors.switches().find(|(key, _)| *key == group).unwrap().1);
+            let json = serde_json::json!({"sensors": {(group):true, (first):false}});
+            cfg.apply_json_str(&json.to_string(), "roles").unwrap();
+            assert!(!cfg.sensors.roles.enabled(first));
+            assert!(cfg.sensors.roles.enabled(second));
+            let var = format!("RUST_AGENT_{}", second.to_ascii_uppercase());
+            cfg.apply_env(|key| (key == var).then(|| "false".into())).unwrap();
+            assert!(!*cfg.sensors.switches().find(|(key, _)| *key == group).unwrap().1);
+        }
+    }
 
     #[test]
     fn grouped_sensors_override_json_before_individual_variables() {
