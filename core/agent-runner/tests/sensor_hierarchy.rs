@@ -438,3 +438,8 @@ fn native_context_preserves_uncovered_requests_and_suppresses_exact_duplicates()
     assert_eq!(writes[2].attributes["http.response.status_code"], 409);
     assert_scenario(sc);
 }
+
+#[test]
+fn env_sensors_preserve_http_hierarchy_without_dns() {
+    assert_scenario(fixtures::scenario_env_sensors());
+}

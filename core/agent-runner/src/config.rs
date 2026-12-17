@@ -59,6 +59,44 @@ pub struct SensorsConfig {
 }
 
 impl SensorsConfig {
+    fn apply_sensor_list(&mut self, value: &str) -> Result<(), String> {
+        let mut next = self.clone();
+        for (index, clause) in value.split(';').enumerate() {
+            if clause.trim().is_empty() {
+                continue;
+            }
+            let position = index + 1;
+            let invalid = || format!("RUST_AGENT_SENSORS clause {position}: expected enable:name or disable:name");
+            let (action, names) = clause.split_once(':').ok_or_else(invalid)?;
+            let enabled = match action.trim().to_ascii_lowercase().as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => return Err(invalid()),
+            };
+            for (item, raw) in names.split(',').enumerate() {
+                let name = raw.trim().to_ascii_lowercase();
+                match name.as_str() {
+                    "http" => {
+                        next.http_server = enabled;
+                        next.http_client = enabled;
+                    }
+                    "tokio_corr" => next.tokio_corr = if enabled { "on" } else { "off" }.into(),
+                    _ => {
+                        let Some((_, switch)) = next.switches().find(|(key, _)| *key == name) else {
+                            return Err(format!(
+                                "RUST_AGENT_SENSORS clause {position}, item {}: unknown or empty sensor",
+                                item + 1
+                            ));
+                        };
+                        *switch = enabled;
+                    }
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
     // One registry for JSON and environment forms of each boolean switch.
     fn switches(&mut self) -> impl Iterator<Item = (&'static str, &mut bool)> {
         [
@@ -373,11 +411,29 @@ impl AgentConfig {
         self.apply_json_str(&raw, &path.display().to_string())
     }
 
-    /// Applies standard OpenTelemetry environment variables (`OTEL_*`).
-    pub fn apply_env<F>(&mut self, get: F)
+    /// Individual sensor variables override the grouped RUST_AGENT_SENSORS setting.
+    pub fn apply_env<F>(&mut self, get: F) -> Result<(), String>
     where
         F: Fn(&str) -> Option<String>,
     {
+        if let Some(list) = get("RUST_AGENT_SENSORS") {
+            self.sensors.apply_sensor_list(&list)?;
+        }
+        if let Some(v) = get("RUST_AGENT_INJECT_W3C") {
+            self.sensors.traceparent_inject = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        }
+        for (name, enabled) in self.sensors.switches() {
+            if let Some(v) = get(&format!("RUST_AGENT_{}", name.to_ascii_uppercase())) {
+                match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" => *enabled = true,
+                    "false" | "0" | "off" => *enabled = false,
+                    _ => {}
+                }
+            }
+        }
+        if get("RUST_AGENT_NO_STATIC_MEMFD").as_deref() == Some("1") {
+            self.sensors.static_memfd = false;
+        }
         if let Some(v) = get("OTEL_SERVICE_NAME").filter(|s| !s.is_empty()) {
             self.service_name = Some(v);
         }
@@ -463,21 +519,7 @@ impl AgentConfig {
                 _ => {}
             }
         }
-        if let Some(v) = get("RUST_AGENT_INJECT_W3C") {
-            self.sensors.traceparent_inject = !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off");
-        }
-        for (name, enabled) in self.sensors.switches() {
-            if let Some(v) = get(&format!("RUST_AGENT_{}", name.to_ascii_uppercase())) {
-                match v.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "on" => *enabled = true,
-                    "false" | "0" | "off" => *enabled = false,
-                    _ => {}
-                }
-            }
-        }
-        if get("RUST_AGENT_NO_STATIC_MEMFD").as_deref() == Some("1") {
-            self.sensors.static_memfd = false;
-        }
+        Ok(())
     }
 
     /// Automatically derives service.name and standard OTel process/host resource attributes from the target binary.
@@ -528,6 +570,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grouped_sensors_override_json_before_individual_variables() {
+        let mut cfg = AgentConfig::default();
+        cfg.apply_json_str(r#"{"sensors":{"http_client":false,"metrics":false,"redis":false}}"#, "test").unwrap();
+        cfg.apply_env(|key| Some(match key {
+            "RUST_AGENT_SENSORS" => " disable:http ; ENABLE: HTTP, grpc,metrics ;disable:mqtt,dns,tokio_corr;",
+            "RUST_AGENT_DNS" => "true",
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://collector:4318",
+            _ => return None,
+        }.into())).unwrap();
+        assert!(cfg.sensors.http_client && cfg.sensors.http_server && cfg.sensors.grpc);
+        assert!(cfg.sensors.dns && !cfg.sensors.mqtt && !cfg.sensors.redis);
+        assert_eq!(cfg.sensors.tokio_corr, "off");
+        assert_eq!(cfg.otlp.metrics_endpoint.as_deref(), Some("http://collector:4318/v1/metrics"));
+    }
+
+    #[test]
+    fn malformed_sensor_lists_fail_atomically_without_echoing_input() {
+        let mut cfg = AgentConfig::default();
+        for value in ["disable:dns;enable:TEST_SECRET", "allow:http", "disable:", "enable", "disable:dns,"] {
+            let error = cfg.apply_env(|key| (key == "RUST_AGENT_SENSORS").then(|| value.into())).unwrap_err();
+            assert!(error.contains("RUST_AGENT_SENSORS") && !error.contains("TEST_SECRET"));
+            assert!(cfg.sensors.dns);
+        }
+        cfg.sensors.apply_sensor_list("  ").unwrap();
+        assert!(cfg.sensors.dns);
+    }
+
+    #[test]
     fn all_sensor_switches_are_documented_and_configurable() {
         let example: Value = serde_json::from_str(include_str!("../../../deploy/rust-agent.example.json")).unwrap();
         let mut cfg = AgentConfig::default();
@@ -535,18 +605,21 @@ mod tests {
             assert_eq!(example["sensors"][name].as_bool(), Some(*default), "{name}");
             let key = format!("RUST_AGENT_{}", name.to_ascii_uppercase());
             for value in [true, false] {
+                let action = if value { "enable" } else { "disable" };
+                cfg.sensors.apply_sensor_list(&format!("{action}:{name}")).unwrap();
+                assert_eq!(*cfg.sensors.switches().find(|(k, _)| *k == name).unwrap().1, value);
                 for field in [name, key.as_str()] {
                     let json = serde_json::json!({"sensors":{(field):value}});
                     cfg.apply_json_str(&json.to_string(), "test").unwrap();
                     assert_eq!(*cfg.sensors.switches().find(|(k,_)| *k == name).unwrap().1, value);
                 }
-                cfg.apply_env(|k| (k == key).then(|| (!value).to_string()));
+                cfg.apply_env(|k| (k == key).then(|| (!value).to_string())).unwrap();
                 assert_eq!(*cfg.sensors.switches().find(|(k,_)| *k == name).unwrap().1, !value);
             }
         }
         cfg.apply_json_str(r#"{"sensors":{"tokio_corr":false}}"#, "test").unwrap();
         assert_eq!(cfg.sensors.tokio_corr, "off");
-        cfg.apply_env(|k| (k == "RUST_AGENT_TOKIO_CORR").then(|| "true".into()));
+        cfg.apply_env(|k| (k == "RUST_AGENT_TOKIO_CORR").then(|| "true".into())).unwrap();
         assert_eq!(cfg.sensors.tokio_corr, "on");
         assert!(cfg.apply_json_str(r#"{"sensors":{"native_otel":"false"}}"#, "invalid").is_err());
         assert!(cfg.apply_json_str(r#"{"sensors":{"native_otel":true,"RUST_AGENT_NATIVE_OTEL":false}}"#, "duplicate").is_err());
@@ -558,7 +631,7 @@ mod tests {
         assert_eq!(cfg.otlp_buffer_bytes, 10 * 1024 * 1024);
         cfg.apply_json_str(r#"{"exporter":{"kind":"otlp","batch":{"otlp_buffer_bytes":4096}}}"#, "test").unwrap();
         assert_eq!(cfg.otlp_buffer_bytes, 4096);
-        cfg.apply_env(|key| (key == "RUST_AGENT_OTLP_BUFFER_BYTES").then(|| "0".into()));
+        cfg.apply_env(|key| (key == "RUST_AGENT_OTLP_BUFFER_BYTES").then(|| "0".into())).unwrap();
         assert_eq!(cfg.otlp_buffer_bytes, 0);
         assert_eq!(cfg.max_queue_size, 2048);
     }
@@ -572,7 +645,7 @@ mod tests {
         ).unwrap();
         assert_eq!(cfg.exporter, ExporterKind::Otlp);
         assert_eq!(cfg.otlp_buffer_bytes, 10 * 1024 * 1024);
-        cfg.apply_env(|key| (key == "RUST_AGENT_OTLP_BUFFER_BYTES").then(|| "16777216".into()));
+        cfg.apply_env(|key| (key == "RUST_AGENT_OTLP_BUFFER_BYTES").then(|| "16777216".into())).unwrap();
         assert_eq!(cfg.otlp_buffer_bytes, 16 * 1024 * 1024);
         assert_eq!(cfg.resolved_batch_size(), 256);
         assert_eq!(cfg.max_queue_size, 2048);
@@ -588,7 +661,7 @@ mod tests {
         assert_eq!(cfg.resolved_batch_size(), 32);
         cfg.apply_json_str(r#"{"exporter":{"kind":"otlp","batch":{"max_batch_size":32}}}"#, "test").unwrap();
         assert_eq!(cfg.resolved_batch_size(), 32);
-        cfg.apply_env(|k| (k == "OTEL_BSP_MAX_EXPORT_BATCH_SIZE").then(|| "64".into()));
+        cfg.apply_env(|k| (k == "OTEL_BSP_MAX_EXPORT_BATCH_SIZE").then(|| "64".into())).unwrap();
         assert_eq!(cfg.resolved_batch_size(), 64);
     }
 
@@ -639,7 +712,7 @@ mod tests {
         env_map.insert("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://prod.otel:4318/v1/traces");
         env_map.insert("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20tok");
         env_map.insert("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=prod,service.version=2.1");
-        cfg.apply_env(|k| env_map.get(k).map(|s| (*s).to_owned()));
+        cfg.apply_env(|k| env_map.get(k).map(|s| (*s).to_owned())).unwrap();
 
         assert_eq!(cfg.service_name.as_deref(), Some("from-env"));
         assert_eq!(cfg.otlp.traces_endpoint, "https://prod.otel:4318/v1/traces");

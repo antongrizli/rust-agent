@@ -2340,3 +2340,24 @@ pub fn scenario_native_otel(base: u128, service: &str) -> SensorScenario {
         )],
     }
 }
+
+pub fn scenario_env_sensors() -> SensorScenario {
+    let mut config = agent_runner::config::AgentConfig::default();
+    config.apply_env(|key| {
+        (key == "RUST_AGENT_SENSORS").then(|| "enable:http,grpc;disable:mqtt,dns".into())
+    }).unwrap();
+    let sensors = config.sensors;
+    let (mut scenario, inputs) = record_inputs(scenario_dns_ws_semantic);
+    let mut decoder = LiveDecoder::new_auto("replay".into(), "preload_plain".into(), false)
+        .with_sensors(sensors.http_server, sensors.http_client, sensors.traceparent_extract)
+        .with_auxiliary(sensors.dns, sensors.memcached, sensors.rust_panic)
+        .with_mqtt(sensors.mqtt);
+    scenario.name = "env_sensors";
+    scenario.expected_trees[0].children.retain(|child| !child.name.starts_with("DNS "));
+    scenario.spans.clear();
+    for input in inputs {
+        decoder.push_parsed_into(input, &mut scenario.spans);
+    }
+    scenario.spans.extend(decoder.finish());
+    scenario
+}

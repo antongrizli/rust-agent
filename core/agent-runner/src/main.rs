@@ -141,7 +141,7 @@ fn parse() -> Result<Opts, String> {
     if let Some(p) = AgentConfig::discover_config_path(config_path.as_deref()) {
         cfg.apply_file(&p)?;
     }
-    cfg.apply_env(|k| env::var(k).ok());
+    cfg.apply_env(|k| env::var(k).ok())?;
     if let Some(v) = cli_service { cfg.service_name = Some(v); }
     if let Some(v) = cli_spans_out { cfg.jsonl_path = v; }
     if let Some(v) = cli_mode { cfg.sensors.mode = v; }
