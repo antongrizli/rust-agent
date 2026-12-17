@@ -39,6 +39,8 @@ static struct h2_retry h2_retries[4096];
 
 static int out_fd = -1;
 static int inject_w3c = 0;
+static char cli_trace[33];
+static uint8_t cli_flags;
 static int broker_w3c;
 static uint64_t nats_cookies[4096];
 static int enable_openssl = 1;
@@ -601,6 +603,9 @@ static uint8_t *maybe_inject_h2_traceparent(const uint8_t *buf, size_t len, size
             if (tls_ctx.active) {
                 memcpy(tid, tls_ctx.trace_id, 33);
                 fl = tls_ctx.flags;
+            } else if (cli_trace[0]) {
+                memcpy(tid, cli_trace, 33);
+                fl = cli_flags;
             } else {
                 rand_hex(tid, 16); tid[32] = '\0';
             }
@@ -633,27 +638,18 @@ static uint8_t *maybe_inject_h2_traceparent(const uint8_t *buf, size_t len, size
 }
 
 /* If buf is an HTTP/1.1 or HTTP/2 client request without traceparent, returns newly allocated modified buffer. */
-static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t *out_len)
+static uint8_t *inject_request(const uint8_t *buf, size_t len, size_t *out_len, size_t *prefix)
 {
     if (!inject_w3c || len > 16384)
         return NULL;
     if (!is_http1_request(buf, len))
         return maybe_inject_h2_traceparent(buf, len, out_len);
-    const uint8_t *end = NULL;
-    for (size_t i = 0; i + 4 <= len; i++) {
-        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
-            end = buf + i;
-            break;
-        }
-    }
-    if (!end)
+    size_t hdr_len = http1_insert_at(buf, len);
+    if (!hdr_len)
         return NULL;
-    size_t hdr_len = (size_t)(end - buf);
-    /* Do not duplicate if traceparent is already present. */
-    for (size_t i = 0; i + 12 <= hdr_len; i++) {
-        if (strncasecmp((const char *)(buf + i), "traceparent:", 12) == 0)
-            return NULL;
-    }
+    if (prefix)
+        *prefix = hdr_len;
+    const uint8_t *end = buf + hdr_len;
     char tid[33], sid[17], hdr[96];
     uint8_t fl = 1;
     pthread_once(&tokio_bridge_once, resolve_tokio_bridge);
@@ -665,11 +661,16 @@ static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t 
     } else if (tls_ctx.active) {
         memcpy(tid, tls_ctx.trace_id, 33);
         fl = tls_ctx.flags;
+    } else if (tokio_resolve && tokio_resolve(tid, sid, &fl)) {
+        /* Prefer the task binding over the command root. */
+    } else if (cli_trace[0]) {
+        memcpy(tid, cli_trace, 33);
+        fl = cli_flags;
     } else {
         rand_hex(tid, 16); tid[32] = '\0';
     }
     rand_hex(sid, 8);  sid[16] = '\0';
-    int hlen = snprintf(hdr, sizeof(hdr), "\r\ntraceparent: 00-%s-%s-%02x", tid, sid, (unsigned)fl);
+    int hlen = snprintf(hdr, sizeof(hdr), "\r\ntraceparent:%s00-%s-%s-%02x", prefix ? "" : " ", tid, sid, (unsigned)fl);
     if (hlen <= 0)
         return NULL;
     uint8_t *copy = (uint8_t *)malloc(len + (size_t)hlen);
@@ -680,6 +681,11 @@ static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t 
     memcpy(copy + hdr_len + (size_t)hlen, end, len - hdr_len);
     *out_len = len + (size_t)hlen;
     return copy;
+}
+
+static uint8_t *maybe_inject_traceparent(const uint8_t *buf, size_t len, size_t *out_len)
+{
+    return inject_request(buf, len, out_len, NULL);
 }
 
 /* ---------- 1. Standard LD_PRELOAD interposition for OpenSSL / native-tls ---------- */
@@ -2004,24 +2010,24 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
             ssize_t r=broker_send(fd,flat,total,0,iov,iovcnt);
             if(r!=-2) return r;
         }
-        if (inject_w3c && iovcnt == 1 && total == iov[0].iov_len &&
-            fd < 4096 && h2c_fds[fd] && tonic_headers(flat, total)) {
+        /* Hyper commonly writes headers and a large body in separate
+         * vectors. Only edit a complete header within the bounded prefix. */
+        size_t edit_len = total < CAP - 69 ? total : CAP - 69;
+        int h1 = cli_trace[0] && inject_w3c && capture_plain_http && edit_len >= 4 &&
+                 is_http1_request(flat, edit_len);
+        if (inject_w3c && fd < 4096 && (h1 || (iovcnt == 1 && total == iov[0].iov_len &&
+            h2c_fds[fd] && tonic_headers(flat, total)))) {
             uint64_t cookie = peer_socket_cookie(fd);
-            size_t wire_len = 0;
-            uint8_t *wire = cookie ? maybe_inject_h2_traceparent(flat, total, &wire_len) : NULL;
+            size_t wire_len = 0, prefix = total;
+            uint8_t *wire = cookie && (!h1 || is_tcp_socket(fd))
+                ? inject_request(flat, edit_len, &wire_len, &prefix) : NULL;
             if (wire) {
                 struct iovec vec = { .iov_base = wire, .iov_len = wire_len };
                 ssize_t n = real_writev(fd, &vec, 1);
                 int saved = errno;
                 if (n > 0) {
-                    struct h2_retry *s = &h2_retries[fd];
-                    s->cookie = cookie;
-                    s->original = total;
-                    s->sent = 0;
-                    memcpy(s->length, wire, 3);
-                    memcpy(s->field, wire + total, sizeof(s->field));
                     maybe_emit_plain('W', fd, wire, (size_t)n);
-                    n = h2_progress(s, n);
+                    n = vectored_progress(&h2_retries[fd], cookie, wire, prefix, n);
                     if (n < 0)
                         saved = errno;
                 }
@@ -2684,6 +2690,12 @@ static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *dat
 __attribute__((constructor))
 static void agent_tls_preload_init(void)
 {
+    const char *cli = getenv("RUST_AGENT_CLI_TRACE_ID");
+    if (cli && strlen(cli) == 35 && strspn(cli, "0123456789abcdef") == 32 &&
+        (!strcmp(cli + 32, "-01") || !strcmp(cli + 32, "-00"))) {
+        memcpy(cli_trace, cli, 32);
+        cli_flags = cli[34] == '1';
+    }
     const char *inj = getenv("RUST_AGENT_INJECT_W3C");
     if (inj && inj[0] == '1')
         inject_w3c = 1;

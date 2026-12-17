@@ -1493,6 +1493,10 @@ pub fn scenario_crash_draining(base_wall_ns: u128, service: &str) -> SensorScena
 
 pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<SensorScenario> {
     vec![
+        scenario_cli(base_wall_ns, service),
+        scenario_tls_records(base_wall_ns, service),
+        scenario_responses(base_wall_ns, service),
+        scenario_commands(base_wall_ns, service),
         scenario_http1(base_wall_ns, service),
         scenario_native_otel(base_wall_ns, service),
         scenario_http1_pool(base_wall_ns, service),
@@ -2388,4 +2392,174 @@ pub fn scenario_mqtt_role(base: u128, producer: bool) -> SensorScenario {
         message, node("CLIENT", "SELECT", vec![]),
     ])];
     scenario
+}
+
+pub fn scenario_cli(base: u128, service: &str) -> SensorScenario {
+    let root = agent_runner::stream::cli_root(service, base as u64);
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false)
+        .with_cli_root(Some(&root));
+    let mut spans = Vec::new();
+    for (dir, ts, conn, bytes) in [
+        ('W', 10_000, "0x3", "DNSR 1000 -3 api.example"),
+        ('W', 20_000, "0x2", "LOCK 8000 0x7f002222"),
+        ('W', 30_000, "fd:5", "POST /v1/responses HTTP/1.1\r\nAuthorization: TEST_SECRET\r\n"),
+        ('W', 31_000, "fd:5", "\r\n"),
+        ('R', 40_000, "fd:5", "HTTP/1.1 200 OK\r\n\r\n"),
+    ] {
+        spans.extend(dec.push_parsed_line(line(dir, ts, base, conn, bytes.as_bytes().to_vec(), None)));
+    }
+    spans.extend(dec.finish());
+    spans.push(SpanRecord { duration_ns: 50_000, ..root });
+    SensorScenario {
+        name: "cli",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "cli.run", vec![
+            node("CLIENT", "DNS api.example", vec![]),
+            node("INTERNAL", "lock.contention", vec![]),
+            node("CLIENT", "POST", vec![]),
+        ])],
+        spans,
+    }
+}
+
+pub fn scenario_tls_records(base: u128, service: &str) -> SensorScenario {
+    let root = agent_runner::stream::cli_root(service, base as u64);
+    let mut dec = LiveDecoder::new_auto(service.into(), "static_memfd_cli".into(), false)
+        .with_cli_root(Some(&root));
+    let mut spans = Vec::new();
+    let mut tick = 0;
+    let mut record = |dir, tag: u8, socket, header: &[u8], size: u16| {
+        let mut wire = vec![tag; 16];
+        wire.extend_from_slice(&(size + 17).to_be_bytes());
+        let mut block = vec![tag; 16];
+        block.extend_from_slice(header);
+        let mut parts = [(socket, wire), ("0x544c530000000000", block)];
+        if dir == 'W' { parts.reverse(); }
+        for (conn, payload) in parts {
+            tick += 1000;
+            spans.extend(dec.push_parsed_line(line(dir, tick, base, conn, payload, None)));
+        }
+    };
+    let a = "0x544c570000000001";
+    let b = "0x544c570000000002";
+    record('W', 1, a, b"POST /api HTTP/1.1\r\nAuthorization: TEST_SECRET\r\n\r\n", 256);
+    record('W', 2, b, b"GET /socket HTTP/1.1\r\nUpgrade: websocket\r\n\r\n", 256);
+    record('R', 3, b, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n", 128);
+    record('R', 4, a, b"HTTP/1.1 503 Service Unavailable\r\n\r\n", 64);
+    record('W', 5, b, &[0x81, 0xfe, 0x80, 0, 1, 2, 3, 4], 16384);
+    record('W', 6, b, b"TEST_SECRET", 16368);
+    record('W', 7, b, b"TEST_SECRET", 24);
+    record('R', 8, b, b"\x81\x20TEST_SECRET", 34);
+    spans.extend(dec.finish());
+    spans.push(SpanRecord { duration_ns: 20_000, ..root });
+    SensorScenario {
+        name: "tls_records",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "cli.run", vec![
+            node("CLIENT", "POST", vec![]),
+            node("CLIENT", "GET", vec![
+                node("PRODUCER", "ws send /socket", vec![]),
+                node("CONSUMER", "ws receive /socket", vec![]),
+            ]),
+        ])],
+        spans,
+    }
+}
+
+pub fn scenario_responses(base: u128, service: &str) -> SensorScenario {
+    let root = agent_runner::stream::cli_root(service, base as u64);
+    let mut dec = LiveDecoder::new_auto(service.into(), "test".into(), false)
+        .with_cli_root(Some(&root));
+    let mut spans = Vec::new();
+    let mut send = |dir, ms, conn, bytes: &[u8]| {
+        spans.extend(dec.push_parsed_line(line(dir, ms * 1_000_000u64, base, conn, bytes.to_vec(), None)));
+    };
+    send('W', 1, "0xa", b"POST /v1/responses HTTP/1.1\r\nAuthorization: TEST_SECRET\r\n\r\n{\"model\":\"gpt-test\",\"input\":\"TEST_SECRET\"}");
+    send('R', 2, "0xa", b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"type\":\"response.created\"}\n\n");
+    send('W', 3, "0xb", b"GET /backend-api/codex/responses HTTP/1.1\r\nUpgrade: websocket\r\n\r\n");
+    send('R', 4, "0xb", b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+    let frame = |data: &str| {
+        let mut codec = flate2::Compress::new(flate2::Compression::fast(), false);
+        let mut buf = Vec::with_capacity(256);
+        codec.compress_vec(data.as_bytes(), &mut buf, flate2::FlushCompress::Sync).unwrap();
+        assert!(buf.ends_with(&[0, 0, 255, 255]));
+        buf.truncate(buf.len() - 4);
+        assert!(buf.len() < 126);
+        [vec![0xc1, buf.len() as u8], buf].concat()
+    };
+    send('W', 5, "0xb", &frame(r#"{"type":"response.create","model":"test-ws","input":"TEST_SECRET"}"#));
+    send('R', 6, "0xa", b"data: {\"type\":\"response.output_text.de");
+    send('R', 7, "0xa", b"lta\",\"delta\":\"TEST_SECRET\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"lookup\",\"call_id\":\"a\"}}\n\n");
+    send('R', 8, "0xb", &frame(r#"{"type":"response.failed","response":{"error":{"message":"TEST_SECRET"}}}"#));
+    send('R', 9, "0xa", br#"data: {"type":"response.completed","response":{"model":"gpt-test-1","usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15},"output":[{"type":"function_call","name":"lookup","arguments":"TEST_SECRET","call_id":"a"}]}}
+
+"#);
+    // An SDK execution span is independent of the model asking for the tool.
+    let native = serde_json::json!({
+        "service.name": service, "trace_id": root.trace_id, "parent_span_id": root.span_id,
+        "span_id": "0112233445566778", "name": "execute_tool lookup", "kind": "INTERNAL",
+        "start_unix_ns": base as u64 + 9_000_000, "duration_ns": 10_000, "status": "UNSET",
+        "attributes": {"genai.provider.name": "openai", "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "lookup", "gen_ai.tool.call.arguments": "TEST_SECRET"}
+    });
+    spans.extend(dec.push_line(base, &format!("SPAN {native}")));
+    spans.extend(dec.finish());
+    spans.push(SpanRecord { duration_ns: 10_000_000, ..root });
+    SensorScenario {
+        name: "responses",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "cli.run", vec![
+            node("INTERNAL", "execute_tool lookup", vec![]),
+            node("CLIENT", "POST", vec![node("CLIENT", "responses gpt-test", vec![
+                node("INTERNAL", "tool.call lookup", vec![]),
+            ])]),
+            node("CLIENT", "GET", vec![
+                node("PRODUCER", "ws send /backend-api/codex/responses", vec![]),
+                node("CONSUMER", "ws receive /backend-api/codex/responses", vec![]),
+                node("CLIENT", "responses test-ws", vec![]),
+            ]),
+        ])],
+        spans,
+    }
+}
+
+pub fn scenario_commands(base: u128, service: &str) -> SensorScenario {
+    let root = agent_runner::stream::cli_root(service, base as u64);
+    let mut dec = LiveDecoder::new_auto(service.into(), "test".into(), false)
+        .with_cli_root(Some(&root));
+    let mut spans = Vec::new();
+    for (dir, ts, bytes) in [
+        ('W', 1, "POST /v1/responses HTTP/1.1\r\n\r\n{\"model\":\"test\"}"),
+        ('R', 2, "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\":\"response.created\"}\n\n"),
+        ('R', 3, r#"data: {"type":"response.completed","response":{"output":[{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"echo TEST_SECRET\"}"},{"type":"custom_tool_call","name":"exec","call_id":"c2","input":"text(await tools.exec_command({\"cmd\":\"exit 7\"}))"}]}}
+
+"#),
+    ] {
+        spans.extend(dec.push_parsed_line(line(dir, ts, base, "a", bytes.as_bytes().to_vec(), None)));
+    }
+    let mut events = agent_runner::decoders::responses::commands::Commands::default();
+    for (ts, event) in [
+        (4, r#"{"type":"item.started","item":{"type":"command_execution","id":"a","command":"bash -lc 'exit 7'"}}"#),
+        (5, r#"{"type":"item.started","item":{"type":"command_execution","id":"b","command":"bash -c 'echo TEST_SECRET'"}}"#),
+        (6, r#"{"type":"item.completed","item":{"type":"command_execution","id":"b","aggregated_output":"TEST_SECRET","exit_code":0}}"#),
+        (8, r#"{"type":"item.completed","item":{"type":"command_execution","id":"a","exit_code":7,"status":"failed"}}"#),
+    ] {
+        for chunk in format!("{event}\n").as_bytes().chunks(7) {
+            events.push(base as u64 + ts * 1_000_000, chunk);
+        }
+    }
+    dec.set_commands(events, &root, base as u64 + 9_000_000);
+    spans.extend(dec.finish());
+    spans.push(SpanRecord { duration_ns: 10_000_000, ..root });
+    SensorScenario {
+        name: "commands",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "cli.run", vec![
+            node("CLIENT", "POST", vec![node("CLIENT", "responses test", vec![
+                node("INTERNAL", "tool.call exec_command", vec![node("INTERNAL", "command.exec", vec![])]),
+                node("INTERNAL", "tool.call exec", vec![node("INTERNAL", "command.exec", vec![])]),
+            ])]),
+        ])],
+        spans,
+    }
 }

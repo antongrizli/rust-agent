@@ -18,6 +18,7 @@ struct WsPendingUpgrade {
 }
 
 struct WsSession {
+    records: [Option<(WsFrameMeta, usize)>; 2],
     path: String,
     parent_ctx: Option<(String, String, u8)>,
 }
@@ -40,14 +41,20 @@ fn has_ws_upgrade_header(payload: &[u8]) -> bool {
     lower.contains("upgrade:") && lower.contains("websocket")
 }
 
-struct WsFrameMeta {
-    opcode: u8,
-    payload_len: usize,
+pub(crate) struct WsFrameMeta {
+    rsv1: bool,
+    pub(crate) opcode: u8,
+    pub(crate) payload_len: usize,
     close_code: Option<u16>,
-    total_len: usize,
+    pub(crate) total_len: usize,
 }
 
 fn parse_ws_frame(buf: &[u8]) -> Option<WsFrameMeta> {
+    let frame = parse_ws_header(buf)?;
+    (frame.total_len <= buf.len()).then_some(frame)
+}
+
+pub(crate) fn parse_ws_header(buf: &[u8]) -> Option<WsFrameMeta> {
     if buf.len() < 2 {
         return None;
     }
@@ -82,10 +89,8 @@ fn parse_ws_frame(buf: &[u8]) -> Option<WsFrameMeta> {
         None
     };
     let total_len = off.checked_add(payload_len)?;
-    if buf.len() < total_len {
-        return None;
-    }
-    let close_code = if opcode == 0x8 && payload_len >= 2 {
+
+    let close_code = if opcode == 0x8 && payload_len >= 2 && buf.len() >= off + 2 {
         let mut c0 = buf[off];
         let mut c1 = buf[off + 1];
         if let Some(k) = mask_key {
@@ -96,7 +101,7 @@ fn parse_ws_frame(buf: &[u8]) -> Option<WsFrameMeta> {
     } else {
         None
     };
-    Some(WsFrameMeta { opcode, payload_len, close_code, total_len })
+    Some(WsFrameMeta { rsv1: buf[0] & 64 != 0, opcode, payload_len, close_code, total_len })
 }
 
 impl WebSocketDecoder {
@@ -155,6 +160,7 @@ impl WebSocketDecoder {
         attributes.insert("messaging.operation.name".into(), json!(op_name));
         attributes.insert("messaging.destination.name".into(), json!(sess.path));
         attributes.insert("messaging.message.body.size".into(), json!(meta.payload_len));
+        if meta.rsv1 { attributes.insert("ws.frame.rsv1".into(), json!(true)); }
         attributes.insert("ws.frame.opcode".into(), json!(opcode_name));
         attributes.insert("agent.ws.source".into(), json!(self.source));
         if let Some(code) = meta.close_code {
@@ -185,6 +191,46 @@ impl WebSocketDecoder {
         if let Some(session) = self.sessions.get_mut(conn) {
             session.parent_ctx = Some((span.trace_id.clone(), span.span_id.clone(), span.trace_flags));
         }
+    }
+
+    /// The static sensor supplies only a prefix and the record's byte count.
+    /// Track payload remaining in each direction without retaining frame data.
+    pub(crate) fn tls_record(
+        &mut self, l: &Line, size: usize, out: &mut Vec<SpanRecord>,
+        next_id: &mut dyn FnMut(usize) -> String,
+    ) -> bool {
+        let mut offset = 0;
+        while offset < size {
+            let Some(sess) = self.sessions.get_mut(&l.conn) else { return false };
+            let pending = &mut sess.records[usize::from(l.dir == 'W')];
+            let (meta, remaining) = match pending.take() {
+                Some(partial) => partial,
+                None => {
+                    // A second frame is observable only if its header fits
+                    // in the captured prefix. Never invent missing bytes.
+                    let Some(meta) = l.payload.get(offset..).and_then(parse_ws_header) else {
+                        break;
+                    };
+                    let n = meta.total_len;
+                    (meta, n)
+                }
+            };
+            let available = size - offset;
+            if available < remaining {
+                *pending = Some((meta, remaining - available));
+                break;
+            }
+            offset += remaining;
+            let sess = &self.sessions[&l.conn];
+            if let Some(span) = self.emit_frame_span(sess, l, &meta, next_id) {
+                out.push(span);
+            }
+            if meta.opcode == 8 {
+                self.sessions.remove(&l.conn);
+                break;
+            }
+        }
+        true
     }
 
     pub fn process(
@@ -221,6 +267,7 @@ impl WebSocketDecoder {
                 self.sessions.insert(
                     l.conn.clone(),
                     WsSession {
+                        records: [None, None],
                         path: up.path,
                         parent_ctx: up.parent_ctx,
                     },
@@ -292,6 +339,25 @@ mod tests {
             f.extend_from_slice(payload);
         }
         f
+    }
+
+    #[test]
+    fn tls_record_counts_coalesced_frames_and_waits_for_payload_completion() {
+        let mut dec = WebSocketDecoder::new("svc".into(), "tls".into());
+        dec.sessions.insert("ws".into(), WsSession {
+            path: "/events".into(), parent_ctx: None, records: [None, None],
+        });
+        let mut out = vec![];
+        let mut line = Line {
+            dir: 'R', ts: 1, conn: "ws".into(), wall_ns: 1, parent_ctx: None,
+            payload: vec![0x81, 2, 1, 2, 0x82, 3, 3, 4, 5, 0x81, 20],
+        };
+        dec.tls_record(&line, 16, &mut out, &mut |n| "1".repeat(n*2));
+        assert_eq!(out.len(), 2);
+        line.payload = vec![0; 15];
+        dec.tls_record(&line, 15, &mut out, &mut |n| "2".repeat(n*2));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].attributes["messaging.message.body.size"], 20);
     }
 
     #[test]

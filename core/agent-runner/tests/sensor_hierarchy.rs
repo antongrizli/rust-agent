@@ -15,6 +15,7 @@ const COVERED_DECODERS: &[&str] = &[
     "cql",
     "dns",
     "http1",
+    "responses",
     "http2",
     "http3",
     "kafka",
@@ -515,4 +516,53 @@ fn technology_switches_match_classified_spans() {
     let crash = fixtures::scenario_crash_draining(BASE_WALL_NS, "roles");
     let publish = crash.spans.iter().find(|span| span.kind == "PRODUCER").unwrap();
     assert!(!cfg.sensors.allows_span(publish));
+}
+
+#[test]
+fn cli_dns_lock_and_outbound_request_share_a_command() {
+    assert_scenario(fixtures::scenario_cli(BASE_WALL_NS, "codex"));
+}
+
+#[test]
+fn tls_records_pair_reverse_order_responses_and_wss_frames() {
+    let scenario = fixtures::scenario_tls_records(BASE_WALL_NS, "tls");
+    let post = scenario.spans.iter().find(|s| s.name == "POST").unwrap();
+    assert_eq!(post.status, "ERROR");
+    assert_eq!(post.attributes["http.response.status_code"], 503);
+    let send = scenario.spans.iter().find(|s| s.kind == "PRODUCER").unwrap();
+    assert_eq!(send.attributes["messaging.message.body.size"], 32768);
+    assert_scenario(scenario);
+}
+
+#[test]
+fn responses_sse_and_websocket_preserve_transport_and_tool_parents() {
+    let sc = fixtures::scenario_responses(BASE_WALL_NS, "responses");
+    let find = |name| sc.spans.iter().find(|s| s.name == name).unwrap();
+    let a = &find("responses gpt-test").attributes;
+    assert_eq!(a["gen_ai.response.model"], "gpt-test-1");
+    assert_eq!(a["gen_ai.usage.input_tokens"], 11);
+    assert_eq!(a["gen_ai.usage.output_tokens"], 4);
+    assert_eq!(a["agent.gen_ai.ttft_ms"], 6.0);
+    assert_eq!(a["agent.gen_ai.tool_calls"], 1);
+    let native = find("execute_tool lookup");
+    assert_eq!(native.attributes["gen_ai.provider.name"], "openai");
+    assert_eq!(native.attributes["gen_ai.tool.name"], "lookup");
+    assert_eq!(find("ws receive /backend-api/codex/responses").attributes["ws.frame.rsv1"], true);
+    let failed = find("responses test-ws");
+    assert_eq!(failed.status, "ERROR");
+    assert!(!failed.attributes.contains_key("agent.gen_ai.ttft_ms"));
+    assert_scenario(sc);
+}
+
+#[test]
+fn command_execution_matches_parallel_calls_even_in_reverse_order() {
+    let sc = fixtures::scenario_commands(BASE_WALL_NS, "commands");
+    for (name, code, ms, status) in [("tool.call exec", 7, 4, "ERROR"), ("tool.call exec_command", 0, 1, "UNSET")] {
+        let tool = sc.spans.iter().find(|s| s.name == name).unwrap();
+        let run = sc.spans.iter().find(|s| s.parent_span_id.as_ref() == Some(&tool.span_id)).unwrap();
+        assert_eq!(run.attributes["process.exit.code"], code);
+        assert_eq!(run.duration_ns, ms * 1_000_000);
+        assert_eq!(run.status, status);
+    }
+    assert_scenario(sc);
 }

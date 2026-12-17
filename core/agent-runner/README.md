@@ -150,3 +150,85 @@ Copy the contents of `image-root/` to the root of the image. The script creates 
 If strip is already performing CI, add before it `sensor-probe target/release/controller --emit-companion staging/usr/lib/debug`. For another directory set `RUST_AGENT_DEBUG_ROOT` at the level above `.build-id`. Use the trusted directory only for reading. Build ID verification confirms build correspondence but not file integrity. An explicit path `RUST_AGENT_BROKER_SYMBOLS` takes priority for native OTel.
 
 The generator preserves OTel context symbols, Tokio poll function symbols, and recognized Condvar wait expectations. It revalidates addresses prior to publication. If OTel or poll symbols are unavailable, the package build fails. In the absence of Condvar symbols, false wait events may occur. A symbol table prior to strip is required for generating the symbol file itself.
+
+## OpenAI Responses and existing GenAI traces
+
+The HTTP/1 client decoder tracks POST requests to paths ending in
+`/responses` and GET upgrades to WebSocket on the same paths. This also covers
+OpenAI-compatible gateways. The provider label describes the protocol.
+With the HTTP client, WebSocket and OpenAI sensors enabled, each observed
+generation gets a CLIENT span under its HTTP request or upgrade. Several
+sequential generations may share one WebSocket. The regular frame spans stay
+under the handshake. A recognized `generate: false` warmup is skipped.
+
+| Attribute | Meaning |
+| --- | --- |
+| `gen_ai.request.model`, `gen_ai.response.model` | Requested and reported model names, independently observed |
+| `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.total_tokens` | Usage from the response. When total is absent, the runner adds input and output if both are known |
+| `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.reasoning.output_tokens` | Breakdown when available. These are already included in usage |
+| `gen_ai.response.time_to_first_token`, `agent.gen_ai.ttft_ms` | Seconds and milliseconds to the first observed nonempty output text delta from the POST or response.create. Absent without an observed start and text delta |
+| `agent.gen_ai.tool_calls`, `gen_ai.tool.name` | Count of distinct observed calls and the name on each INTERNAL tool.call span. The interval covers model output events. See command execution below for Codex CLI telemetry |
+| `agent.gen_ai.capture_partial` | True when a known gap affected a captured event or create frame. Fields may be absent |
+
+The decoder discards prompts, output text, arguments, tool results and error
+messages when creating spans. The local sensor pipe carries bounded plaintext
+for parsing. Protect it like application memory. The static CLI path uses
+the socket cookie and the ciphertext prefix to limit response capture to
+recognized requests. Disable it with `RUST_AGENT_SENSORS=disable:openai`.
+Each decoder tracks up to 64 sessions and 128 calls per generation with a
+256 KiB event buffer limit. HTTP/2 DATA, HTTP content compression and
+overlapping generations on a single socket are outside this decoder's coverage.
+
+For `codex exec --json`, the launcher forwards stdout byte for byte and pairs
+`command_execution` events by CLI item ID. At shutdown it joins these records
+to Responses calls by a process-local keyed hash of the literal shell command.
+It recognizes `exec_command` JSON arguments and simple Code Mode calls such as
+`text(await tools.exec_command({cmd: "pwd"}))`. It never evaluates scripts.
+A unique match produces an INTERNAL `command.exec` under `tool.call` with
+`gen_ai.operation.name=execute_tool`. Repeated identical commands, dynamic
+scripts and missing request data can leave executions under `cli.run` with
+`agent.command.correlation=ambiguous` or `unmatched`. A tool request alone
+produces no execution. A missing Code Mode helper warning sets
+`agent.command.host_missing` on the root.
+
+The execution duration runs to the observed completion event. Linux uses the
+kernel start tick of a unique matching direct child when available
+(`agent.command.timing=proc_start_to_cli_end`). Otherwise `cli_events` measures
+the interval between CLI notifications, which can undercount fast commands.
+A nonzero `process.exit.code` marks the execution as ERROR. An interrupted
+execution has no invented exit code. Observation is limited to 1 MiB per line
+and 256 commands per run. Exceeding either limit sets
+`agent.command.capture_partial` without truncating stdout.
+
+The WebSocket decoder recognizes negotiated `permessage-deflate` (RFC 7692).
+It unmasks each fragment and inflates the reassembled message with separate
+inbound and outbound histories. It honors both no-context-takeover parameters.
+`ws.frame.rsv1` identifies frames with the extension bit set. Frame sizes
+still describe compressed bytes. A capture gap invalidates the affected
+compression history. With context takeover the decoder waits for a new
+session instead of guessing subsequent messages.
+
+For supported static ARM64 CLI binaries using unpadded TLS 1.3 AES-GCM,
+the runner verifies a unique pair of complete update functions by checking
+the calling convention and direct calls to the detected block kernels.
+This captures the final partial block, including short records, within
+the application's buffer bounds. Other builds retain the prefix fallback.
+Missing deltas can delay measured first-text latency. Token counts are
+never estimated from payload sizes.
+
+Existing SDK SpanRecords pass through the same metadata allowlist for
+`gen_ai.*` and legacy `genai.*` attributes. Application-provided span names
+and unrelated attributes remain the application's responsibility. Extract
+these fields from existing trace files without starting an application or
+sending data to a collector with either command below.
+
+```sh
+rust-agent-run --genai-from-traces jaeger.json
+rust-agent-run --genai-from-traces - < spans.jsonl
+```
+
+The reader accepts SpanRecord JSONL, OTLP JSON, Jaeger v3 result envelopes,
+lists of spans and the grouped JSON saved by the Codex fixture. It emits
+one JSON line per matching span with IDs and selected metadata. Empty output
+means no supported fields were present. It does not infer previous prompts,
+token counts or model names from transport spans.

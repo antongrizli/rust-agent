@@ -7,7 +7,7 @@ alpine_image=${RUST_AGENT_ALPINE_IMAGE:-alpine:3.25}
 out="$PWD/target/linux-$arch"
 mkdir -p "$out"
 
-docker run --rm --platform "$platform" -v "$PWD/sensors/capture/static-sensor:/src:ro" -v "$out:/out" \
+docker run --rm --platform "$platform" -v "$PWD/sensors/capture:/capture:ro" -v "$out:/out" \
     "$alpine_image" sh -ec '
     apk add --no-cache gcc musl-dev linux-headers binutils >/dev/null
     mkdir -p /tmp/build
@@ -15,11 +15,11 @@ docker run --rm --platform "$platform" -v "$PWD/sensors/capture/static-sensor:/s
     case "$(uname -m)" in aarch64) EXTRA="-mno-outline-atomics" ;; esac
     gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib \
         -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden $EXTRA \
-        -c /src/src/entry.S -o /tmp/build/entry.o
+        -c /capture/static-sensor/src/entry.S -o /tmp/build/entry.o
     gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib \
         -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden $EXTRA \
-        -c /src/src/static_sensor.c -o /tmp/build/static_sensor.o
-    ld -T /src/sensor.ld --no-dynamic-linker -static -Bsymbolic \
+        -c /capture/static-sensor/src/static_sensor.c -o /tmp/build/static_sensor.o
+    ld -T /capture/static-sensor/sensor.ld --no-dynamic-linker -static -Bsymbolic \
         /tmp/build/entry.o /tmp/build/static_sensor.o -o /tmp/build/static-sensor.elf
     if readelf -r /tmp/build/static-sensor.elf | grep -q "R_"; then
         echo "ERROR: static-sensor.elf contains relocations!" >&2

@@ -165,6 +165,27 @@ static void test_h2_retry(void)
     }
 }
 
+static void test_vectored_http1(void)
+{
+    const uint8_t req[] = "POST / HTTP/1.1\r\nHost: local\r\n\r\nbody";
+    size_t prefix = sizeof(req) - 1 - 8;
+    const uint8_t supplied[] = "GET / HTTP/1.1\r\nTraceParent: existing\r\n\r\n";
+    assert(http1_insert_at(req, sizeof(req)-1) == prefix);
+    assert(!http1_insert_at(req, prefix+3));
+    assert(!http1_insert_at(supplied, sizeof(supplied)-1));
+    uint8_t wire[CAP], retry[CAP];
+    memcpy(wire, req, prefix);
+    memset(wire + prefix, 'X', 69);
+    for (size_t split = 1; split < prefix + 69; ++split) {
+        struct h2_retry state = {0};
+        ssize_t used = vectored_progress(&state, 42, wire, prefix, split);
+        assert(used > 0 && (size_t)used < prefix);
+        size_t n = h2_retry_data(&state, req + used, sizeof(req) - 1 - used, retry);
+        assert(n == prefix + 69 - split && !memcmp(retry, wire + split, n));
+        assert(h2_progress(&state, n) + used == (ssize_t)prefix && !state.cookie);
+    }
+}
+
 int main(void)
 {
     const uint8_t headers[] = "POST /v1/traces HTTP/1.1\r\nContent-Type: application/x-protobuf\r\n\r\n";
@@ -174,6 +195,7 @@ int main(void)
     }
     assert(!header_fragment(4, headers, 1));
     test_h2_retry();
+    test_vectored_http1();
     test_cql_rows();
     test_split_status();
     test_quic_ids();

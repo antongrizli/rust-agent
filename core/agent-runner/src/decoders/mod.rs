@@ -8,6 +8,8 @@ pub mod cql;
 pub mod dns;
 #[path = "../../../../sensors/http/http1/mod.rs"]
 pub mod http1;
+#[path = "../../../../sensors/http/responses/mod.rs"]
+pub mod responses;
 #[path = "../../../../sensors/http/http2/mod.rs"]
 pub mod http2;
 #[path = "../../../../sensors/http/http3/mod.rs"]

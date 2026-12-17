@@ -10,7 +10,7 @@ use span_export::{
 use std::{
     env, fs,
     ffi::CString,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -51,6 +51,7 @@ struct Opts {
 }
 
 fn usage() -> ExitCode {
+    eprintln!("rust-agent-run --genai-from-traces FILE|-");
     #[cfg(feature = "quinn-probe")]
     eprintln!("active test: rust-agent-run --probe-secure-h3 DIR [--service NAME] [export options]");
     eprintln!(
@@ -185,6 +186,12 @@ fn parse() -> Result<Opts, String> {
     })
 }
 
+// Recognize a single client invocation by its runtime and command shape.
+// The executable may be renamed or reached through a wrapper/symlink.
+fn single_command(role: Role, subcommand: Option<&str>, tokio: bool, reqwest: bool) -> bool {
+    role != Role::Server && tokio && reqwest && matches!(subcommand, Some("exec" | "e"))
+}
+
 fn sig_name(sig: i32) -> &'static str {
     match sig {
         4 => "SIGILL",
@@ -194,6 +201,7 @@ fn sig_name(sig: i32) -> &'static str {
         9 => "SIGKILL",
         11 => "SIGSEGV",
         15 => "SIGTERM",
+        31 => "SIGSYS",
         _ => "SIGNAL",
     }
 }
@@ -205,10 +213,20 @@ fn now_ns() -> u128 {
 struct SensorBatcher {
     processor: BatchProcessor,
     sensors: config::SensorsConfig,
+    cli_child_kept: std::sync::atomic::AtomicBool,
 }
 
 impl SensorBatcher {
-    fn enqueue(&self, span: SpanRecord) {
+    fn enqueue_decoded(&self, span: SpanRecord, root: Option<&SpanRecord>) {
+        // Error overrides may retain a child of a head-sampled-out command.
+        if root.is_some_and(|r| r.trace_id == span.trace_id) {
+            self.cli_child_kept.store(true, Ordering::Relaxed);
+        }
+        self.enqueue(span);
+    }
+
+    fn enqueue(&self, mut span: SpanRecord) {
+        agent_runner::genai::normalize(&mut span.attributes);
         if self.sensors.allows_span(&span) {
             self.processor.enqueue(span);
         }
@@ -239,7 +257,7 @@ fn build_batcher(cfg: &AgentConfig, log_json: bool) -> Result<SensorBatcher, Str
             .map(|s| BatchProcessor::start(Box::new(OneAgentExporter::new(s)), batch))
             .map_err(|e| format!("{}: {e}", cfg.jsonl_path)),
     }?;
-    Ok(SensorBatcher { processor, sensors: cfg.sensors.clone() })
+    Ok(SensorBatcher { processor, sensors: cfg.sensors.clone(), cli_child_kept: false.into() })
 }
 
 fn build_metrics_exporter(cfg: &AgentConfig) -> Option<OtlpMetricsExporter> {
@@ -335,6 +353,19 @@ fn probe_secure(o: &Opts, dir: &Path) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--genai-from-traces")) {
+        if env::args_os().len() != 3 { return usage() }
+        let path = env::args_os().nth(2).unwrap();
+        let result = if path == "-" {
+            agent_runner::genai::collect(std::io::stdin().lock(), std::io::stdout().lock())
+        } else {
+            fs::File::open(path).and_then(|f| agent_runner::genai::collect(f, std::io::stdout().lock()))
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("Cannot read GenAI traces: {e}"); ExitCode::FAILURE }
+        };
+    }
     let o = match parse() {
         Ok(o) => o,
         Err(msg) => {
@@ -460,7 +491,22 @@ fn main() -> ExitCode {
     let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(CaptureStats, LiveDecoder)>)> = None;
     let mut memfd_parent_fds: Vec<i32> = vec![];
 
+    let subcommand = match &o.original_argv {
+        Some(args) => args.get(1).and_then(|a| a.to_str()),
+        None => o.cmd.get(1).map(String::as_str),
+    };
+    let cli = env::var("RUST_AGENT_CLI_ROOT")
+        .map_or_else(|_| single_command(o.role, subcommand, has_tokio, marker("reqwest::")), |v| v == "1");
+    let mut cli_root = cli.then(|| {
+        let mut root = stream::cli_root(&svc_name, now_ns() as u64);
+        root.trace_flags = u8::from(sampler.should_sample(&root));
+        root
+    });
     let mut cmd = Command::new(&target);
+    cmd.env_remove("RUST_AGENT_CLI_TRACE_ID");
+    if let Some(root) = &cli_root {
+        cmd.env("RUST_AGENT_CLI_TRACE_ID", format!("{}-{:02x}", root.trace_id, root.trace_flags));
+    }
     if let Some(argv) = &o.original_argv {
         cmd.arg0(&argv[0]).args(&argv[1..]);
     } else {
@@ -573,6 +619,7 @@ fn main() -> ExitCode {
                 sensors.sqlite,
                 sensors.quic,
             );
+            let root = cli_root.clone();
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
                     svc,
@@ -580,6 +627,7 @@ fn main() -> ExitCode {
                     is_rustls,
                 )
                 .with_native_otel(native_otel)
+                .with_cli_root(root.as_ref())
                 .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp).with_grpc(grpc_server, grpc_client)
                 .with_postgres(s_pg)
                 .with_redis(s_rd)
@@ -640,7 +688,7 @@ fn main() -> ExitCode {
                     capture.decoded += spans.len();
                     for span in spans.drain(..) {
                         if sampler.should_sample(&span) {
-                            b_tls.enqueue(span);
+                            b_tls.enqueue_decoded(span, root.as_ref());
                         } else {
                             so_tls.fetch_add(1, Ordering::Relaxed);
                         }
@@ -661,7 +709,17 @@ fn main() -> ExitCode {
         let gmult_v = vaddr("gcm_gmult_clmul");
         let cc_seal_v = vaddr("chacha20_poly1305_seal").max(vaddr("chacha20_poly1305_seal_sse41"));
         let cc_open_v = vaddr("chacha20_poly1305_open").max(vaddr("chacha20_poly1305_open_sse41"));
-        let mut sflags = memfd_inject::FLAG_SECCOMP_TRAP;
+        // posix_spawn blocks SIGSYS during fd setup. Filters survive exec
+        // while handlers do not, so even a network-only TRAP is unsafe here.
+        let mut sflags = if cli {
+            notes.push("cli: seccomp disabled for subprocess safety, socket capture requires supported musl wrapper".into());
+            memfd_inject::FLAG_CLI_IO
+        } else {
+            memfd_inject::FLAG_SECCOMP_TRAP
+        };
+        if cli && sensors.http_client && sensors.roles.enabled("openai") {
+            sflags |= memfd_inject::FLAG_RESPONSES;
+        }
         if sensors.tls_rustls && ((enc_v != 0 && dec_v != 0) || (cc_seal_v != 0 && cc_open_v != 0)) {
             sflags |= memfd_inject::FLAG_RUSTLS;
         }
@@ -681,6 +739,8 @@ fn main() -> ExitCode {
                 let scfg = memfd_inject::StaticSensorConfig {
                     out_fd: pipe_write as u64,
                     flags: sflags,
+                    cli_flags: cli_root.as_ref().map_or(0, |r| r.trace_flags),
+                    cli_trace: cli_root.as_ref().map_or([0; 32], |r| r.trace_id.as_bytes().try_into().unwrap()),
                     enc_vaddr: enc_v,
                     dec_vaddr: dec_v,
                     gmult_vaddr: gmult_v,
@@ -722,13 +782,15 @@ fn main() -> ExitCode {
                             sensors.kafka, sensors.rabbitmq, sensors.mongodb, sensors.mqtt, sensors.tds, sensors.cql,
                             sensors.websocket, sensors.sqlite, sensors.quic,
                         );
+                        let root = cli_root.clone();
                         let handle = thread::spawn(move || {
                             let mut dec = LiveDecoder::new_auto(
                                 svc,
-                                if is_rustls { "static_memfd_rustls" } else { "static_memfd_seccomp" }.into(),
-                                is_rustls,
+                                if cli { "static_memfd_cli" } else if is_rustls { "static_memfd_rustls" } else { "static_memfd_seccomp" }.into(),
+                                is_rustls && !cli,
                             )
                             .with_native_otel(static_native)
+                            .with_cli_root(root.as_ref())
                             .with_auxiliary(dns, memcached, panic_sensor).with_sensors(s_srv, s_cli, s_tp).with_grpc(grpc_server, grpc_client)
                             .with_postgres(s_pg).with_redis(s_rd).with_mysql(s_my)
                             .with_nats(s_na).with_kafka(s_kf).with_rabbitmq(s_rmq)
@@ -748,7 +810,7 @@ fn main() -> ExitCode {
                                 capture.events += 1;
                                 for span in dec.push_line(now_ns(), trimmed) {
                                     capture.decoded += 1;
-                                    if sampler.should_sample(&span) { b_tls.enqueue(span); }
+                                    if sampler.should_sample(&span) { b_tls.enqueue_decoded(span, root.as_ref()); }
                                     else { so_tls.fetch_add(1, Ordering::Relaxed); }
                                 }
                             }
@@ -813,6 +875,12 @@ fn main() -> ExitCode {
             cmd.env_remove("LD_PRELOAD");
         } else {
             cmd.env("LD_PRELOAD", preload_libs.join(":"));
+        }
+        if cli && tls_fifo.is_some() && sensors.http_client && sensors.roles.enabled("openai")
+            && subcommand == Some("exec")
+            && o.cmd.iter().skip(2).take_while(|a| a.as_str() != "--").any(|a| a == "--json")
+        {
+            cmd.stdout(Stdio::piped());
         }
         cmd.stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
@@ -884,6 +952,24 @@ fn main() -> ExitCode {
             }
         });
 
+    let stdout_tee = child.stdout.take().map(|mut pipe| {
+        let pid = child.id();
+        thread::spawn(move || {
+            let mut events = agent_runner::decoders::responses::commands::Commands::new(pid);
+            let mut buf = [0; 16384];
+            let mut stdout = std::io::stdout().lock();
+            loop {
+                let n = match pipe.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                events.push(now_ns() as u64, &buf[..n]);
+                if stdout.write_all(&buf[..n]).and_then(|_| stdout.flush()).is_err() { break; }
+            }
+            events
+        })
+    });
     let status = child.wait().ok();
     if o.original_argv.is_some() { preload_start::child(0); }
     let exit_sig = status.and_then(|s| s.signal());
@@ -892,6 +978,8 @@ fn main() -> ExitCode {
         (None, Some(sig)) => 128 + sig,
         _ => 1,
     };
+    let command_end = now_ns() as u64;
+    let commands = stdout_tee.and_then(|h| h.join().ok());
     let _ = tee.join();
     let mut crash_spans = 0usize;
     let mut capture_stats = Value::Null;
@@ -902,6 +990,10 @@ fn main() -> ExitCode {
             let _ = wake.flush();
         }
         if let Ok((capture, mut dec)) = h.join() {
+            if let (Some(events), Some(root)) = (commands, &mut cli_root) {
+                events.annotate(root);
+                dec.set_commands(events, root, command_end);
+            }
             let fatal_sig = exit_sig.or_else(|| dec.crash_signal()).filter(|s| *s != 15 && *s != 2);
             let tail_spans = if let Some(sig) = fatal_sig {
                 let s = dec.drain_in_flight_on_crash(sig_name(sig));
@@ -919,7 +1011,7 @@ fn main() -> ExitCode {
             });
             for span in tail_spans {
                 if sampler.should_sample(&span) {
-                    batcher.enqueue(span);
+                    batcher.enqueue_decoded(span, cli_root.as_ref());
                 } else {
                     sampled_out.fetch_add(1, Ordering::Relaxed);
                 }
@@ -930,6 +1022,16 @@ fn main() -> ExitCode {
     if let Some(mut t) = tower { let _ = t.wait(); }
     if let Some(r) = tower_reader { let _ = r.join(); }
 
+    if let Some(mut root) = cli_root {
+        root.duration_ns = command_end.saturating_sub(root.start_unix_ns);
+        root.attributes.insert("process.exit.code".into(), json!(code));
+        if code != 0 { root.status = "ERROR".into(); }
+        if sampler.should_sample(&root) || batcher.cli_child_kept.load(Ordering::Relaxed) {
+            batcher.enqueue(root);
+        } else {
+            sampled_out.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let stats = match Arc::try_unwrap(batcher) {
         Ok(b) => b.processor.shutdown_with_timeout(Duration::from_millis(o.cfg.shutdown_ms)),
         Err(arc) => arc.processor.stats(),
@@ -995,6 +1097,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_command_detection_uses_runtime_and_invocation() {
+        assert!(single_command(Role::Auto, Some("exec"), true, true));
+        assert!(single_command(Role::Auto, Some("e"), true, true));
+        assert!(!single_command(Role::Auto, Some("exec"), false, true));
+        assert!(!single_command(Role::Auto, Some("exec"), true, false));
+        assert!(!single_command(Role::Server, Some("exec"), true, true));
+        assert!(!single_command(Role::Auto, Some("app-server"), true, true));
+        assert_eq!(sig_name(31), "SIGSYS");
+    }
 
     #[test]
     fn ring_drop_snapshots_are_cumulative_and_never_counted_as_spans() {

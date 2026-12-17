@@ -7,11 +7,12 @@
 //! Requires zero Linux capabilities, zero eBPF, and works on read-only `FROM scratch`.
 
 use std::ffi::CString;
+mod gcm;
 
 pub const STATIC_SENSOR_MAGIC: u64 = 0x3130_3030_5347_4152; // "RAGS0001" LE
 pub const CFG_OFFSET_IN_SEG: u64 = 0x1000;
 pub const CODE_OFFSET_IN_SEG: u64 = 0x2000;
-pub const SENSOR_BSS_SIZE: u64 = 512 * 1024;
+pub const SENSOR_BSS_SIZE: u64 = 640 * 1024;
 const SEG_ALIGN: u64 = 0x10000; // 64 KiB safe for 4K/16K/64K pages
 
 pub const FLAG_RUSTLS: u64 = 1 << 0;
@@ -19,6 +20,25 @@ pub const FLAG_INJECT_W3C: u64 = 1 << 1;
 pub const FLAG_PLAIN_HTTP: u64 = 1 << 2;
 pub const FLAG_TOKIO_CORR: u64 = 1 << 3;
 pub const FLAG_SECCOMP_TRAP: u64 = 1 << 4;
+pub const FLAG_CLI_IO: u64 = 1 << 5;
+pub const FLAG_RESPONSES: u64 = 1 << 6;
+
+// AArch64 musl's non-cancellable syscall_cp implementation. Require the
+// complete register shuffle, svc, ret and the adjacent tail branch to it.
+const MUSL_CP: [u8; 40] = [
+    0xe8, 0x03, 0x00, 0xaa, 0xe0, 0x03, 0x01, 0xaa,
+    0xe1, 0x03, 0x02, 0xaa, 0xe2, 0x03, 0x03, 0xaa,
+    0xe3, 0x03, 0x04, 0xaa, 0xe4, 0x03, 0x05, 0xaa,
+    0xe5, 0x03, 0x06, 0xaa, 0x01, 0x00, 0x00, 0xd4,
+    0xc0, 0x03, 0x5f, 0xd6, 0xf7, 0xff, 0xff, 0x17,
+];
+
+fn unique_cp(code: &[u8]) -> Option<usize> {
+    let mut hits = code.windows(MUSL_CP.len()).step_by(4).enumerate()
+        .filter(|(_, bytes)| *bytes == MUSL_CP);
+    let offset = hits.next()?.0 * 4;
+    hits.next().is_none().then_some(offset)
+}
 
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
@@ -58,7 +78,9 @@ pub struct StaticSensorConfig {
     pub otel_alloc_shim: u64,
     pub otel_alloc: u64,
     pub otel_dealloc: u64,
-    pub reserved: [u64; 8],
+    pub cli_trace: [u8; 32],
+    pub cli_flags: u8,
+    pub gcm_updates: [u64; 2],
 }
 
 impl StaticSensorConfig {
@@ -90,6 +112,10 @@ impl StaticSensorConfig {
         for (i, v) in fields.iter().enumerate() {
             buf[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
         }
+        buf[192..224].copy_from_slice(&self.cli_trace);
+        buf[224] = self.cli_flags;
+        buf[232..240].copy_from_slice(&self.gcm_updates[0].to_le_bytes());
+        buf[240..248].copy_from_slice(&self.gcm_updates[1].to_le_bytes());
         buf
     }
 }
@@ -188,6 +214,18 @@ pub fn inject_static_elf(
             if (p_flags & PF_X) != 0 && cfg.text_vaddr == 0 {
                 cfg.text_vaddr = p_vaddr;
                 cfg.text_memsz = p_memsz;
+                if cfg.flags & FLAG_CLI_IO != 0 && r16(elf, 18) == 183 && p_vaddr % 4 == 0 {
+                    let start = r64(&ph, 8) as usize;
+                    let len = r64(&ph, 32).min(p_memsz) as usize;
+                    if let Some(code) = elf.get(start..start.saturating_add(len))
+                        && let Some(offset) = unique_cp(code)
+                    {
+                        cfg.syscall_cp_vaddr = p_vaddr.saturating_add(offset as u64);
+                        if cfg.flags & FLAG_RESPONSES != 0 && cfg.flags & FLAG_RUSTLS != 0 {
+                            cfg.gcm_updates = gcm::updates(code, p_vaddr, [cfg.enc_vaddr, cfg.dec_vaddr]).unwrap_or_default();
+                        }
+                    }
+                }
             }
         }
         if p_type == PT_GNU_RELRO {
@@ -519,4 +557,15 @@ mod tests {
         assert_eq!(r64(&bytes, 176), 0x1840);
         assert_eq!(r64(&bytes, 184), 0x18a0);
     }
+}
+
+#[test]
+fn cli_wrapper_requires_one_complete_aligned_match() {
+    let mut code = vec![0; 8];
+    code.extend_from_slice(&MUSL_CP);
+    assert_eq!(unique_cp(&code), Some(8));
+    assert_eq!(unique_cp(&code[1..]), None);
+    assert_eq!(unique_cp(&code[..code.len()-1]), None);
+    code.extend_from_slice(&MUSL_CP);
+    assert_eq!(unique_cp(&code), None);
 }

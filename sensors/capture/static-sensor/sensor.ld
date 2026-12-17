@@ -15,6 +15,7 @@ SECTIONS {
         *(.bss*)
         *(COMMON)
     }
+    ASSERT(SIZEOF(.bss) <= 640 * 1024, "static sensor exceeds SENSOR_BSS_SIZE")
     /DISCARD/ : {
         *(.comment)
         *(.eh_frame*)

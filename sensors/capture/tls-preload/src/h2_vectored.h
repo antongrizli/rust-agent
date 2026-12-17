@@ -16,45 +16,6 @@ static inline int tonic_headers(const uint8_t *p, size_t n)
            !memmem(p, n, parent, sizeof parent) && !memmem(p, n, "traceparent", 11);
 }
 
-/* Retain only the changed length and generated HPACK field after a short
- * write. Report the last original byte only when the field is complete.
- * This makes retries work even when the caller switches from writev to send. */
-struct h2_retry {
-    uint64_t cookie;
-    size_t original, sent;
-    uint8_t length[3], field[69];
-};
-
-static inline size_t h2_retry_data(const struct h2_retry *s, const uint8_t *src, size_t len, uint8_t *dst)
-{
-    size_t left = s->sent < s->original ? s->original - s->sent : 0;
-    size_t take = len < left ? len : left;
-    if (take) {
-        memcpy(dst, src, take);
-        for (size_t i = 0; i < take && s->sent + i < 3; i++)
-            dst[i] = s->length[s->sent + i];
-    }
-    if (take < left)
-        return take;
-    size_t offset = s->sent > s->original ? s->sent - s->original : 0;
-    memcpy(dst + take, s->field + offset, sizeof(s->field) - offset);
-    return take + sizeof(s->field) - offset;
-}
-
-static inline ssize_t h2_progress(struct h2_retry *s, ssize_t written)
-{
-    if (written <= 0)
-        return written;
-    size_t before = s->sent < s->original ? s->sent : s->original - 1;
-    s->sent += (size_t)written;
-    if (s->sent == s->original + sizeof(s->field)) {
-        s->cookie = 0;
-        return (ssize_t)(s->original - before);
-    }
-    size_t after = s->sent < s->original ? s->sent : s->original - 1;
-    if (before == after) {
-        errno = EAGAIN;
-        return -1;
-    }
-    return (ssize_t)(after - before);
-}
+#define VEC_COPY memcpy
+#define VEC_AGAIN() (errno = EAGAIN, -1)
+#include "../../vectored.h"

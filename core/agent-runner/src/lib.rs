@@ -1,6 +1,7 @@
 //! Reusable library surface for `agent-runner` integration tests and matrix runners.
 
 pub mod config;
+pub mod genai;
 pub mod decoders;
 #[allow(dead_code)]
 pub mod memfd_inject;

@@ -578,6 +578,80 @@ static gcm_kernel_fn orig_dec;
 static chacha_fn orig_cc_seal;
 static chacha_fn orig_cc_open;
 
+#include "responses.h"
+/* Keep escaped pipe writes below PIPE_BUF even with non-ASCII input.
+ * The final part uses the ordinary block marker. */
+static void emit_parts(char dir, const uint8_t *tag, const uint8_t *src, size_t n) {
+    uint8_t part[16 + 896];
+    s_memcpy(part, tag, 16);
+    while (n) {
+        size_t take = n>896 ? 896 : n;
+        s_memcpy(part+16,src,take);
+        emit_event(dir,part,16+take,(const void *)(uintptr_t)
+            (take<n ? 0x544c540000000000ULL : 0x544c530000000000ULL));
+        src+=take;
+        n-=take;
+    }
+}
+
+/* Only retain the negotiated extension and directional history flags. */
+static size_t ws_extension(uint8_t *dst, const uint8_t *src, size_t n) {
+    const char name[] = "sec-websocket-extensions:";
+    const char tokens[][27] = {"permessage-deflate", "server_no_context_takeover", "client_no_context_takeover"};
+    size_t sizes[] = {18,26,26};
+    for (size_t i=0; i+sizeof(name)<=n; i++) {
+        if (i && src[i-1]!='\n') continue;
+        size_t k=0;
+        while (k<sizeof(name)-1 && (src[i+k]|32)==name[k]) k++;
+        if (k!=sizeof(name)-1) continue;
+        size_t end=i+k;
+        while (end<n && src[end]!='\r' && src[end]!='\n') end++;
+        size_t used=0;
+        for (size_t t=0;t<3;t++) {
+            for (size_t j=i+k;j+sizes[t]<=end;j++){
+                size_t m=0;
+                while (m<sizes[t] && (src[j+m]|32)==(tokens[t][m]|32)) m++;
+                if (m!=sizes[t]) continue;
+                if (!t) {
+                    s_memcpy(dst,name,k);
+                    used=k;
+                } else dst[used++]=';';
+                s_memcpy(dst+used,tokens[t],m);
+                used+=m;
+                break;
+            }
+            if (!used) break;
+        }
+        if (used) {
+            s_memcpy(dst+used,"\r\n",2);
+            return used+2;
+        }
+    }
+    return 0;
+}
+
+static void emit_response(const uint8_t *tag, const uint8_t *src, size_t n) {
+    uint8_t part[16 + 896];
+    s_memcpy(part, tag, 16);
+    if (n >= 5 && !s_memcmp(src,"HTTP/",5)) {
+        size_t first = 0, end = 0;
+        while (first < n && first < 768 && src[first++] != '\n') {}
+        for (size_t i=0; i+4<=n; i++) {
+            if (!s_memcmp(src+i,"\r\n\r\n",4)) { end=i+4; break; }
+        }
+        s_memcpy(part+16,src,first);
+        if (end && n>=12 && !s_memcmp(src+9,"101",3))
+            first+=ws_extension(part+16+first,src,end);
+        s_memcpy(part+16+first,"\r\n",2);
+        emit_event('R',part,18+first,(const void *)(uintptr_t)
+            (end && end<n ? 0x544c540000000000ULL : 0x544c530000000000ULL));
+        if (!end || end>=n) return;
+        src+=end;
+        n-=end;
+    }
+    emit_parts('R', tag, src, n);
+}
+
 #define GCM_COPY(d, s, n) s_memcpy(d, s, n)
 #define GCM_CMP(a, b, n) s_memcmp(a, b, n)
 #include "arm64_gcm.h"
@@ -585,10 +659,78 @@ static chacha_fn orig_cc_open;
 static arm64_ctr32_fn orig_ctr32;
 static arm64_gmult_fn orig_gmult;
 
+/* Use the ciphertext block as an ephemeral join key. Capture the start
+ * line for HTTP/1 and a bounded model prefix on Responses requests. */
+static size_t record_prefix(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t take = n < 16 ? n : 16;
+    if (is_http1_request(src, n) || (n >= 5 && !s_memcmp(src, "HTTP/", 5))) {
+        take = 0;
+        while (take < n && take < 768 && src[take++] != '\n') {}
+    }
+    s_memcpy(dst, src, take);
+    if (take > 0 && dst[take-1] == '\n' && take < 740 && is_http1_request(src, n)) {
+        const char field[] = "upgrade: websocket";
+        for (size_t i = take; i + sizeof(field) <= n && i < 4096; ++i) {
+            if (src[i-1] != '\n') continue;
+            if (src[i] == '\r') break;
+            size_t k = 0;
+            while (k < sizeof(field)-1 && (src[i+k] | 32) == field[k]) ++k;
+            if (k == sizeof(field)-1 && src[i+k] == '\r') {
+                s_memcpy(dst + take, src + i, k);
+                take += k;
+                break;
+            }
+        }
+    }
+    return take;
+}
+
+/* Model is typically at the start of response.create. Never forward
+ * authorization headers. Only a bounded prefix crosses the private pipe. */
+static size_t request_prefix(uint8_t *dst, const uint8_t *src, size_t n, int api) {
+    size_t take = record_prefix(dst, src, n);
+    if (!(g_flags & FLAG_RESPONSES)) return take;
+    if (api && src[0]=='P') {
+        for (size_t i=0; i+4<n && take<512; i++) {
+            if (!s_memcmp(src+i,"\r\n\r\n",4)) {
+                size_t len=n-i-4;
+                if (len>240) len=240;
+                s_memcpy(dst+take,"\r\n",2);
+                s_memcpy(dst+take+2,src+i+4,len);
+                return take+2+len;
+            }
+        }
+    } else if (n>=48 && src[0]==0x81 && (src[1]&128)) {
+        size_t hdr=(src[1]&127)==127 ? 14 : (src[1]&127)==126 ? 8 : 6;
+        const char prefix[]="{\"type\":\"response.create\"";
+        for (size_t i=0;i<sizeof(prefix)-1;i++)
+            if ((src[hdr+i]^src[hdr-4+i%4]) != (uint8_t)prefix[i]) return take;
+        take=n>256 ? 256 : n;
+        s_memcpy(dst,src,take);
+    }
+    return take;
+}
+
+#include "gcm_update.h"
+
+static int match_tls_records(void) {
+    return (g_flags & FLAG_CLI_IO) && g_cfg->syscall_cp_vaddr;
+}
+
 static uint64_t hook_enc(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
 {
     size_t len = (size_t)(in_bits >> 3);
+    if (match_tls_records() && len >= 16) {
+        uint8_t event[16 + 768];
+        int api = responses_request(in, len);
+        size_t n = request_prefix(event + 16, in, len, api);
+        uint64_t r = orig_enc(in, in_bits, out, xi, ivec, key, htable);
+        if ((g_flags & FLAG_RESPONSES) && is_http1_request(event + 16, n)) mark_request(out, api);
+        s_memcpy(event, out, 16);
+        emit_event('W', event, n + 16, (const void *)0x544c530000000000ULL);
+        return r;
+    }
     if (len > 0) {
         if (in == out)
             maybe_patch_w3c_inplace((uint8_t *)in, len);
@@ -613,6 +755,18 @@ static uint64_t hook_dec(const uint8_t *in, uint64_t in_bits, uint8_t *out,
                          uint64_t *xi, uint8_t *ivec, const void *key, const void *htable)
 {
     size_t len = (size_t)(in_bits >> 3);
+    if (match_tls_records() && len >= 16) {
+        uint8_t event[16 + 768];
+        s_memcpy(event, in, 16);
+        uint64_t r = orig_dec(in, in_bits, out, xi, ivec, key, htable);
+        if (response_block(event) && len <= 16384) {
+            emit_response(event, out, len);
+            return r;
+        }
+        size_t n = record_prefix(event + 16, out, len);
+        emit_event('R', event, n + 16, (const void *)0x544c530000000000ULL);
+        return r;
+    }
     uint64_t r = orig_dec(in, in_bits, out, xi, ivec, key, htable);
     /* Never retain a caller-owned buffer past the end of the call. */
     if (len > 0) {
@@ -692,7 +846,12 @@ static void *install_tramp(uint8_t *target_fn, void *hook_fn, uint8_t *slot) {
 }
 
 static void install_rustls_hooks(void) {
-    if (g_cfg->enc_vaddr && g_cfg->dec_vaddr) {
+    if (match_tls_records() && g_cfg->update_enc && g_cfg->update_dec) {
+        update_enc = (update_fn)install_tramp(
+            (uint8_t *)(g_load_bias + g_cfg->update_enc), (void *)capture_update_enc, tramp_pool);
+        update_dec = (update_fn)install_tramp(
+            (uint8_t *)(g_load_bias + g_cfg->update_dec), (void *)capture_update_dec, tramp_pool + 64);
+    } else if (g_cfg->enc_vaddr && g_cfg->dec_vaddr) {
         orig_enc = (gcm_kernel_fn)install_tramp(
             (uint8_t *)(g_load_bias + g_cfg->enc_vaddr), (void *)hook_enc, tramp_pool + 0);
         orig_dec = (gcm_kernel_fn)install_tramp(
@@ -830,36 +989,7 @@ static void emit_iovec(char dir, int64_t fd, const struct s_iovec *iov, int64_t 
         emit_event(dir, buf, copied, (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)fd));
 }
 
-static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
-    (void)sig;
-    (void)info;
-    ucontext_t *uc = (ucontext_t *)uctx;
-#if defined(__aarch64__)
-    int64_t nr = (int64_t)uc->uc_mcontext.regs[8];
-    int64_t a0 = (int64_t)uc->uc_mcontext.regs[0];
-    int64_t a1 = (int64_t)uc->uc_mcontext.regs[1];
-    int64_t a2 = (int64_t)uc->uc_mcontext.regs[2];
-    int64_t a3 = (int64_t)uc->uc_mcontext.regs[3];
-    int64_t a4 = (int64_t)uc->uc_mcontext.regs[4];
-    int64_t a5 = (int64_t)uc->uc_mcontext.regs[5];
-#elif defined(__x86_64__)
-    int64_t nr = (int64_t)uc->uc_mcontext.gregs[REG_RAX];
-    int64_t a0 = (int64_t)uc->uc_mcontext.gregs[REG_RDI];
-    int64_t a1 = (int64_t)uc->uc_mcontext.gregs[REG_RSI];
-    int64_t a2 = (int64_t)uc->uc_mcontext.gregs[REG_RDX];
-    int64_t a3 = (int64_t)uc->uc_mcontext.gregs[REG_R10];
-    int64_t a4 = (int64_t)uc->uc_mcontext.gregs[REG_R8];
-    int64_t a5 = (int64_t)uc->uc_mcontext.gregs[REG_R9];
-#endif
-
-    int64_t ret = raw_syscall6_untrapped(nr, a0, a1, a2, a3, a4, a5);
-
-#if defined(__aarch64__)
-    uc->uc_mcontext.regs[0] = (uint64_t)ret;
-#elif defined(__x86_64__)
-    uc->uc_mcontext.gregs[REG_RAX] = ret;
-#endif
-
+static void observe_io(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t ret) {
     if (nr == S_SYS_socket) {
         if ((g_flags & FLAG_TOKIO_CORR) &&
             __atomic_exchange_n(&tokio_init_done, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -898,6 +1028,165 @@ static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
             emit_iovec('R', a0, (const struct s_iovec *)(uintptr_t)a1, a2, ret);
         }
     }
+}
+
+#if defined(__aarch64__)
+#define VEC_COPY s_memcpy
+#define VEC_AGAIN() (-11) /* raw -EAGAIN */
+#include "../../vectored.h"
+
+#define CLI_FDS 1024
+static struct h2_retry cli_retry[CLI_FDS];
+
+/* Restrict active edits to connected TCP sockets with a stable identity.
+ * Hyper puts a complete HTTP/1 header in the first iovec. Leave the body
+ * with the caller, including on short writes and EAGAIN. */
+static int cli_write(int64_t nr, int fd, int64_t buf, int64_t len, int64_t flags,
+                     int64_t *result) {
+    struct h2_retry *state = &cli_retry[fd];
+    if (!buf || len <= 0 || (!state->cookie && nr != S_SYS_writev))
+        return 0;
+    uint64_t cookie = 0;
+    uint32_t size = sizeof(cookie);
+    if (sc5(S_SYS_getsockopt, fd, 1, 57 /* SO_COOKIE */, (uintptr_t)&cookie, (uintptr_t)&size) ||
+        !cookie)
+        return 0;
+    if (cookie != state->cookie)
+        state->cookie = 0;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)buf;
+    if (nr == S_SYS_writev) {
+        const struct s_iovec *iov = (const struct s_iovec *)src;
+        src = iov[0].iov_base;
+        len = (int64_t)iov[0].iov_len;
+    }
+    if (!src || len <= 0)
+        return 0;
+    uint8_t wire[CAP];
+    size_t n, prefix = 0;
+    if (state->cookie) {
+        n = h2_retry_data(state, src, (size_t)len, wire);
+    } else {
+        if (nr != S_SYS_writev || len > CAP - 69 || !is_http1_request(src, len))
+            return 0;
+        uint32_t protocol = 0;
+        size = sizeof(protocol);
+        if (sc5(S_SYS_getsockopt, fd, 1, 38 /* SO_PROTOCOL */, (uintptr_t)&protocol,
+                (uintptr_t)&size) || protocol != 6)
+            return 0;
+        prefix = http1_insert_at(src, (size_t)len);
+        if (!prefix) return 0;
+        s_memcpy(wire, src, prefix);
+        s_memcpy(wire + prefix, "\r\ntraceparent:00-", 17);
+        s_memcpy(wire + prefix + 17, g_cfg->cli_trace, 32);
+        wire[prefix + 49] = '-';
+        fast_rand_hex((char *)wire + prefix + 50, 8);
+        s_memcpy(wire + prefix + 66, g_cfg->cli_flags ? "-01" : "-00", 3);
+        s_memcpy(wire + prefix + 69, src + prefix, 4);
+        n = prefix + 73;
+    }
+    int64_t written = sc4(S_SYS_sendto, fd, (uintptr_t)wire, n, nr == S_SYS_sendto ? flags : 0);
+    if (written > 0) {
+        maybe_emit_peer(fd);
+        emit_event('W', wire, written, (const void *)(uintptr_t)(0x100000000ULL | (uint32_t)fd));
+    }
+    *result = state->cookie ? h2_progress(state, written)
+                            : vectored_progress(state, cookie, wire, prefix, written);
+    return 1;
+}
+
+#include "tls_record.h"
+struct tls_socket {
+    uint64_t cookie;
+    struct tls_record streams[2];
+};
+static struct tls_socket tls_sockets[CLI_FDS];
+
+static int socket_records(int fd, int64_t nr, uintptr_t buf, int64_t count, size_t n) {
+    if (fd >= CLI_FDS || ((!orig_enc || !orig_dec) && (!update_enc || !update_dec))) return 0;
+    uint64_t cookie = 0;
+    uint32_t size = sizeof(cookie);
+    if (sc5(S_SYS_getsockopt, fd, 1, 57 /* SO_COOKIE */, (uintptr_t)&cookie, (uintptr_t)&size) ||
+        !cookie) return 0;
+    struct tls_socket *s = &tls_sockets[fd];
+    if (s->cookie != cookie) {
+        s_memset(s->streams, 0, sizeof(s->streams));
+        s->cookie = cookie;
+    }
+    char dir = nr == S_SYS_writev || nr == S_SYS_sendto || nr == S_SYS_write ? 'W' : 'R';
+    struct tls_record *stream = &s->streams[dir == 'W'];
+    if (nr != S_SYS_writev && nr != S_SYS_readv)
+        return tls_feed(stream, dir, cookie, (const uint8_t *)buf, n);
+    const struct s_iovec *iov = (const struct s_iovec *)buf;
+    for (int64_t i = 0; i < count && n; ++i) {
+        size_t part = iov[i].iov_len < n ? iov[i].iov_len : n;
+        if (!tls_feed(stream, dir, cookie, iov[i].iov_base, part)) return 0;
+        n -= part;
+    }
+    return 1;
+}
+
+/* The matched musl leaf has exactly the raw_syscall6_untrapped ABI.
+ * Do not install an inheritable SIGSYS filter on subprocess-launching CLIs.
+ * Check the live peer before copying data: socket/close may bypass this leaf. */
+static int64_t cli_io(int64_t nr, int64_t fd, int64_t buf, int64_t len,
+                      int64_t a3, int64_t a4, int64_t a5) {
+    int64_t ret;
+    if ((g_flags & FLAG_INJECT_W3C) && (g_flags & FLAG_PLAIN_HTTP) && fd >= 3 && fd < CLI_FDS && fd != g_out_fd &&
+        (nr == S_SYS_writev || nr == S_SYS_write || nr == S_SYS_sendto) &&
+        cli_write(nr, fd, buf, len, a3, &ret))
+        return ret;
+    ret = raw_syscall6_untrapped(nr, fd, buf, len, a3, a4, a5);
+    if (fd < 3 || fd >= MAX_FD_TRACK || fd == g_out_fd)
+        return ret;
+    if (nr == S_SYS_close || nr == S_SYS_connect) {
+        fd_peer_sent[fd] = 0;
+    } else if (ret > 0 && (nr == S_SYS_writev || nr == S_SYS_readv ||
+               nr == S_SYS_sendto || nr == S_SYS_recvfrom ||
+               nr == S_SYS_read || nr == S_SYS_write)) {
+        uint16_t family = 0;
+        uint32_t size = sizeof(family);
+        if (!sc3(S_SYS_getpeername, fd, (uintptr_t)&family, (uintptr_t)&size) &&
+            (family == 2 || family == 10)) {
+            fd_is_socket[fd] = 1;
+            if (!socket_records(fd, nr, buf, len, ret))
+                observe_io(nr, fd, buf, len, ret);
+        }
+    }
+    return ret;
+}
+#endif
+
+static void sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig;
+    (void)info;
+    ucontext_t *uc = (ucontext_t *)uctx;
+#if defined(__aarch64__)
+    int64_t nr = (int64_t)uc->uc_mcontext.regs[8];
+    int64_t a0 = (int64_t)uc->uc_mcontext.regs[0];
+    int64_t a1 = (int64_t)uc->uc_mcontext.regs[1];
+    int64_t a2 = (int64_t)uc->uc_mcontext.regs[2];
+    int64_t a3 = (int64_t)uc->uc_mcontext.regs[3];
+    int64_t a4 = (int64_t)uc->uc_mcontext.regs[4];
+    int64_t a5 = (int64_t)uc->uc_mcontext.regs[5];
+#elif defined(__x86_64__)
+    int64_t nr = (int64_t)uc->uc_mcontext.gregs[REG_RAX];
+    int64_t a0 = (int64_t)uc->uc_mcontext.gregs[REG_RDI];
+    int64_t a1 = (int64_t)uc->uc_mcontext.gregs[REG_RSI];
+    int64_t a2 = (int64_t)uc->uc_mcontext.gregs[REG_RDX];
+    int64_t a3 = (int64_t)uc->uc_mcontext.gregs[REG_R10];
+    int64_t a4 = (int64_t)uc->uc_mcontext.gregs[REG_R8];
+    int64_t a5 = (int64_t)uc->uc_mcontext.gregs[REG_R9];
+#endif
+
+    int64_t ret = raw_syscall6_untrapped(nr, a0, a1, a2, a3, a4, a5);
+
+#if defined(__aarch64__)
+    uc->uc_mcontext.regs[0] = (uint64_t)ret;
+#elif defined(__x86_64__)
+    uc->uc_mcontext.gregs[REG_RAX] = ret;
+#endif
+
+    observe_io(nr, a0, a1, a2, ret);
 }
 
 #if defined(__x86_64__)
@@ -1035,6 +1324,14 @@ uint64_t static_sensor_init(struct static_sensor_cfg *cfg) {
     g_sensor_lo = (uint64_t)(uintptr_t)cfg;
     g_sensor_hi = g_sensor_lo + cfg->sensor_memsz;
 
+    /* Only the first exec needs the event pipe. A grandchild keeping it
+     * open would prevent the supervisor from draining at command exit. */
+    (void)sc3(S_SYS_fcntl, g_out_fd, 2 /* F_SETFD */, 1 /* FD_CLOEXEC */);
+#if defined(__aarch64__)
+    if ((g_flags & FLAG_CLI_IO) && cfg->syscall_cp_vaddr)
+        install_tramp((uint8_t *)(g_load_bias + cfg->syscall_cp_vaddr),
+                      (void *)cli_io, tramp_pool + 384);
+#endif
     if (cfg->otel_tp) install_native();
     if (g_flags & FLAG_RUSTLS)
         install_rustls_hooks();

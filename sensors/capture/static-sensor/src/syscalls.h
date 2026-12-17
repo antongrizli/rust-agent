@@ -10,6 +10,8 @@
 #define FLAG_PLAIN_HTTP   (1ULL << 2)
 #define FLAG_TOKIO_CORR   (1ULL << 3)
 #define FLAG_SECCOMP_TRAP (1ULL << 4)
+#define FLAG_CLI_IO       (1ULL << 5)
+#define FLAG_RESPONSES       (1ULL << 6)
 
 struct static_sensor_cfg {
     uint64_t magic;
@@ -33,7 +35,9 @@ struct static_sensor_cfg {
     uint64_t syscall_cp_vaddr;
     uint64_t ctr32_vaddr;
     uint64_t otel_tp, otel_alloc_shim, otel_alloc, otel_dealloc;
-    uint64_t reserved[8];
+    uint8_t cli_trace[32];
+    uint8_t cli_flags, reserved[7];
+    uint64_t update_enc, update_dec, reserved_tail;
 };
 _Static_assert(sizeof(struct static_sensor_cfg) == 256, "static_sensor_cfg must be 256 bytes");
 
@@ -48,6 +52,7 @@ extern int64_t raw_syscall6_untrapped(
 #define S_SYS_write         64
 #define S_SYS_readv         65
 #define S_SYS_writev        66
+#define S_SYS_fcntl         25
 #define S_SYS_close         57
 #define S_SYS_clock_gettime 113
 #define S_SYS_rt_sigaction  134
@@ -56,6 +61,7 @@ extern int64_t raw_syscall6_untrapped(
 #define S_SYS_socket        198
 #define S_SYS_connect       203
 #define S_SYS_getpeername   205
+#define S_SYS_getsockopt    209
 #define S_SYS_sendto        206
 #define S_SYS_recvfrom      207
 #define S_SYS_accept4       242
@@ -69,6 +75,7 @@ extern int64_t raw_syscall6_untrapped(
 #elif defined(__x86_64__)
 #define S_SYS_read          0
 #define S_SYS_write         1
+#define S_SYS_fcntl         72
 #define S_SYS_close         3
 #define S_SYS_mmap          9
 #define S_SYS_mprotect      10

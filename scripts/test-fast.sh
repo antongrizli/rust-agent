@@ -32,6 +32,10 @@ gcc -DBROKER_CODEC -O2 -Wall -Werror sensors/capture/tls-preload/src/test_native
 /tmp/test_native
 gcc -O2 -Wall -Wextra -Werror sensors/capture/static-sensor/src/test_native.c -o /tmp/test_static_native
 /tmp/test_static_native
+gcc -O2 -Wall -Wextra -Werror sensors/capture/static-sensor/src/test_tls_record.c -o /tmp/test_tls_record
+/tmp/test_tls_record
+gcc -O2 -Wall -Wextra -Werror sensors/capture/static-sensor/src/test_gcm_update.c -o /tmp/test_gcm_update
+/tmp/test_gcm_update
 
 if [ "$(uname -m)" = aarch64 ]; then
     # Both ARM64 consumers must build with the shared state machine.

@@ -103,6 +103,7 @@ impl LiveDecoder {
         } else {
             None
         };
+        let resolved_parent = resolved_parent.or_else(|| self.cli_parent.clone());
         if let Some(pre) = p.assigned_server_ctx.take() {
             pre
         } else {

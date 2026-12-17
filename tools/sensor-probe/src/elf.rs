@@ -562,6 +562,12 @@ pub fn parse_with_signatures(d: &[u8], external: &[ExternalSig], scan_code: bool
         }
     }
 
+    // A stripped static executable can link several crypto libraries. Resolve
+    // duplicates only as a complete family around one unique multiply routine.
+    if info.machine == 183 && !info.has_pt_interp {
+        resolve_arm64_family(d, &mut info);
+    }
+
     // Level 3: External signatures.json (updatable without rebuilding the agent).
     let arch_name = match info.machine {
         183 => "aarch64",
@@ -688,6 +694,45 @@ fn find_unique_masked(hay: &[u8], needle: &[u8], mask: &[u8]) -> Option<usize> {
         }
     }
     found
+}
+
+fn resolve_arm64_family(d: &[u8], info: &mut ElfInfo) {
+    let Some(&anchor) = info.rustls_ring_offsets.get("gcm_gmult_clmul") else { return };
+    let family = [6, 0, 1].map(|i| &RING_AARCH64_SIGS[i]);
+    if family.iter().any(|sig| info.rustls_ring_offsets.contains_key(sig.name)) {
+        return;
+    }
+    let Some(phoff) = u64_at(d, 32) else { return };
+    let stride = u16_at(d, 54).unwrap_or_default() as usize;
+    for i in 0..u16_at(d, 56).unwrap_or_default().min(4096) as usize {
+        let Some(p) = (phoff as usize).checked_add(i * stride) else { return };
+        let Some(ph) = d.get(p..).and_then(|b| b.get(..56)) else { return };
+        if u32_at(ph, 0) != Some(1) || u32_at(ph, 4).unwrap_or_default() & 1 == 0 { continue; }
+        let start = u64_at(ph, 8).unwrap();
+        let base = u64_at(ph, 16).unwrap();
+        let end = start.saturating_add(u64_at(ph, 32).unwrap());
+        if !(start..end).contains(&anchor) { continue; }
+        // Keep the search inside one executable segment and a bounded
+        // linker neighbourhood. Never pick the first of multiple matches.
+        let lo = start.max(anchor.saturating_sub(65536));
+        let hi = end.min(anchor.saturating_add(65536));
+        let Some(text) = d.get(lo as usize..hi as usize) else { return };
+        let mut hits = Vec::new();
+        for sig in family {
+            let Some(at) = find_unique(text, sig.bytes, sig.skip) else { return };
+            let off = lo + at as u64;
+            let Some(va) = base.checked_add(off - start) else { return };
+            if va % 4 != 0 { return; }
+            hits.push((sig.name, off, va));
+        }
+        if !(hits[0].1 < hits[1].1 && hits[1].1 < hits[2].1 && hits[2].1 < anchor) { return; }
+        for (name, off, va) in hits {
+            info.rustls_ring_offsets.insert(name.into(), off);
+            info.hook_vaddrs.insert(name.into(), va);
+            info.hook_sources.insert(name.into(), "arm64_gcm_family".into());
+        }
+        return;
+    }
 }
 
 fn find_unique(hay: &[u8], needle: &[u8], skip: Option<(usize, usize)>) -> Option<usize> {
@@ -855,4 +900,28 @@ pub mod tests {
         assert!(i.dt_needed.iter().any(|n| n.starts_with("libc.so")));
         assert!(!i.libc_io_imports.is_empty());
     }
+}
+
+#[test]
+fn arm64_prefers_a_complete_unique_local_family_over_distant_duplicates() {
+    let mut image = tests::image(false, &[]);
+    image[68] = 5; // RX
+    image.resize(4096, 0);
+    for i in [6, 0, 1, 3] {
+        image.extend_from_slice(RING_AARCH64_SIGS[i].bytes);
+    }
+    image.resize(100_000, 0);
+    for i in [6, 0, 1, 2] {
+        image.extend_from_slice(RING_AARCH64_SIGS[i].bytes);
+    }
+    image.resize(110_000, 0);
+    image.extend_from_slice(RING_AARCH64_SIGS[2].bytes);
+    let len = image.len() as u64;
+    image[96..104].copy_from_slice(&len.to_le_bytes());
+    assert_eq!(parse(&image).unwrap().hook_vaddrs.get("aes_gcm_enc_kernel"), Some(&4144));
+    image[68] = 4;
+    assert!(!parse(&image).unwrap().hook_vaddrs.contains_key("aes_gcm_enc_kernel"));
+    image[68] = 5;
+    image[2048..2112].copy_from_slice(RING_AARCH64_SIGS[0].bytes);
+    assert!(!parse(&image).unwrap().hook_vaddrs.contains_key("aes_gcm_enc_kernel"));
 }

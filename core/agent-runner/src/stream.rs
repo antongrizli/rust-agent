@@ -92,6 +92,10 @@ mod grpc;
 use grpc::{grpc_status_name, parse_grpc_path};
 
 pub struct LiveDecoder {
+    responses: crate::decoders::responses::Responses,
+    response_parts: HashMap<(char, [u8; 16]), Vec<u8>>,
+    tls_records: HashMap<(char, [u8; 16]), http1::Line>,
+    cli_parent: Option<(String, String, u8)>,
     service: String,
     source: String,
     fifo_h1: bool,
@@ -151,7 +155,31 @@ pub struct LiveDecoder {
     tokio_corr: Option<Arc<Mutex<TokioCorrelator>>>,
 }
 
+/// One launch of a single-command client. Never record argv or prompt text.
+pub fn cli_root(service: &str, start_unix_ns: u64) -> SpanRecord {
+    let mut seq = start_unix_ns;
+    SpanRecord {
+        service_name: service.into(),
+        trace_id: gen_id(&mut seq, 16),
+        span_id: gen_id(&mut seq, 8),
+        parent_span_id: None,
+        trace_flags: 1,
+        kind: "CLIENT".into(),
+        name: "cli.run".into(),
+        start_unix_ns,
+        duration_ns: 0,
+        status: "UNSET".into(),
+        outcome: None,
+        attributes: Default::default(),
+    }
+}
+
 impl LiveDecoder {
+    pub fn with_cli_root(mut self, root: Option<&SpanRecord>) -> Self {
+        self.cli_parent = root.map(|r| (r.trace_id.clone(), r.span_id.clone(), r.trace_flags));
+        self
+    }
+
     /// Auto-detects SERVER and CLIENT spans per connection/stream direction.
     pub fn new_auto(service: String, source: String, fifo_h1: bool) -> Self {
         let pg = postgres::PgDecoder::new(service.clone(), source.clone());
@@ -171,6 +199,10 @@ impl LiveDecoder {
         let dns = dns::DnsDecoder::new(service.clone(), source.clone());
         let memcached = memcached::MemcachedDecoder::new(service.clone(), source.clone());
         Self {
+            responses: Default::default(),
+            response_parts: HashMap::new(),
+            tls_records: HashMap::new(),
+            cli_parent: None,
             service,
             source,
             fifo_h1,
@@ -411,7 +443,7 @@ impl LiveDecoder {
             attributes.insert("http.request.method".into(), json!(p.method));
             attributes.insert("url.path".into(), json!(p.path));
             attributes.insert("url.scheme".into(), json!(if p.is_plain { "http" } else { "https" }));
-            if !p.is_server
+            if !p.is_server && !(p.method == "POST" && p.path.ends_with("/responses"))
                 && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
             {
                 for (k, v) in enr.attrs {
@@ -550,7 +582,7 @@ impl LiveDecoder {
                 ((otlp_path(&method, &path) && otlp_headers(&l.payload))
                  || (sdk_write && self.native_http_pair(&l.parent_ctx, &ctx, request_owner)));
             let item = Pending {
-                header_tail: if self.native_otel || is_server { header_tail(&l.payload) } else { None },
+                header_tail: header_tail(&l.payload),
                 sdk_write,
                 request_owner,
                 native_covered,
@@ -617,7 +649,7 @@ impl LiveDecoder {
             let Some(mut buf) = p.header_tail.take() else { return };
             buf.extend_from_slice(&l.payload);
             p.header_tail = header_tail(&buf);
-            if !server && otlp_path(&p.method, &p.path) && otlp_headers(&buf) {
+            if self.native_otel && !server && otlp_path(&p.method, &p.path) && otlp_headers(&buf) {
                 p.native_covered = true;
             }
             if p.ctx.is_none() && let Some((t, id, f)) = http1::traceparent(&buf) {
@@ -916,7 +948,12 @@ impl LiveDecoder {
         }
     }
 
-    fn dispatch(&mut self, mut line: http1::Line, out: &mut Vec<SpanRecord>) {
+    fn dispatch(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+        let size = line.payload.len();
+        self.dispatch_record(line, size, out);
+    }
+
+    fn dispatch_record(&mut self, mut line: http1::Line, size: usize, out: &mut Vec<SpanRecord>) {
         // TL1 marker 3 appends the provisional inbound span ID to the
         // captured bytes. Remove it before any protocol decoder runs.
         let request_owner = if line.dir == 'P' {
@@ -1030,12 +1067,23 @@ impl LiveDecoder {
             if self.http3_enabled {
                 self.h3.process(&line, out, &mut next_id);
             }
+            // Background lookups and runtime events can precede the first request.
+            // Never replace an actual task binding or infer ownership from timing.
+            if line.parent_ctx.is_none() && matches!(line.conn.as_str(), "0x2" | "0x3") {
+                line.parent_ctx.clone_from(&self.cli_parent);
+            }
             if self.panic_enabled || !line.payload.starts_with(b"PANC ") {
                 self.runtime.process(&line, out, &mut next_id);
             }
             if self.dns_enabled { self.dns.process(&line, out, &mut next_id); }
             if self.memcached_enabled { self.memcached.process(&line, out, &mut next_id); }
             self.rnd_seq = rnd_seq;
+        }
+        if self.http_client {
+            let http = out[start_out..].iter().find(|s| s.kind == "CLIENT" &&
+                s.attributes.get("url.path").and_then(|v| v.as_str()).is_some_and(|p| p.ends_with("/responses")) &&
+                s.attributes.contains_key("http.response.status_code")).cloned();
+            self.responses.process(&line, size, http.as_ref(), out, &mut || gen_id(&mut self.rnd_seq, 8));
         }
         if let Some((addr, port)) = self.peers.get(&line.conn) {
             for sp in &mut out[start_out..] {
@@ -1058,6 +1106,7 @@ impl LiveDecoder {
         }
         if let Some(rest) = raw.strip_prefix("SPAN ") {
             if let Some(mut rec) = SpanRecord::from_json_line(rest) {
+                crate::genai::normalize(&mut rec.attributes);
                 if rec.service_name.is_empty() {
                     rec.service_name = self.service.clone();
                 }
@@ -1081,8 +1130,60 @@ impl LiveDecoder {
         out
     }
 
+    // AES-GCM sees different key objects in the two directions. Match the
+    // ciphertext prefix to the socket record instead of using global FIFO.
+    // The wire event arrives first on read and last on write.
+    fn tls_record(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+        const BLOCK: &str = "0x544c530000000000";
+        let Some(tag) = line.payload.get(..16) else { return };
+        let key = (line.dir, <[u8; 16]>::try_from(tag).unwrap());
+        if (line.dir == 'W') == (line.conn == BLOCK) {
+            if self.tls_records.len() >= MAX_CONNS { self.tls_records.clear(); }
+            self.tls_records.insert(key, line);
+            return;
+        }
+        let Some(other) = self.tls_records.remove(&key) else { return };
+        let (wire, mut plain) = if line.conn == BLOCK { (other, line) } else { (line, other) };
+        if wire.payload.len() != 18 || wire.ts.abs_diff(plain.ts) > 30_000_000_000 { return; }
+        // TLS 1.3 AES-GCM, unpadded application data: tag + inner type.
+        let len = u16::from_be_bytes([wire.payload[16], wire.payload[17]]) as usize;
+        if !(18..=16401).contains(&len) { return; }
+        let size = len - 17;
+        plain.payload.drain(..16);
+        if let Some(mut prefix) = self.response_parts.remove(&key) {
+            prefix.extend_from_slice(&plain.payload);
+            plain.payload = prefix;
+        }
+        plain.payload.truncate(size);
+        self.last_ts = self.last_ts.max(plain.ts);
+        plain.conn = wire.conn;
+        let frame = self.websocket_enabled && self.ws.tls_record(&plain, size, out, &mut |n| gen_id(&mut self.rnd_seq, n));
+        if !frame && (http1::request(&plain.payload).is_some() || http1::status(&plain.payload).is_some()) {
+            self.dispatch_record(plain, size, out);
+        } else if self.http_client {
+            self.responses.process(&plain, size, None, out, &mut || gen_id(&mut self.rnd_seq, 8));
+        }
+    }
+
     /// Append completed spans to a caller-owned buffer for reuse between events.
     pub fn push_parsed_into(&mut self, line: http1::Line, out: &mut Vec<SpanRecord>) {
+        if line.conn == "0x544c540000000000" {
+            if let Some(tag) = line.payload.get(..16) {
+                let key = <[u8; 16]>::try_from(tag).unwrap();
+                if line.dir == 'W' || self.tls_records.contains_key(&('R', key)) {
+                    if self.response_parts.len() >= 64 { self.response_parts.clear(); }
+                    let data = self.response_parts.entry((line.dir, key)).or_default();
+                    if data.len() + line.payload.len() - 16 <= 16384 {
+                        data.extend_from_slice(&line.payload[16..]);
+                    }
+                }
+            }
+            return;
+        }
+        if line.conn.len() == 18 && (line.conn == "0x544c530000000000" || line.conn.starts_with("0x544c57")) {
+            self.tls_record(line, out);
+            return;
+        }
         // Static rustls may encrypt publications from multiple tasks together.
         // Consume the local ownership event by exact generated wire ID.
         if line.conn=="0x4e41000000000001" && line.dir=='W' {
@@ -1103,6 +1204,19 @@ impl LiveDecoder {
         }
         // Dedicated sensor keys keep binary fragments out of HTTP deduplication
         // and prevent other protocol classifiers from interpreting row data.
+        if line.conn == "0x544c540000000000" {
+            if let Some(tag) = line.payload.get(..16) {
+                let key = <[u8; 16]>::try_from(tag).unwrap();
+                if line.dir == 'W' || self.tls_records.contains_key(&('R', key)) {
+                    if self.response_parts.len() >= 64 { self.response_parts.clear(); }
+                    let data = self.response_parts.entry((line.dir, key)).or_default();
+                    if data.len() + line.payload.len() - 16 <= 16384 {
+                        data.extend_from_slice(&line.payload[16..]);
+                    }
+                }
+            }
+            return;
+        }
         if line.conn.len() == 18 && (line.conn.starts_with("0x4d51") || line.conn.starts_with("0x4d35") || line.conn.starts_with("0x5444")) {
             self.flush_pending_reads(out);
             self.last_ts = self.last_ts.max(line.ts);
@@ -1166,13 +1280,21 @@ impl LiveDecoder {
         self.pending_r = pending;
     }
 
+    pub fn set_commands(&mut self, commands: crate::decoders::responses::commands::Commands, root: &SpanRecord, end: u64) {
+        self.responses.executions = Some((commands, root.clone(), end));
+    }
+
     pub fn finish(&mut self) -> Vec<SpanRecord> {
         self.finish_capture(None)
     }
 
     fn finish_capture(&mut self, signal: Option<&str>) -> Vec<SpanRecord> {
         let mut out = vec![];
+        self.tls_records.clear();
+        self.response_parts.clear();
         self.flush_pending_reads(&mut out);
+        self.responses.drain(self.last_ts, if signal.is_some() { "process_crash" } else { "truncated" },
+            &mut out, &mut || gen_id(&mut self.rnd_seq, 8));
         self.h3.drain(signal, self.last_ts, &mut out, &mut |n| gen_id(&mut self.rnd_seq, n));
         out
     }
@@ -1271,6 +1393,58 @@ mod tests {
             dir, ts: 1, wall_ns: 1, conn: conn.into(),
             payload: data.as_bytes().to_vec(), parent_ctx: parent,
         }
+    }
+
+    #[test]
+    fn tls_record_rejects_mismatches_and_drains_only_matched_requests() {
+        let root = cli_root("client", 1);
+        let mut dec = LiveDecoder::new_auto("client".into(), "test".into(), false)
+            .with_cli_root(Some(&root));
+        let block = event('W', "0x544c530000000000",
+            "0123456789abcdefGET /hello?secret=TEST_SECRET HTTP/1.1\r\n", None);
+        let wire = event('W', "0x544c570000000123", "0123456789abcdef\0Q", None);
+        let mut wrong = wire.clone();
+        wrong.payload[0] ^= 1;
+        dec.push_parsed_line(block.clone());
+        dec.push_parsed_line(wrong);
+        assert!(dec.drain_in_flight_on_crash("SIGABRT").is_empty());
+        dec.push_parsed_line(wire.clone());
+        assert_eq!(dec.pending_count(), 0);
+        dec.push_parsed_line(block.clone());
+        let mut short = wire.clone();
+        short.payload.pop();
+        dec.push_parsed_line(short);
+        assert_eq!(dec.pending_count(), 0);
+        dec.push_parsed_line(block);
+        dec.push_parsed_line(wire);
+        let spans = dec.drain_in_flight_on_crash("SIGABRT");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].parent_span_id.as_ref(), Some(&root.span_id));
+        assert_eq!(spans[0].attributes["url.scheme"], "https");
+        assert_eq!(spans[0].status, "ERROR");
+        assert!(!format!("{spans:?}").contains("TEST_SECRET"));
+    }
+
+    #[test]
+    fn cli_preserves_explicit_context_and_drains_a_split_request_on_crash() {
+        let root = cli_root("client", 1);
+        let mut dec = LiveDecoder::new_auto("client".into(), "test".into(), false)
+            .with_cli_root(Some(&root));
+        let task = ("ab".repeat(16), "cd".repeat(8), 0);
+        let dns = dec.push_parsed_line(event('W', "0x3", "DNSR 1000 0 local", Some(task.clone())));
+        assert_eq!(dns[0].trace_id, task.0);
+        assert_eq!(dns[0].parent_span_id.as_ref(), Some(&task.1));
+        let request = "POST /v1/responses HTTP/1.1\r\nAuthorization: TEST_SECRET\r\ntracepar";
+        dec.push_parsed_line(event('W', "fd:5", request, None));
+        let tail = format!("ent:00-{}-1234567890abcdef-01\r\n\r\n", root.trace_id);
+        dec.push_parsed_line(event('W', "fd:5", &tail, None));
+        let spans = dec.drain_in_flight_on_crash("SIGSYS");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].status, "ERROR");
+        assert_eq!(spans[0].span_id, "1234567890abcdef");
+        assert_eq!(spans[0].parent_span_id.as_ref(), Some(&root.span_id));
+        assert!(!format!("{spans:?}").contains("TEST_SECRET"));
+        assert!(dec.drain_in_flight_on_crash("SIGSYS").is_empty());
     }
 
     #[test]
