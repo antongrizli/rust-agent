@@ -1,33 +1,21 @@
-# Tokio и пул Hyper без SDK
+# Tokio and the Hyper connection pool without an SDK
 
-Изолированный эксперимент для Linux/glibc ARM64 и x86_64. Запуск из корня проекта
-с заполненным Docker-томом rust-agent-registry (зависимости обоих
-Cargo.lock, включая compat/Cargo.lock). Сеть при сборке и проверке отключена.
+Isolated experiment for Linux/glibc ARM64 and x86_64. Run from project root with a Docker volume containing the rust-agent-registry (Cargo.lock dependencies for both, including compat/Cargo.lock). Network is disabled during build and verification.
 
 ```sh
 sh experiments/tokio-preload/run.sh
 RUST_AGENT_ARCH=amd64 sh experiments/tokio-preload/run.sh
 ```
 
-Скрипт собирает обычное приложение без зависимости от агента, удаляет символы,
-запускает контроль без сенсора, затем тот же файл с LD_PRELOAD десять раз
-и сравнивает SHA-256. Профиль fat служит дополнительным тестом оптимизации.
-Приложение не передаёт traceparent и не читает ID задач.
+Script builds a regular application without agent dependency, strips symbols, runs control without sensor, then runs the same binary with LD_PRELOAD ten times and compares SHA-256. The fat profile serves as an additional optimization test. The application does not transmit traceparent and does not read task ID.
 
-## Что удалось проверить
+## What was verified
 
-В одном процессе работают два сервера Axum, клиент Reqwest с общим пулом
-и два рабочих потока Tokio. В каждом из десяти раундов 12 запросов
-идут через A в B, половина через spawn. Ещё один запрос идёт прямо в B.
-Только check.py использует маршруты и номера для проверки. Сенсор присваивает
-входящим GET последовательные локальные номера и печатает путь для сверки.
+In one process, two Axum servers, a Reqwest client with a shared pool, and two Tokio worker threads are running. In each of ten rounds, 12 requests go from A to B, half of them spawned; an additional request goes directly to B. Only check.py uses routes and numbers for validation. The sensor assigns sequential local numbers to incoming GET requests and prints the path for verification.
 
-Основная пара зависимостей — Tokio 1.54.2 и Hyper 1.13.1. Вторая пара
-в [compat](compat/Cargo.toml) — Tokio 1.54.1 и Hyper 1.12.0. Обе используют
-один и тот же исходный код приложения. Все сборки прошли strip.
-Матрица запускается для обычного сенсора, варианта с индексом и Waker.
+The primary dependency pair is Tokio 1.54.2 and Hyper 1.13.1. The second pair in [compat](compat/Cargo.toml) is Tokio 1.54.1 and Hyper 1.12.0. Both use the same original application codebase. All builds have been stripped. The matrix is launched for the regular sensor, the indexed variant, and the Waker variant.
 
-| Архитектура | Tokio / Hyper | Сборка | Верно | Пропуски | Ошибки |
+| Architecture | Tokio / Hyper | Build | Correct | Missed | Errors |
 |---|---|---|---:|---:|---:|
 | ARM64 | 1.54.2 / 1.13.1 | release | 1200 | 0 | 0 |
 | ARM64 | 1.54.2 / 1.13.1 | fat | 1200 | 0 | 0 |
@@ -38,89 +26,38 @@ RUST_AGENT_ARCH=amd64 sh experiments/tokio-preload/run.sh
 | x86_64 | 1.54.1 / 1.12.0 | release | 1200 | 0 | 0 |
 | x86_64 | 1.54.1 / 1.12.0 | fat | 1200 | 0 | 0 |
 
-Для каждого варианта все 800 фоновых запросов остались без родителя. В 16 отрицательных
-запусках подмена не дала событий. Контрольные суммы восьми файлов совпали.
-Запуски x86_64 выполнялись через Docker с эмуляцией на ARM64.
-В предыдущей серии 11 из 9600 связей были пропущены без диагностики.
-При повторении на x86_64 fat 17 пропусков из 3600 были связаны с несколькими
-совпадениями. Дополнительный прогон выявил повтор одного адреса в двух полях.
-Установить причину каждого из прежних 11 пропусков задним числом нельзя.
+For each variant, all 800 background requests remained without parents. In 16 negative runs, event substitution produced no events. Control sums of eight files matched. x86_64 runs were executed via Docker with ARM64 emulation. In the previous series, 11 out of 9600 links were dropped without diagnosis. On re-run on x86_64 fat, 17 out of 3600 drops were linked to multiple coincidences. An additional run revealed a duplicate address in two fields. It is impossible to determine the cause of each of the previous 11 drops retrospectively.
 
-Проверка падает при любой ошибочной связи, пропуске события или покрытии
-менее 95% за запуск. Пропущенная связь и ошибочная связь считаются отдельно.
+The check fails on any erroneous connection, event drop, or coverage below 95% during a run. Connection drops and erroneous connections are considered separately.
 
-## Отмена и повторная попытка
+## Cancellation and retry
 
-[Дополнительный стенд](examples/cancel.rs) ждёт приёма запроса на сервере B,
-отменяет ожидающий ответ Future и повторяет запрос через тот же клиент.
-Это явная повторная попытка на уровне приложения. Notify используется только
-для синхронизации нагрузки. Сенсор не получает сигналов от тестового кода.
-На каждой архитектуре в release + strip с основной парой версий проверены
-1200 отменяемых попыток и 1200 повторных. Все получили правильного родителя.
-Сенсор извлекает контекст перед отправкой, поскольку после записи получатель
-уже может закрыть канал. Событие фиксируется только после успешной записи.
-Лабораторные обёртки предполагают корректные входные буферы send и writev.
+[Additional test setup](examples/cancel.rs) waits for a request to server B, cancels the pending Future response, and retries the request through the same client. This is an explicit retry at the application level. Notify is used solely for load synchronization. The sensor does not receive signals from the test code. On each architecture, in release + strip mode with the main version pair, 1200 canceled attempts and 1200 retries were verified. All had the correct parent. The sensor extracts context before sending, as the receiver may close the channel after the record is written. The event is recorded only after successful write. Laboratory wrappers assume valid input buffers for send and writev.
 
-## Перенос контекста через Tokio Waker
+## Context propagation through Tokio Waker
 
 ```sh
 SENSORS=wake sh experiments/tokio-preload/run.sh
 RUST_AGENT_ARCH=amd64 SENSORS=wake sh experiments/tokio-preload/run.sh
 ```
 
-[Вариант wake](waker.h) собирается с флагом -DWAKE_PROBE только у сенсора.
-Он не перехватывает malloc. Загрузчик ищет одну таблицу RawWakerVTable.
-Проверяется, что clone увеличивает счётчик ссылок на 64 и возвращает
-указатель именно на найденную таблицу. При неоднозначности или отсутствии
-таблицы сенсор пропускает подмену. Обёртка wake_by_val вызывает исходную
-функцию ровно один раз. Остальные операции Waker остаются неизменными.
+[Wake variant](waker.h) is built with the -DWAKE_PROBE flag only for the sensor. It does not intercept malloc. The loader searches for one RawWakerVTable. It is verified that clone increments the reference counter by 64 and returns exactly the pointer to the found table. If the table is ambiguous or absent, the sensor skips the substitution. The wake_by_val wrapper calls the original function exactly once. All other Waker operations remain unchanged.
 
-Пробуждения от обработки тела предыдущего ответа конфликтовали с отправкой
-следующего запроса. Для отбора используется сигнатура места вызова Tokio mpsc
-для release и fat LTO. Уведомление может прийти и тогда, когда драйвер
-уже поставлен в очередь Tokio (NOTIFIED). Если он ещё не вошёл в poll,
-сохраняется ID входящего запроса. Для текущего poll используется отдельная
-метка под блокировкой корзины. Она покрывает и промежуток до установки
-RUNNING внутри Tokio. При выходе снимается только собственная метка,
-без разыменования указателя на потенциально освобождённую задачу.
-При RUNNING, COMPLETE, CANCELLED или активной метке сенсор не принимает
-уведомление. Подсказка действует только для первого GET
-в ближайшем poll. Повторное уведомление, повторное выделение задачи и выход
-из poll без записи не дают использовать прежний ID. Если подсказки нет,
-проверяется канал oneshot. Поле fast считает запросы без process_vm_readv.
+Wake-ups from processing the previous response's body conflicted with the sending of the next request. For selection, the call site signature is used, with Tokio mpsc for release and fat LTO. A notification may arrive even when the driver is already queued in Tokio (NOTIFIED). If it hasn't entered poll yet, the ID of the incoming request is preserved. For the current poll, a separate tag under the basket lock is used. It covers the period until RUNNING is set inside Tokio. Upon exit, only its own tag is removed, without dereferencing the pointer to a potentially freed task. During RUNNING, COMPLETE, CANCELLED, or active tagging, the sensor does not accept notifications. The hint acts only for the first GET in the nearest poll. Repeated notifications, repeated task allocation, and exit from poll without recording do not allow reuse of the previous ID. If no hint is present, the oneshot channel is checked. The fast field counts requests without process_vm_readv.
 
-Сигнатура mpsc не доказывает, что в очереди находится конкретный HTTP-запрос.
-На быстром пути нет независимой сверки с oneshot. Другие очереди в той же
-задаче, незнакомые версии компилятора или изменение порядка пробуждений могут
-привести к ошибке. Проверки в check.py и steady.py используют номера запросов
-для независимой сверки после запуска. Агент не использует эти номера при
-выборе родителя. Механизм остаётся в лабораторной сборке.
+The mpsc signature does not guarantee that a specific HTTP request is present in the queue. On the fast path, there is no independent verification against oneshot. Other queues in the same task, unfamiliar compiler versions, or changes in wake-up order could lead to errors. The check.py and steady.py checks use request numbers for independent verification after startup. The agent does not use these numbers when selecting a parent. The mechanism remains in lab build.
 
-## Работающий сервер под нагрузкой
+## Working server under load
 
 ```sh
 ROUNDS=3 SECONDS_PER_MODE=4 sh experiments/tokio-preload/steady.sh
 ```
 
-[Стенд](examples/steady.rs) использует два процесса одного release-бинарника
-после strip. Только сервер получает LD_PRELOAD. В нём работают два сервиса
-Axum и общий пул Reqwest на четырёх потоках Tokio. Отдельный клиент
-поддерживает заданное через CONCURRENCY число параллельных запросов без пауз
-(по умолчанию 16). Половина обработчиков
-вызывает B через spawn. После секунды прогрева клиент запускается заново
-на SECONDS_PER_MODE секунд (по умолчанию 10). Время ответа включает
-оба HTTP-вызова. CPU берётся из /proc сервера, лог записывается во временный
-файл и сверяется с ID запросов после остановки. Стенд требует свободного места
-для трёх строк на запрос. Измерение относится к локальному Docker ARM64.
+The [test setup](examples/steady.rs) runs two processes from the same stripped release binary. Only the server gets LD_PRELOAD. It runs two Axum services and a shared Reqwest pool on four Tokio threads. A separate client continuously issues CONCURRENCY parallel requests (default 16). Half the handlers call B via spawn. After a one-second warm-up, the client restarts and runs for SECONDS_PER_MODE seconds (default 10). Response time includes both HTTP calls. CPU usage comes from the server's /proc entry. The test writes a temporary log and checks it against request IDs after shutdown. Allow space for three lines per request. These measurements apply to local Docker on ARM64.
 
-Скрипт сравнивает работу без агента, обычную очередь и вариант wake.
-ROUNDS задаёт число серий (по умолчанию одна). В каждой следующей серии
-первый режим перемещается в конец. За три серии каждый режим оказывается
-на каждой позиции по одному разу. Для пропускной способности, задержек и CPU
-используется медиана трёх значений, для числа связей и пропусков — сумма.
-Число вызовов process_vm_readv делится на общее число исходящих запросов.
+The script compares the performance without the agent, standard queue, and wake mode. ROUNDS specifies the number of rounds (default is one). In each subsequent round, the first mode is moved to the end. After three rounds, each mode appears in each position exactly once. For throughput, latency, and CPU usage, the median of three values is used; for connection count and drops, the sum is used. The number of process_vm_readv calls is divided by the total number of outgoing requests.
 
-### Раздельные буферы потоков и бинарный формат TKE1
+### Separate stream buffers and binary TKE1 format
 
 ```sh
 SENSORS="rings binary" sh experiments/tokio-preload/run.sh
@@ -128,278 +65,142 @@ RUST_AGENT_ARCH=amd64 SENSORS="rings binary" sh experiments/tokio-preload/run.sh
 CONCURRENCY="1 16 64" MODES="baseline wake rings binary" SECONDS_PER_MODE=2 ROUNDS=3 sh experiments/tokio-preload/steady.sh
 ```
 
-[Кольцевые буферы по потокам](rings.h) включаются флагом `-DTHREAD_RINGS`
-поверх корреляции Waker (`-DWAKE_PROBE`). Каждый рабочий поток один раз
-занимает собственный SPSC-буфер на 1024 записи без общей блокировки очереди.
-Поток записи пакетно вычитывает буферы и сбрасывает данные блоками до 32 КиБ.
-При добавлении `-DBINARY_EVENTS` записи кодируются в бинарный формат `TKE1`
-(40-байтовый заголовок little-endian + `path` + `reason`, без `snprintf`) и
-передаются в отдельный файловый дескриптор `TOKIO_LAB_FD`, не смешиваясь с
-журналом приложения и каналом TLS. Для чтения и сверки потока добавлен
-отдельный лабораторный декодер
-[tokio-events.rs](../../core/agent-runner/examples/tokio-events.rs).
+Enable [per-thread ring buffers](rings.h) with `-DTHREAD_RINGS` alongside Waker correlation (`-DWAKE_PROBE`). Each worker thread claims its own 1024-entry SPSC buffer once, without a shared queue lock. The writer thread reads buffers in batches and flushes blocks of up to 32 KiB. Adding `-DBINARY_EVENTS` encodes records in the binary `TKE1` format (a 40-byte little-endian header + `path` + `reason`, without `snprintf`). Records go to the separate `TOKIO_LAB_FD` file descriptor, keeping them separate from the application log and TLS channel. The dedicated experimental decoder [tokio-events.rs](../../core/agent-runner/examples/tokio-events.rs) reads and checks this stream.
 
-Медианы трёх серий на ARM64 (одинаковая корреляция Waker, меняется только
-подсистема очереди и вывода). Потери рассчитаны относительно запуска без агента.
+Medians of three series on ARM64 (same correlation of Waker, only the queue and output subsystems change). Losses are calculated relative to the run without agent.
 
-| Параллельных запросов | Без агента | wake (общая очередь) | rings (буферы потоков, текст) | binary (буферы потоков, TKE1) | Потери wake / rings / binary |
+| Number of parallel requests | Without agent | wake (shared queue) | rings (stream buffers, text) | binary (stream buffers, TKE1) | Losses wake / rings / binary |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 11 354 | 11 041 | 11 133 | 10 867 | 2,8% / 1,9% / 4,3% |
 | 16 | 64 800 | 61 145 | 63 033 | 62 519 | 5,6% / 2,7% / 3,5% |
 | 64 | 73 236 | 66 875 | 69 637 | 70 333 | 8,7% / 4,9% / 4,0% |
 
-| Параллельных запросов | CPU без агента / wake / rings / binary, мкс на запрос | p99 без агента / wake / rings / binary, мкс |
+| Number of parallel requests | CPU without agent / wake / rings / binary, µs per request | p99 without agent / wake / rings / binary, µs |
 |---:|---:|---:|
 | 1 | 49,31 / 53,88 / 53,43 / 54,29 | 149 / 167 / 169 / 170 |
 | 16 | 51,90 / 56,80 / 55,73 / 55,23 | 409 / 430 / 416 / 429 |
 | 64 | 48,19 / 53,87 / 52,52 / 51,29 | 1339 / 1460 / 1409 / 1382 |
 
-При 64 параллельных запросах переход на раздельные SPSC-буферы (`rings`)
-сократил потери пропускной способности с 8,7% до 4,9% (дополнительный CPU
-снизился с +5,68 до +4,33 мкс на запрос), а отказ от `snprintf` в пользу
-бинарного формата `TKE1` (`binary`) довёл потери до 4,0% (дополнительный CPU
-+3,10 мкс на запрос, −45% от накладных расходов `wake`). Целевой порог в 5%
-выполнен при 1, 16 и 64 параллельных запросах.
+With 64 parallel requests, switching to separate SPSC buffers (`rings`) reduced throughput loss from 8.7% to 4.9% (additional CPU decreased from +5.68 to +4.33 μs per request), while replacing `snprintf` with binary format `TKE1` (`binary`) brought losses down to 4.0% (additional CPU +3.10 μs per request, −45% of `wake` overhead). The target 5% loss threshold was achieved at 1, 16, and 64 parallel requests.
 
-Проверка корректности и потерь событий:
-- Под нагрузкой в режиме `rings` проверено 856 293 запроса (2 пропуска из-за
-  `pending`, 0 ложных связей, 0 отброшенных событий).
-- Под нагрузкой в режиме `binary` проверено 862 364 запроса (1 пропуск из-за
-  `pending`, 0 ложных связей, 0 отброшенных событий; при 64 запросах — 0 из
-  422 852).
-- Регрессионная матрица `run.sh` (ARM64 и эмулируемая x86_64, все сборки и
-  `cancel`): пройдены все 14 400 проверок связей для `rings` и 14 400 для
-  `binary` (0 пропусков, 0 ошибок), а также юнит-тесты декодера `TKE1`.
+Event correctness and loss verification:
+- Under load in `rings` mode, 856,293 requests were verified (2 drops due to `pending`, 0 false links, 0 dropped events).
+- Under load in `binary` mode, 862,364 requests processed (1 drop due to `pending`, 0 false links, 0 dropped events; for 64 requests — 0 out of 422,852).
+- Regression matrix `run.sh` (ARM64 and emulated x86_64, all builds and `cancel`): all 14,400 link checks for `rings` and 14,400 for `binary` passed (0 drops, 0 errors), as well as unit tests for decoder `TKE1`.
 
-### Живой pipe в декодер и отказоустойчивость канала
+### Live pipe in decoder and channel fault tolerance
 
 ```sh
 CONCURRENCY="1 16 64" MODES="baseline binary pipe" SECONDS_PER_MODE=2 ROUNDS=3 sh experiments/tokio-preload/steady.sh
 ```
 
-В режиме `pipe` сенсор `binary.so` передаёт `TKE1` не во временный файл, а в
-живой OS pipe, который одновременно под нагрузкой читает и декодирует процесс
-[tokio-events.rs](../../core/agent-runner/examples/tokio-events.rs). Медианы
-трёх серий на ARM64:
+In `pipe` mode, the `binary.so` sensor transmits `TKE1` not to a temporary file, but into a live OS pipe, which simultaneously reads and decodes the process [tokio-events.rs](../../core/agent-runner/examples/tokio-events.rs). Median values for three series on ARM64:
 
-| Параллельных запросов | Без агента, RPS | `binary` (файл), RPS | `pipe` (живой декодер), RPS | Потери `binary` / `pipe` | CPU сервера (без / `binary` / `pipe`), мкс | CPU декодера, мкс/запрос |
+| Parallel requests | Without agent, RPS | `binary` (file), RPS | `pipe` (live decoder), RPS | Losses `binary` / `pipe` | CPU server (without / `binary` / `pipe`), µs | CPU decoder, µs/request |
 |---:|---:|---:|---:|---:|---:|---:|
 | 1 | 11 415 | 10 966 | 10 802 | 3,9% / 5,4% | 49,05 / 53,83 / 56,00 | ~1,85 |
 | 16 | 64 379 | 62 816 | 62 346 | 2,4% / 3,2% | 52,32 / 54,81 / 55,22 | ~1,04 |
 | 64 | 71 626 | 70 189 | 68 294 | 2,0% / 4,7% | 49,18 / 51,46 / 52,31 | ~1,24 |
 
-На всех уровнях параллелизма в режиме `pipe` зафиксировано 0 отброшенных событий
-и 0 ложных связей (при 64 запросах — 0 пропусков из 384 734). Сам процесс
-декодера `TKE1` потребляет около 1,0–1,2 мкс CPU на запрос при ~200 тыс.
-событий в секунду.
+At every concurrency level, `pipe` mode recorded 0 dropped events and 0 false correlations. With 64 concurrent requests, there were 0 misses out of 384 734. The `TKE1` decoder process itself uses about 1.0–1.2 µs of CPU time per request at roughly 200 thousand events per second.
 
-Для защиты инструментируемого приложения при сбоях потребителя дескриптор
-`TOKIO_LAB_FD` переводится в `O_NONBLOCK`, а запись пакетов использует `poll` с
-короткими интервалами и проверкой флага завершения. Сценарии отказов проверяются
-в [resilience.py](resilience.py):
-- **Гибель декодера (`SIGKILL`) под нагрузкой**: приложение не получает фатальный
-  `SIGPIPE`, продолжает обслуживать HTTP без ошибок (~63,7 тыс. RPS) и чисто
-  отключает поток записи (`event writer failed`).
-- **Остановка декодера (`SIGSTOP`) до переполнения pipe и колец**: рабочие
-  потоки Tokio не блокируются (~62,8 тыс. RPS), лишние записи отбрасываются в
-  счётчик `dropped`, а после возобновления (`SIGCONT`) фрейминг `TKE1` остаётся
-  полностью корректным.
-- **Штатный выход (`atexit`) при полностью забитом pipe**: процесс завершается с
-  кодом 0 за ~0,22 с без зависания в `pthread_join`.
+To protect the instrumented application from consumer failures, the descriptor `TOKIO_LAB_FD` is set to `O_NONBLOCK`, and packet writing uses `poll` with short intervals and completion flag checking. Failure scenarios are verified in [resilience.py](resilience.py):
+- **Decoder death (`SIGKILL`) under load**: the application does not receive fatal `SIGPIPE`, continues serving HTTP without errors (~63.7k RPS), and cleanly disables write stream (`event writer failed`).
+- **Decoder stop (`SIGSTOP`) before pipe and ring overflow**: Tokio worker threads are not blocked (~62.8k RPS), excess records are dropped and counted in `dropped`, and after resumption (`SIGCONT`) the framing `TKE1` remains fully intact.
+- **Normal exit (`atexit`) upon fully filled pipe**: process terminates with exit code 0 in ~0.22 s without hanging in `pthread_join`.
 
-### Проверка уже поставленных в очередь задач
+### Check of already queued tasks
 
 ```sh
 CONCURRENCY="1 16 64" MODES="baseline idle wake" SECONDS_PER_MODE=2 sh experiments/tokio-preload/steady.sh
 CONCURRENCY="1 16 64" MODES="baseline quiet wake" SECONDS_PER_MODE=2 ROUNDS=3 sh experiments/tokio-preload/steady.sh
 ```
 
-В режиме idle игнорируются уведомления задач с NOTIFIED. В одиночной
-контрольной серии при параллелизме 16 это объяснило 32 329 из 33 616
-обращений к oneshot. При параллелизме 64 доля составила 51 530 из 52 390.
-В режиме wake в этих же сценариях к oneshot пришлось обратиться для 1 347
-из 122 189 и 966 из 133 483 запросов соответственно. Одно обращение
-может включать несколько чтений памяти.
+In idle mode, notifications from NOTIFIED tasks are ignored. In a single test run, with 16 parallel threads, this explained 32,329 out of 33,616 calls to oneshot. With 64 parallel threads, the fraction reached 51,530 out of 52,390. In wake mode, for the same scenarios, oneshot was invoked for 1,347 out of 122,189 and 966 out of 133,483 requests, respectively. A single call may include multiple memory reads.
 
-Режим quiet оставляет перехват и корреляцию, но не запускает поток записи
-и не ставит события в очередь. Результат поиска записывается в volatile,
-чтобы компилятор не удалил вычисления. Правильность связей в этом режиме
-не проверяется. Разница quiet и wake оценивает совокупные расходы на очередь,
-форматирование и запись, включая влияние планировщика. Это не изолированный
-замер стоимости каждого системного вызова.
+The quiet mode retains interception and correlation but does not start the recording stream nor queues events. Search results are stored in volatile to prevent the compiler from eliminating the computations. Link correctness in this mode is not verified. The difference between quiet and wake evaluates the combined overhead of queuing, formatting, and recording, including the impact of the scheduler. This is not an isolated measurement of the cost of each system call.
 
-Медианы трёх серий на ARM64. В столбцах с пропускной способностью приведены
-запросы в секунду. Потери рассчитаны относительно запуска без агента.
-Результаты связей суммированы только для wake с включённым выводом.
+Medians from three series on ARM64. In the throughput columns, requests per second are shown. Losses are calculated relative to the baseline without the agent. Link results are aggregated only for wake with output enabled.
 
-| Параллельных запросов | Без агента | quiet | wake | Потери wake | Без чтения памяти через process_vm_readv | Пропуски | Неверные связи |
+| Number of parallel requests | Without agent | quiet | wake | Wake losses | Without memory read via process_vm_readv | Drops | Incorrect links |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 11 275 | 11 200 | 11 078 | 1,7% | 66 097 из 66 097 | 0 | 0 |
-| 16 | 62 557 | 61 088 | 60 369 | 3,5% | 358 906 из 362 888 | 1 | 0 |
-| 64 | 71 935 | 70 579 | 66 705 | 7,3% | 397 556 из 400 505 | 0 | 0 |
+| 1 | 11 275 | 11 200 | 11 078 | 1,7% | 66 097 out of 66 097 | 0 | 0 |
+| 16 | 62 557 | 61 088 | 60 369 | 3,5% | 358 906 out of 362 888 | 1 | 0 |
+| 64 | 71 935 | 70 579 | 66 705 | 7,3% | 397 556 out of 400 505 | 0 | 0 |
 
-| Параллельных запросов | CPU без агента / quiet / wake, мкс на запрос | p99 без агента / quiet / wake, мкс |
+| Number of parallel requests | CPU without agent / quiet / wake, μs per request | p99 without agent / quiet / wake, μs |
 |---:|---:|---:|
 | 1 | 49,96 / 49,99 / 53,86 | 154 / 157 / 165 |
 | 16 | 53,76 / 54,81 / 57,61 | 448 / 479 / 438 |
 | 64 | 48,90 / 50,31 / 54,26 | 1370 / 1399 / 1454 |
 
-Из 829 490 запросов с выводом один остался без родителя из-за pending.
-При параллелизме 64 на вывод пришлось примерно 3,95 мкс из 5,36 мкс
-дополнительного CPU на запрос. Измерение не разделяет расходы на блокировки,
-копирование, форматирование и запись. На этом стенде целевые 5% относятся
-к пропускной способности. Они достигнуты при 1 и 16 запросах, но не при 64.
-Короткие серии на loopback не позволяют гарантировать тот же результат
-на другом сервисе.
+Out of 829,490 requests with output, one remained without a parent due to pending. With 64 parallelism, the output consumed approximately 3.95 μs out of 5.36 μs additional CPU per request. This measurement does not separate costs for blocking, copying, formatting, and recording. On this test setup, target 5% corresponds to throughput. It is achieved at 1 and 16 requests, but not at 64. Short loopback series do not guarantee the same result on another service.
 
-### Предыдущая серия Waker на ARM64 без поддержки NOTIFIED
+### Previous Waker series on ARM64 without NOTIFIED support
 
-| Режим | Запросов/с | p50, мкс | p99, мкс | CPU, мкс/запрос | Чтений | Пропуски | Неверные связи |
+| Mode | Requests/s | p50, μs | p99, μs | CPU, μs/request | Reads | Drops | Invalid links |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Без агента | 64 802 | 241 | 413 | 52,02 | — | — | — |
-| Очередь и oneshot | 52 008 | 303 | 486 | 71,88 | 6,53 | 1 из 624 723 | 0 |
-| Waker с проверкой oneshot при отсутствии подсказки | 59 371 | 264 | 446 | 60,34 | 1,82 | 1 из 711 220 | 0 |
+| Without agent | 64 802 | 241 | 413 | 52.02 | — | — | — |
+| Queue and oneshot | 52 008 | 303 | 486 | 71.88 | 6.53 | 1 out of 624 723 | 0 |
+| Waker with oneshot check in absence of hint | 59 371 | 264 | 446 | 60.34 | 1.82 | 1 out of 711 220 | 0 |
 
-Вариант Waker обработал 509 350 запросов без чтения через process_vm_readv
-(71,6%). Для остальных 201 870 потребовался поиск канала. В обоих режимах
-единственным пропуском был pending. Медианная пропускная способность
-с Waker на 14,2% выше варианта с постоянным поиском, на 8,4% ниже запуска
-без сенсора. CPU на запрос вырос на 16,0% относительно запуска без сенсора.
-Целевые 5% снижения пропускной способности пока не достигнуты.
+The Waker variant processed 509,350 requests without using process_vm_readv (71.6%). For the remaining 201,870 requests, channel lookup was required. In both modes, the only bottleneck was pending. The median throughput with Waker was 14.2% higher than with constant channel lookup and 8.4% lower than without sensor usage. CPU per request increased by 16.0% compared to the no-sensor run. Target 5% reduction in throughput has not yet been achieved.
 
-### Предыдущая серия с индексом
+### Previous series with index
 
-Для воспроизведения укажите `MODES="baseline queue index"` перед командой
-запуска стенда. Эти измерения проводились отдельно от серии Waker.
+To reproduce, specify `MODES="baseline queue index"` before the test setup command. These measurements were conducted separately from the Waker series.
 
-| Сенсор | Запросов/с | p50, мкс | p99, мкс | CPU, мкс/запрос | Чтений | Пропуски | Неверные связи |
+| Sensor | Requests/s | p50, μs | p99, μs | CPU, μs/request | Reads | Drops | Invalid links |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Нет | 63 937 | 244 | 426 | 52,52 | — | — | — |
-| Очередь | 51 058 | 307 | 510 | 72,98 | 6,61 | 4 из 601 952 | 0 |
-| Очередь с индексом | 56 817 | 275 | 463 | 63,64 | 3,00 | 11 из 678 806 | 0 |
+| None | 63 937 | 244 | 426 | 52.52 | — | — | — |
+| Queue | 51 058 | 307 | 510 | 72.98 | 6.61 | 4 out of 601 952 | 0 |
+| Indexed queue | 56 817 | 275 | 463 | 63.64 | 3.00 | 11 out of 678 806 | 0 |
 
-Обычный сенсор отстал от запуска без агента на 20,1% по пропускной способности,
-вариант с индексом — на 11,1%. В обоих вариантах все пропуски имели причину
-pending. При повторном чтении ожидающая задача ещё не зарегистрировалась.
-Эти данные относятся только к трём коротким сериям с одной нагрузкой.
-В отдельном десятисекундном прогоне без индекса было 0 пропусков из 517 977,
-с индексом — 4 из 568 714. Разброс не позволяет приписать различие в числе
-пропусков самому индексу.
+Compared with the run without the agent, throughput fell by 20.1% with the standard sensor and by 11.1% with the index. Both variants reported pending for every miss. The waiting task had yet to register when the second read occurred. These data cover only three short runs at a single load. A separate ten-second run recorded 0 misses out of 517 977 without the index and 4 out of 568 714 with it. The variability prevents us from attributing the difference in misses to the index itself.
 
-## Предварительный отбор адресов
+## Initial address filtering
 
-Обе версии сенсора используют указатель живой задачи, переданный обёртке poll.
-Перед чтением полей Future проверяются таблица задачи и смещение trailer.
-Предполагаются нетегированные адреса. Слова, указывающие в RELRO, исключаются.
-Снимки объекта Future и кандидатов на канал по-прежнему читаются через
-process_vm_readv. За раз запрашиваются до 32 адресов. При конкурирующих
-каналах родитель не назначается.
+Both sensor versions use a pointer to a live task, passed to the poll wrapper. Before reading Future fields, the task's task table and trailer offset are checked. Untagged addresses are assumed. Words pointing to RELRO are excluded. Future object and candidate channel snapshots are still read through process_vm_readv. Up to 32 addresses are requested per call. Parent is not assigned during concurrent channels.
 
-[Индекс адресов](allocation_index.h) включается только при сборке отдельного
-сенсора с -DINDEX_ARC. Сборка приложения не меняется. Лабораторный вариант
-перехватывает malloc через glibc и отмечает возможные адреса в битовом массиве
-на 512 КиБ. Учитываются выделения не меньше заголовка oneshot и с размером,
-кратным размеру машинного слова. Размер конкретного запроса Hyper не задан.
-Биты не удаляются при free. Коллизии и повторное использование адресов
-увеличивают число проверок. По мере заполнения массива эффект может снизиться.
-Бит не определяет родителя. Остаются проверки обоих Waker, состояния канала
-и повторного снимка.
+[Address index](allocation_index.h) is enabled only when building a standalone sensor with -DINDEX_ARC. Application build remains unchanged. The lab version intercepts malloc through glibc and marks possible addresses in a 512 KiB bit array. Allocations larger than the oneshot header and with sizes divisible by the machine word size are considered. The exact size of a Hyper request is not specified. Bits are not cleared upon free. Collisions and reuse of addresses increase the number of checks. As the array fills, the effect may diminish. A bit does not indicate the parent. Checks for both Waker states, channel state, and re-snapshot remain.
 
-Индекс допустим только в изолированном тесте со стандартным системным
-аллокатором Rust и glibc. Он вызывает __libc_malloc напрямую, в том числе
-до распознавания профиля. При другом аллокаторе, дополнительном перехвате
-malloc или другом пути выделения Arc возможны пропуски кандидатов и неверные
-связи. По этой причине индекс не входит в обычную сборку сенсора.
+Index is only valid in an isolated test with the standard system allocator in Rust and glibc. It directly calls __libc_malloc, including before profile detection. With another allocator, additional malloc interception, or alternative Arc allocation paths, candidate drops and incorrect links may occur. For this reason, the index is not included in the regular sensor build.
 
-## Передача событий и поиск родителя
+## Event propagation and parent search
 
-- Вместо одной блокировки таблица задач использует 256 блокировок для
-  независимых групп. При коллизии ключа проверяется полный адрес задачи.
-- Поток запоминает размер Future по адресу неизменяемой таблицы методов.
-  Адрес и смещение callback не кэшируются. Чтение только одного поля могло
-  бы скрыть второй подходящий канал. При незарегистрированном получателе
-  сенсор один раз повторяет весь поиск без ожидания.
-- [Очередь](events.h) хранит до 8192 копий событий. Поток записи группирует
-  до 128 событий с ожиданием до 1 мс. Производители берут короткую блокировку
-  очереди и не выполняют файловый ввод-вывод. При переполнении или пути
-  длиннее 95 байт событие отбрасывается. При нормальном завершении выводится
-  счётчик потерь и ожидается завершение записи. Если stderr заблокирован,
-  завершение может задержаться. При аварийном завершении хвост может потеряться.
-  Режим сравнения с синхронной записью собирается с -DSYNC_OUTPUT только
-  для сенсора.
+- Instead of a single lock, the task table uses 256 separate locks for independent groups. On key collision, the full task address is verified.
+- The flow records the size of Future at the address of an immutable method table. The address and offset of the callback are not cached. Reading only one field might hide the second suitable channel. When a sensor has an unregistered receiver, it performs the entire search once without waiting.
+- The [queue](events.h) stores up to 8192 event copies. The recording stream groups up to 128 events with a wait time of up to 1 ms. Producers take a short queue lock and perform no file I/O. Events are dropped upon overflow or when the path length exceeds 95 bytes. On normal termination, a loss counter is printed and recording waits for completion. If stderr is blocked, completion may be delayed. On emergency termination, the tail may be lost. The sync recording mode is collected only with -DSYNC_OUTPUT for the sensor.
 
-## Короткий тест отмен до внедрения очереди
+## Short test cancellation prior to queue integration
 
-Команда `sh experiments/tokio-preload/bench.sh` запускает на ARM64 три
-режима в перемешанном порядке. В каждом два прогрева и 30 замеров.
-Медианы включают запуск процесса, 120 входящих запросов, 240 попыток на B
-и для сенсора вывод событий в pipe. Проверка событий выполняется вне замера.
-Число чтений учитывает process_vm_readv для поиска канала на одну попытку к B.
+The command `sh experiments/tokio-preload/bench.sh` runs three modes in random order on ARM64. Each mode includes two warm-up phases and 30 measurements. Medians include process startup, 120 incoming requests, 240 B attempts, and sensor event output to a pipe. Event validation is performed outside of the measurement. Read counts account for process_vm_readv calls used to discover the channel on each B attempt.
 
-| Режим | Время процесса, мс | CPU, мс | Чтений на попытку |
+| Mode | Process time, ms | CPU, ms | Reads per attempt |
 |---|---:|---:|---:|
-| Без сенсора | 15,32 | 18,30 | 0 |
-| По одному адресу | 29,37 | 42,07 | 35,29 |
-| До 16 адресов за вызов | 27,18 | 35,51 | 10,73 |
+| Without sensor | 15.32 | 18.30 | 0 |
+| One address | 29.37 | 42.07 | 35.29 |
+| Up to 16 addresses per call | 27.18 | 35.51 | 10.73 |
 
-В этом локальном сценарии время процесса с пакетным чтением выросло на 77%.
-Результат не измеряет задержку отдельного запроса в работающем сервисе.
+In this local scenario, the time for the process with batch reading increased by 77%. The result does not measure the latency of individual requests in the running service.
 
-## Выбор профиля до изменения памяти
+## Profile selection before memory change
 
-[profile.h](profile.h) проверяет наличие четырёх путей исходников для каждой
-из двух пар версий в доступных для чтения неизменяемых сегментах ELF.
-Затем для каждого кандидата в таблицы проверяет инструкции целевой архитектуры.
-Профиль outlined распознаёт переход к обработчику и проверку результата
-вызова, inlined распознаёт встроенные проверки состояния и счётчика ссылок.
-Имена режимов сборки сенсору не передаются. Проверка ожидаемого режима
-выполняется отдельно в check.py.
+[profile.h](profile.h) verifies the presence of four source paths for each of two version pairs in the available, read-only, immutable ELF segments. Then, for each candidate in the tables, it checks target architecture instructions. The outlined profile detects jumps to exception handlers and call result validation, while the inlined profile detects inlined state and reference counter checks. Sensor build mode names are not transmitted. Expected mode validation is performed separately in check.py.
 
-Отсутствие маркеров, неизвестная или смешанная форма кода, отсутствие
-таблицы с ожидаемым смещением trailer отключают подмену до mprotect.
-Смещение callback в профиле не задаётся.
+Missing markers, unknown or mixed code form, absence of expected trailer offset table disables replacement until mprotect. Callback offset in profile is not specified.
 
-Для каждого бинарника run.sh также запускает две изменённые копии сенсора.
-В первой указана другая версия Tokio, во второй испорчены сигнатуры poll.
-Оба отрицательных теста требуют завершения приложения без событий запросов.
+For each binary, run.sh also launches two modified sensor copies. In the first, a different Tokio version is specified, in the second, poll signatures are corrupted. Both are negative tests requiring application termination without request events.
 
-## Механизм
+## Mechanism
 
-1. В конструкторе probe.c ищет в PT_GNU_RELRO шаблон Tokio Vtable из
-   семи адресов кода и трёх смещений. Временно делает страницы записываемыми,
-   подменяет указатели poll в памяти и возвращает защиту чтения.
-2. Обёртка poll сохраняет и восстанавливает текущую задачу. Для inherit
-   отслеживается выделение выровненных блоков через posix_memalign.
-   Наследование при создании не годится для длительно живущих задач Hyper.
-3. Для waiter при исходящем GET сенсор читает callback диспетчера Hyper
-   HTTP/1. В Hyper 1.13.1 метод try_send передаёт запрос вместе с отправителем
-   ответа через Envelope. Получатель ответа ждёт в другой задаче. В момент
-   записи запроса у Tokio oneshot доступны оба Waker. Сенсор проверяет, что
-   передающая сторона принадлежит текущему драйверу, и ищет контекст по
-   адресу задачи получателя. Основная сборка не перехватывает malloc/free.
-4. Сенсор читает размер и выравнивание объекта Future из его таблицы
-   методов. Принимаются объекты до 1024 байт с выравниванием 8 байт.
-   Среди слов объекта ищется единственный указатель на активный канал,
-   отправитель которого совпадает с текущей задачей. Два разных подходящих адреса
-   приводят к пропуску связи. Повтор одного адреса учитывается один раз. Поиск повторяется для каждого запроса.
-   Два одинаковых снимка заголовка Arc через process_vm_readv, состояние 9
-   (оба Waker зарегистрированы), счётчики 2/1 и совпадение таблиц Waker
-   обязательны. При отказе чтения или несовпадении связь пропускается.
-   test.c моделирует сдвиг поля, неоднозначность, смену получателя,
-   закрытие канала, неверный размер и недоступный адрес.
+1. In the probe.c constructor, it searches in PT_GNU_RELRO for the Tokio vtable template consisting of seven code addresses and three offsets. Temporarily makes pages writable, replaces poll pointers in memory, and restores read protection.
+2. The poll wrapper saves and restores the current task. For inherit, aligned block allocation is tracked via posix_memalign. Inheritance at task creation is unsuitable for long-lived Hyper tasks.
+3. For waiter, the sensor reads the callback dispatcher in Hyper HTTP/1 on outgoing GET. In Hyper 1.13.1, the try_send method forwards the request along with the response sender via Envelope. The response receiver waits in a different task. At request recording, Tokio oneshot provides both Waker instances. The sensor verifies that the sending side belongs to the current driver and looks up the context by the receiver task address. The main build does not intercept malloc/free.
+4. Sensor reads the size and alignment of an object via its method table. Objects up to 1024 bytes with 8-byte alignment are accepted. Among the object's words, a single pointer to the active channel is searched for, whose sender matches the current task. Two different matching addresses result in connection drop. A repeated address is counted only once. The search is repeated for each request. Two identical header Arc snapshots via process_vm_readv, state 9 (both Waker registered), counters 2/1, and Waker table match are mandatory. If reading fails or the match does not occur, the connection is dropped. test.c models field shift, ambiguity, receiver change, channel closure, incorrect size, and inaccessible address.
 
-## Граница применимости
+## Scope of applicability
 
-Не загружать в произвольные процессы. Шаблон таблицы и проверки callback
-не доказывают совместимость ABI. Ошибка при подмене poll может привести
-к аварийному завершению. Чтение снимков не даёт атомарной гарантии.
-Поиск требует нескольких системных вызовов на запрос. При коллизиях таблицы адресов возможны пропуски.
-В раннем прогоне прямое отображение дало 113/120. После перехода на четыре
-места в корзине итоговая серия прошла с результатами из таблицы.
+Do not load into arbitrary processes. The table template and callback validation do not prove ABI compatibility. A poll replacement error may cause a crash. Snapshot reads do not provide atomic guarantees. Lookup requires multiple system calls per request. Address table collisions may result in missed entries. In early runs, direct mapping yielded 113/120. After switching to four slots per bin, the final series passed with results from the table.
 
-Стенд распознаёт только GET с полной строкой в начале буфера, без TLS и
-мультиплексирования. Не проверены автоматические повторы транспорта,
-другие версии компилятора и нестандартные аллокаторы. Получатель
-ответа не обязательно является инициатором в произвольной программе.
-До независимой проверки профиля ABI и жизненного цикла задач этот механизм
-не используется в экспортёре.
+The test setup recognizes only GET requests with the full string at the beginning of the buffer, without TLS or multiplexing. Automatic transport retries, other compiler versions, and non-standard allocators have not been tested. The response receiver is not necessarily the initiator in an arbitrary program. This mechanism is not used in the exporter prior to independent verification of the ABI profile and task lifecycle.

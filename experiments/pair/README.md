@@ -1,14 +1,10 @@
-# Два сервиса под агентом
+# Two services under the agent
 
-Два процесса A и B запускаются под отдельными экземплярами `rust-agent-run`.
-В каждом сценарии используются новые процессы, файлы и локальные порты.
-Docker работает с `--network none`. Тест занимает до пяти минут и не
-требует внешних сервисов.
+Two processes A and B are launched under separate instances of `rust-agent-run`. Each scenario uses new processes, files, and local ports. Docker operates with `--network none`. The test takes up to five minutes and does not require external services.
 
-## Запуск
+## Launch
 
-В корне репозитория подготовьте актуальную сборку агента и кеш зависимостей.
-Для Linux x86_64 перед подготовкой задайте `export RUST_AGENT_ARCH=amd64`.
+In the root of the repository, prepare the latest agent build and dependency cache. For Linux x86_64, before preparation set `export RUST_AGENT_ARCH=amd64`.
 
 ```sh
 sh build-release.sh
@@ -18,131 +14,71 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" \
   cargo fetch --locked --target "$triple" --manifest-path /src/experiments/pair/Cargo.toml
 ```
 
-Повторные запуски работают офлайн.
+Re-runs work offline.
 
 ```sh
 sh scripts/test-pair.sh
 ```
 
-Скрипт печатает путь к `target/pair.XXXXXX`. Для каждой фазы и сервиса
-сохраняются спаны JSONL, метаданные JSON и журнал. Сравнивайте файлы A и B
-внутри одной фазы. В протокольных сценариях W3C ID заданы заранее и могут
-повторяться между независимыми запусками.
+The script prints the path to `target/pair.XXXXXX`. It saves JSONL spans, JSON metadata, and a log for each phase and service. Compare the files for A and B within the same phase. Protocol scenarios use predefined W3C IDs that may recur across independent runs.
 
-## Что проверяем
+## What are we verifying
 
-- **async** запускает 32 параллельных клиента, каждый делает 8 запросов
-  по keep-alive. Оба сервиса одновременно принимают и отправляют запросы.
-  Каждый обработчик запускает две задачи через JoinSet. Одна из них
-  создаёт вложенную задачу. Вызовы используют общий пул TCP-соединений.
-  Агент сам добавляет traceparent. Вторая ветка отвечает быстрее и на
-  каждом седьмом ID возвращает 503. Проверяются статус, тело и все четыре
-  родительские связи для каждого из 256 трейсов, включая успешные запросы
-  после ошибок на тех же соединениях.
-- **forward и reverse** меняют местами инициатора и принимающую сторону.
-  DNS-запрос peer.test идёт через локальный UDP-сервер второго процесса.
-  Два HTTP/2-соединения используют одинаковые номера восьми потоков.
-  Ответы 200 и 404 возвращаются в обратном порядке. В каждом направлении
-  проверяются 69 спанов. Автоматическая вставка заголовков в этой фазе
-  отключена для побайтовой сверки сообщений с заданным W3C-контекстом.
-- **h3 и https** проверяют обе стороны TLS 1.3 на TCP и QUIC с временным
-  сертификатом localhost. HTTP/3 использует Quinn, ALPN h3, статический
-  QPACK и четыре одновременных соединения с одним и тем же номером потока 0.
-  Сервер принимает все четыре запроса до отправки первого ответа.
-  Проверяются соответствие пути статусу (200, 404, 503 или 304), переданный
-  traceparent и связь CLIENT → SERVER для каждого вызова в обоих направлениях.
+- **async** launches 32 parallel clients, each making 8 keep-alive requests. Both services simultaneously receive and send requests. Each handler spawns two tasks via JoinSet; one of them creates a nested task. Calls use a shared TCP connection pool. The agent itself adds a traceparent. The second branch responds faster and returns 503 on every seventh ID. Status, body, and all four parent links are verified for each of the 256 traces, including successful requests after errors on the same connections.
+- **forward and reverse** swap the initiator and receiver. The DNS request for peer.test goes through the local UDP server of the second process. Two HTTP/2 connections use identical eight-stream numbers. Responses 200 and 404 are returned in reverse order. In each direction, 69 spans are verified. Automatic header insertion is disabled during this phase for byte-level message comparison against the specified W3C context.
+- **h3 and https** verify TLS 1.3 on both sides over TCP and QUIC using a temporary localhost certificate. HTTP/3 uses Quinn, ALPN h3, static QPACK, and four concurrent connections with the same stream ID 0. The server accepts all four requests before sending the first response. The correspondence between the path and status (200, 404, 503, or 304), transmitted traceparent, and CLIENT → SERVER linkage for each call in both directions are verified.
 
-В протокольной матрице используются тестовые кадры из
-[fixtures.rs](../../core/agent-runner/tests/common/fixtures.rs) и локальные
-имитаторы на настоящих TCP-соединениях. Это не проверка совместимости
-с промышленными серверами БД и брокерами.
+In the protocol matrix, test frames from [fixtures.rs](../../core/agent-runner/tests/common/fixtures.rs) and local emulators on actual TCP connections are used. This is not a compatibility check with industrial database servers and brokers.
 
-| Обмен | Проверка |
+| Exchange | Verification |
 |---|---|
-| HTTP/1.1, HTTP/2, gRPC, HTTP/3, HTTPS | ID клиента, родитель удалённого сервера, статус для HTTP |
-| WebSocket | Upgrade, передача сообщений и связь с контекстом каждой стороны |
-| Kafka, NATS, AMQP | Публикация и получение с тем же родителем, Kafka без сжатия и с gzip, Snappy, LZ4 |
-| PostgreSQL, Redis, MySQL, MongoDB, CQL, Memcached | CLIENT у инициатора и точная сверка запроса и ответа на сокетах |
-| GenAI, S3, Pub/Sub, Azure Blob, GraphQL | Семантическое имя исходящей операции и родитель входящего HTTP-запроса |
+| HTTP/1.1, HTTP/2, gRPC, HTTP/3, HTTPS | Client ID, parent remote server, status for HTTP |
+| WebSocket | Upgrade, message transmission, and connection context for each side |
+| Kafka, NATS, AMQP | Publication and reception with the same parent, Kafka without compression and with gzip, Snappy, LZ4 |
+| PostgreSQL, Redis, MySQL, MongoDB, CQL, Memcached | Client at the initiator and exact request-response verification on sockets |
+| GenAI, S3, Pub/Sub, Azure Blob, GraphQL | Semantic name of outgoing operation and parent of incoming HTTP request |
 
-SQLite и события runtime проверяются отдельно в
-[примере checkout](../overhead-bench/README.md).
+SQLite and runtime events are checked separately in [example checkout](../overhead-bench/README.md).
 
-## Корреляция QUIC
+## QUIC correlation
 
-Для QUIC v1 с ChaCha20-Poly1305 через rustls/ring сенсор передаёт пару
-идентификаторов соединения (CID) из Handshake. Декодер различает направления,
-учитывает NEW_CONNECTION_ID и связывает запрос с ответом по соединению,
-роли и номеру потока. Тест иерархии отдельно проверяет смену CID перед
-ответами в обратном порядке. В индексе хранится до 16 384 CID с вытеснением
-старых записей.
+For QUIC v1 with ChaCha20-Poly1305 via rustls/ring, the sensor transmits a pair of connection identifiers (CID) from the Handshake. The decoder distinguishes directions, takes into account NEW_CONNECTION_ID, and associates requests with responses based on connection, role, and stream number. The test hierarchy separately verifies CID changes before responses in reverse order. Up to 16,384 CIDs are stored in the index with eviction of older entries.
 
-Для этого режима нужны наблюдаемый Handshake и непустые CID. Если привязка
-утеряна или неоднозначна, спан может не сформироваться. Для AES-GCM без
-доступного заголовка QUIC остаётся прежнее ограничение на параллельные
-соединения с одинаковым номером потока.
+For this mode, observable Handshake and non-empty CIDs are required. If the mapping is lost or ambiguous, a span may not be formed. For AES-GCM without accessible QUIC headers, the previous limitation on parallel connections with the same stream number remains.
 
-## Таймауты и повторные запросы
+## Timeouts and retry requests
 
-Фаза `retry` входит в обычный запуск. 32 клиента выполняют по два запроса
-в обоих направлениях в сумме. Для каждого из 64 корневых запросов тест
-проверяет семь спанов и их родительские связи.
+The `retry` phase enters normal execution. 32 clients perform two requests in each direction in total. For each of the 64 root requests, the test verifies seven spans and their parent relationships.
 
-1. Первая попытка ждёт ответа. Через 5 мс Tokio отменяет задачу чтения.
-   Сокет остаётся открытым, чтобы проверить запоздалый ответ.
-2. По другому соединению клиент получает 503, затем повторяет запрос и получает 200.
-3. Клиент дочитывает 504 на первом сокете. Проверка сверяет порядок завершения
-   клиентских спанов, статусы и соответствие каждого SERVER своему CLIENT.
+1. The first attempt waits for a response. After 5 ms, Tokio cancels the read task. The socket remains open to verify a late response.
+2. On a different connection, the client receives 503, then retries the request and receives 200.
+3. The client reads past 504 on the first socket. The check verifies the completion order of client spans, statuses, and correspondence between each SERVER and its CLIENT.
 
-Таймаут приложения и HTTP 504 различаются. Ответ 504 формирует тестовый
-сервер. Этот сценарий не проверяет принудительное закрытие соединения.
+Application and HTTP 504 timeout are different. Response 504 forms the test server. This scenario does not verify forced connection closure.
 
-## HTTP/3 с AES-128-GCM
+## HTTP/3 with AES-128-GCM
 
-Обычный прогон проверяет ChaCha20-Poly1305 и AES-128-GCM в обоих направлениях.
-Для запуска только варианта AES используйте `PAIR_AES_GCM=1 sh scripts/test-pair.sh`.
+Regular run checks ChaCha20-Poly1305 and AES-128-GCM in both directions. To run only the AES variant, use `PAIR_AES_GCM=1 sh scripts/test-pair.sh`.
 
-На Linux пример подключает [адаптер rustls](../../sensors/rustls-quic/observer.rs)
-через `observer::observe_aes128(&mut provider)` перед созданием конфигурации QUIC.
-Приложение с rustls 0.23 и ring нужно пересобрать с адаптером. При использовании только `LD_PRELOAD`
-на Linux ARM64 агент может пропустить короткие ответы AES-GCM или не связать
-их с запросами. [Ограничение пассивного режима](../../docs/http3-zero-code.md#ограничение-пассивного-режима). Без символа
-`rust_agent_quic_v1` в процессе адаптер оставляет провайдер без изменений.
-Для HTTPS и ChaCha20-Poly1305 используются прежние датчики.
+On Linux, an example connects the [rustls adapter](../../sensors/http/rustls-quic/observer.rs) via `observer::observe_aes128(&mut provider)` before creating the QUIC configuration. The application with rustls 0.23 and ring must be rebuilt with the adapter. When using only `LD_PRELOAD` on Linux ARM64, the agent may miss short AES-GCM responses or fail to associate them with requests. [Passive mode limitation](../../docs/http3-zero-code.md#passive-monitoring-limitations). Without the symbol `rust_agent_quic_v1` in the process, the adapter leaves the provider unchanged. For HTTPS and ChaCha20-Poly1305, previous sensors are used.
 
-## Проверка HTTP/3 через Jaeger v2
+## HTTP/3 verification via Jaeger v2
 
-`PAIR_JAEGER=1 sh scripts/test-pair.sh` после обычных проверок повторяет
-HTTP/3 с прямым экспортом OTLP из обоих агентов. Для запуска нужен образ
-`jaegertracing/jaeger:latest`. Контейнеры используют общую изолированную
-сеть без публикации портов на хосте.
+`PAIR_JAEGER=1 sh scripts/test-pair.sh` after regular checks repeats HTTP/3 with direct OTLP export from both agents. The container image `jaegertracing/jaeger:latest` is required for startup. Containers use a shared isolated network without port publishing to the host.
 
-Для каждого направления и шифра создаются четыре уникальных трейса.
-Поиск по A и по B должен вернуть одни и те же 16 трейсов, в каждом ровно
-один CLIENT и связанный с ним SERVER другого сервиса. Ответы API сохраняются
-в `jaeger-A.ndjson` и `jaeger-B.ndjson` в каталоге результатов.
-С дополнительным `PAIR_AES_GCM=1` ожидаются восемь трейсов.
+For each direction and cipher, four unique traces are generated. A search by A and by B should return the same 16 traces, each containing exactly one CLIENT and a corresponding SERVER from another service. API responses are saved in `jaeger-A.ndjson` and `jaeger-B.ndjson` in the results directory. With additional `PAIR_AES_GCM=1`, eight traces are expected.
 
-## Контроль без адаптера rustls
+## Control without rustls adapter
 
-`PAIR_PRELOAD_ONLY=1 sh scripts/test-pair.sh` собирает `secure` без
-`quic-observer`, убирает символы и сохраняет бинарник в каталоге Results.
-Для повторной проверки того же приложения с другой версией агента задайте
-`PAIR_SECURE_BIN` равным абсолютному пути к этому файлу и запустите
-`sh scripts/test-pair.sh`. Скрипт выводит SHA-256 и пропускает сборку
-`secure`. Остальные вспомогательные программы собираются как обычно.
+`PAIR_PRELOAD_ONLY=1 sh scripts/test-pair.sh` collects `secure` without `quic-observer`, removes symbols, and saves the binary to the Results directory. To retest the same application with a different agent version, set `PAIR_SECURE_BIN` to the absolute path of this file and run `sh scripts/test-pair.sh`. The script outputs the SHA-256 and skips `secure` compilation. Other auxiliary programs are built as usual.
 
-На Linux ARM64 запросы HTTP/3 AES-128-GCM захватываются целиком (см. ниже).
-Ответы короче блока по-прежнему не видны без наблюдателя rustls. Проверки
-спанов остаются обязательными даже при успешной передаче запросов и ответов.
+On Linux ARM64, HTTP/3 AES-128-GCM requests are fully captured (see below). Responses shorter than a block remain invisible without the rustls observer. Span checks remain mandatory even upon successful transmission of requests and responses.
 
-## Только запросы HTTP/3 AES-128-GCM без адаптера
+## Only HTTP/3 AES-128-GCM requests without adapter
 
-После захвата точного остатка (см. docs/http3-zero-code.md) эта проверка
-проходит на контрольном secure в исходном виде: восемь связанных пар
-CLIENT → SERVER, `fallback_partial_headers` = 0. Требования теста не менялись.
+After capturing the exact remainder (see docs/http3-zero-code.md), this check passes on the control secure in original form: eight associated pairs CLIENT → SERVER, `fallback_partial_headers` = 0. Test requirements remained unchanged.
 
-Для сравнения доступен вариант с `traceparent` перед `:authority`:
+For comparison, a variant with `traceparent` before `:authority` is available:
 
 ```sh
 PAIR_REQUEST_ONLY=1 PAIR_JAEGER=1 PAIR_H3_HEADER_ORDER=traceparent_first sh scripts/test-pair.sh
@@ -152,132 +88,64 @@ PAIR_REQUEST_ONLY=1 PAIR_JAEGER=1 PAIR_H3_HEADER_ORDER=traceparent_first sh scri
 PAIR_REQUEST_ONLY=1 PAIR_JAEGER=1 sh scripts/test-pair.sh
 ```
 
-Этот отдельный режим включает PAIR_PRELOAD_ONLY и PAIR_AES_GCM.
-Обмен идёт напрямую между двумя secure. Дополнительный участник не запускается. Можно
-дополнительно передать PAIR_SECURE_BIN с путём к ранее сохранённому secure.
-Тест требует восемь связанных пар CLIENT → SERVER, правильный URL и
-отсутствие выдуманного HTTP-статуса. В JSONL дополнительно проверяются
-outcome=response_unobserved, статус UNSET и нулевая длительность.
-В Jaeger у обоих спанов должен быть атрибут agent.response_observed=false.
-Обычная проверка по-прежнему требует настоящий статус каждого ответа.
+This dedicated mode includes PAIR_PRELOAD_ONLY and PAIR_AES_GCM. Communication occurs directly between two secure entities. No additional participant is launched. PAIR_SECURE_BIN can additionally be passed with a path to a previously saved secure. The test requires eight associated pairs CLIENT → SERVER, a correct URL, and absence of fabricated HTTP status. In JSONL, additional checks are performed for outcome=response_unobserved, status UNSET, and zero duration. In Jaeger, both spans must have the attribute agent.response_observed=false. Standard response status validation still requires the actual status of each response.
 
-Если агент видит запрос через резервный датчик rustls без маршрута QUIC,
-он по умолчанию ждёт ответ 30 секунд по времени событий. При поступлении
-следующего события после истечения окна агент выпускает неполный спан.
-При отсутствии новых событий спан остаётся до возобновления трафика или
-завершения захвата. Заполнение таблицы может вызвать более раннее вытеснение.
-Такие спаны нельзя использовать для расчёта задержки и доли ошибок.
-В capture_stats.http3 поля completed и incomplete разделяют эти случаи.
-Счётчик unconfirmed_candidates учитывает фрагменты без подтверждённого
-соединения, контекста и ответа, которые нельзя отличить от случайных данных.
+If the agent receives a request through the backup rustls sensor without a QUIC route, it defaults to waiting for a response for 30 seconds event time. Upon receiving the next event after the window expires, the agent emits an incomplete span. In the absence of new events, the span remains until traffic resumes or capture ends. Table filling may cause earlier eviction. Such spans cannot be used for calculating latency or error rates. The capture_stats.http3 fields completed and incomplete distinguish these cases. The counter unconfirmed_candidates accounts for fragments without confirmed connection, context, or response, which cannot be distinguished from random data.
 
-## Проверка привязки статуса к запросу
+## Matching response status to requests
 
-Для сохранённого `secure` без адаптера можно проверить все 24 перестановки
-четырёх запросов в режиме AES-128-GCM. Укажите путь к существующему файлу.
+For a saved `secure` without adapter, all 24 permutations of four requests in AES-128-GCM mode can be verified. Specify the path to an existing file.
 
 ```sh
 PAIR_SECURE_BIN="$PWD/target/pair.Cvtcwj/secure" PAIR_H3_PERMUTATIONS=1 sh scripts/test-pair.sh
 ```
 
-Этот режим запускает только прямой обмен A → B с экспортом JSONL.
-Сборка приложений пропускается. Не задавайте `PAIR_REQUEST_ONLY`,
-`PAIR_PEER_CHECK` и `PAIR_JAEGER`. Для каждого URL байты запроса,
-trace ID и span ID остаются прежними. Меняется номер файла запроса,
-по которому `secure` выбирает ответ и задержку. Для каждого URL проверяются
-все четыре статуса по шесть раз. Условие успеха — 96 завершённых пар
-CLIENT → SERVER с ожидаемыми статусами и длительностями.
+This mode initiates only direct A → B exchange with JSONL export. Application builds are skipped. Do not set `PAIR_REQUEST_ONLY`, `PAIR_PEER_CHECK`, and `PAIR_JAEGER`. For each URL, request bytes, trace ID, and span ID remain unchanged. The request file number is updated, by which `secure` selects the response and delay. For each URL, all four status codes are verified six times. Success condition is 96 completed CLIENT → SERVER pairs with expected status codes and durations.
 
-На контрольном бинарнике тест пока завершается с ошибкой во всех 24 случаях.
-Успешная проверка ответов внутри клиента не означает, что агент увидел статус.
+On the control binary, the test currently ends with error in all 24 cases. Successful client-side response validation does not guarantee that the agent observed the status.
 
-## Активная проверка secure из агента
+## Active secure probe from the agent
 
-Для проверки пятибайтных ответов запустите в корне репозитория
+To verify five-byte responses, run in the root of the repository
 
 ```sh
 PAIR_SECURE_BIN="$PWD/target/pair.Cvtcwj/secure" PAIR_JAEGER=1 sh scripts/test-secure-h3-probe.sh
 ```
 
-Укажите путь к существующему Linux-бинарнику `secure` без адаптера rustls.
-Нужны Docker и локальный кеш зависимостей Cargo для `core/agent-runner`.
-Скрипт собирает только агент с опцией `--features quinn-probe`.
-Сервер запускается напрямую с `PAIR_AES_GCM=1`. Бинарник монтируется
-только для чтения, SHA-256 сверяется до и после. SDK, qlog, прокси и
-загрузка библиотек в сервер для этого теста не требуются.
+Specify the path to an existing Linux binary `secure` without the adapter using rustls. Docker and a local Cargo cache for `core/agent-runner` are required. The script builds only the agent with the `--features quinn-probe` option. The server is launched directly with `PAIR_AES_GCM=1`. The binary is mounted read-only, and SHA-256 is verified before and after. The SDK, qlog, proxy, and library loading into the server are not required for this test.
 
-Клиентом выступает сам `rust-agent-run`. В его каталоге остаются неизменными
-публичный `cert.der` и четыре запроса `request-0.h3` … `request-3.h3`.
-Тест меняет порядок файлов только на сервере. Для каждого URL проверяются
-статусы 200, 304, 404 и 503 по шесть раз. В каталоге `Results` сохраняются
-собранный агент и 24 набора JSONL с метаданными. С `PAIR_JAEGER=1`
-выполняется ещё одна четвёрка запросов с экспортом OTLP и проверкой
-`probe-jaeger.ndjson`. Для второго порядка полей задайте
-`PAIR_H3_HEADER_ORDER=traceparent_first`.
+The client is `rust-agent-run`. In its directory, the public `cert.der` and four requests `request-0.h3` … `request-3.h3` remain unchanged. The test only changes the file order on the server. For each URL, status codes 200, 304, 404, and 503 are verified six times. In the `Results` directory, the agent and 24 JSONL metadata sets are saved. With `PAIR_JAEGER=1`, an additional quartet of requests with OTLP export and `probe-jaeger.ndjson` validation is performed. For the second field order, set `PAIR_H3_HEADER_ORDER=traceparent_first`.
 
-Для одного обмена с уже запущенным тестовым сервером на Linux команда имеет вид
+For one exchange with an already running test server on Linux, the command takes the form
 
 ```sh
 ./rust-agent-run --probe-secure-h3 ./probe-input --service secure-probe \
   --exporter jsonl --spans-out ./client.jsonl
 ```
 
-Режим рассчитан на эту фикстуру и её барьер из четырёх соединений. Агент
-отправляет четыре GET на `127.0.0.1:21443`, проверяет сертификат для
-`localhost` и ALPN `h3`, разрешает только TLS 1.3 AES-128-GCM. В каждой
-задаче Quinn запрос и ответ используют один двунаправленный поток 0.
-Длительность измеряется от начала записи до EOF. Входные запросы должны
-содержать разные пары trace ID и span ID. Для повторного экспорта в один
-Jaeger используйте новые идентификаторы на обеих сторонах.
+The mode is designed for this fixture and its barrier consisting of four connections. The agent sends four GET requests to `127.0.0.1:21443`, verifies the certificate for `localhost` and ALPN `h3`, and allows only TLS 1.3 AES-128-GCM. Each task uses a single bidirectional stream 0 for both request and response. Duration is measured from the start of recording to EOF. Incoming requests must contain different pairs of trace ID and span ID. For re-exporting to a single Jaeger instance, use new identifiers on both sides.
 
-Экспортируются только собственные CLIENT-спаны с
-`user_agent.synthetic.type=test` и `agent.https.source=quinn_active_probe`.
-Результат не переносится на другой запрос к тому же URL. Пассивное
-наблюдение двух экземпляров `secure` проверяется отдельно через
-`PAIR_H3_PERMUTATIONS=1`.
+Only client spans with `user_agent.synthetic.type=test` and `agent.https.source=quinn_active_probe` are exported. The results are not carried over to a subsequent request to the same URL. Passive observation of two `secure` instances is checked separately via `PAIR_H3_PERMUTATIONS=1`.
 
-## Проверка времени ответа
+## Response time verification
 
-В полном режиме тест сверяет длительность CLIENT и SERVER в JSONL и Jaeger
-с задержкой каждой ветки secure (20, 15, 10 и 5 мс). Допуск снизу равен
-1 мс на точность таймера. Статус проверяется отдельно. Для ветки без
-наблюдаемого ответа JSONL содержит 0 нс, а OTLP-экспортёр устанавливает
-минимум 1 нс для Jaeger. Это техническое значение. При расчёте задержки
-исключайте спаны с `agent.response_observed=false`.
+In full mode, the test compares the duration of CLIENT and SERVER in JSONL and Jaeger with branch delays (20, 15, 10, and 5 ms) for each branch. The lower bound tolerance is 1 ms due to timer accuracy. Status is checked separately. For branches without observed responses, JSONL contains 0 ns, while the OTLP exporter sets a minimum of 1 ns for Jaeger. This is a technical value. When calculating latency, exclude spans with `agent.response_observed=false`.
 
-## Сверка с тестовым участником Quinn
+## Verification with test participant Quinn
 
-Только при явном выборе `PAIR_PEER_CHECK=1` после обмена A ↔ B выполняются два отдельных
-прогона на loopback с AES-128-GCM. В каждом под агентом работает только
-`secure`. На противоположной стороне запускается `examples/quinn_peer.rs`
-без агента и адаптера rustls. Он поддерживает только формат этой фикстуры.
+Only when explicitly selected with `PAIR_PEER_CHECK=1` after A ↔ B exchange, two separate loopback runs with AES-128-GCM are performed. Under each agent, only `secure` runs. On the opposite side, `examples/quinn_peer.rs` is launched without the agent and rustls adapter. It supports only this fixture format.
 
-| Файл в каталоге Results | Роль secure | Что измерил тестовый участник |
+| File in the Results directory | Role of secure | What the test participant measured |
 | --- | --- | --- |
-| peer-server-comparison.json | сервер | время от начала отправки запроса до получения ответа и принятый статус |
-| peer-client-comparison.json | клиент | время от принятия потока до завершения записи ответа и отправленный статус |
+| peer-server-comparison.json | server | time from start of request send to response receive and received status |
+| peer-client-comparison.json | client | time from stream acceptance to response recording completion and sent status |
 
-Для сопоставления используются trace ID и ID клиентского спана из W3C
-traceparent. Исходные JSONL агента сохраняются отдельно. Значение
-`peer_duration_ns` относится только к тестовому участнику. Эти два прогона
-не добавляют данных в Jaeger. Для двух произвольных приложений без внешней
-телеметрии такой способ не восстанавливает недостающие статусы.
+Trace ID and client span ID from W3C traceparent are used for correlation. Original JSONL agent data is preserved separately. The value `peer_duration_ns` applies only to the test participant. These two runs do not contribute data to Jaeger. For two arbitrary applications without external telemetry, this approach does not recover missing statuses.
 
-## HTTP/3 через NGINX
+## HTTP/3 via NGINX
 
-Команда `sh scripts/test-h3-edge.sh` проверяет отдельную схему с завершением
-HTTP/3 на NGINX. Нужны Docker, OpenSSL, Python 3 и собранный пакет агента.
-Используется контейнер nginx:stable-alpine в изолированной сети без
-публикации портов. Временный серверный ключ доступен только на стороне NGINX.
+Command `sh scripts/test-h3-edge.sh` verifies a standalone scheme with HTTP/3 termination on NGINX. Docker, OpenSSL, Python 3, and the compiled agent package are required. An isolated network is used with the nginx:stable-alpine container and no port publication. A temporary server-side key is available only on the NGINX side.
 
-Клиент открывает одно соединение QUIC с AES-128-GCM и отправляет 16 запросов
-в четырёх трейсах. NGINX передаёт W3C traceparent в Rust-сервис по HTTP/1.1.
-Агент работает через LD_PRELOAD. В каталоге Results сохраняются журнал
-edge.jsonl, спаны backend.jsonl и matched.json с сопоставлением по trace ID
-и ID клиентского спана. Проверяются ответы 200 и 503. Время шлюза включает
-обмен с приложением и имеет миллисекундную точность. Длительность спана
-приложения сохраняется отдельно. Журнал шлюза не содержит тел и URL.
+The client opens one QUIC connection with AES-128-GCM and sends 16 requests across four traces. NGINX forwards a W3C traceparent to the Rust service over HTTP/1.1. The agent operates via LD_PRELOAD. In the Results directory, edge.jsonl, span records (backend.jsonl) and matched.json (with trace ID and client span ID matching) are saved. HTTP responses with status codes 200 and 503 are verified. The gateway duration includes exchange with the application and has millisecond precision. The application span duration is stored separately. The gateway log does not contain request bodies or URLs.
 
-Это тест для схемы с доверенным HTTP/3-шлюзом. При прямом обмене Quinn ↔ Quinn
-такого журнала нет. Повторы запросов с тем же родителем не различаются этим
-тестом, поэтому неоднозначные записи отвергаются.
+This is a test for a scheme with a trusted HTTP/3 proxy. Direct exchange between Quinn ↔ Quinn produces no such log. Retries of requests with the same parent are indistinguishable in this test, so ambiguous entries are discarded.

@@ -13,29 +13,29 @@ docker run --rm --platform "$platform" --network none \
 mkdir -p /target/http-events/release
 # The runtime check is host-specific. Docker may deny perf_event_open.
 gcc -O2 -Wall -Wextra -Werror scripts/check-linux-perf.c -o /target/http-events/release/check-linux-perf
-echo "==> [1/5] C unit tests: sensors/tokio-corr"
-gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -pthread -o /target/http-events/release/test_tokio_corr
+echo "==> [1/5] C unit tests: sensors/capture/tokio-corr"
+gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/capture/tokio-corr/src/test.c -ldl -pthread -o /target/http-events/release/test_tokio_corr
 /target/http-events/release/test_tokio_corr
 
-gcc -O2 -Wall -Wextra -Werror -fno-builtin sensors/tokio-corr/src/test_cql_copy.c -o /tmp/test_cql_copy
+gcc -O2 -Wall -Wextra -Werror -fno-builtin sensors/capture/tokio-corr/src/test_cql_copy.c -o /tmp/test_cql_copy
 /tmp/test_cql_copy
 
-echo "==> [2/5] C unit tests: sensors/tls-preload (tls_rings)"
-gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /target/http-events/release/test_rings
+echo "==> [2/5] C unit tests: sensors/capture/tls-preload (tls_rings)"
+gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_rings.c -pthread -o /target/http-events/release/test_rings
 /target/http-events/release/test_rings
 
-gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_broker.c -o /tmp/test_broker
+gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_broker.c -o /tmp/test_broker
 /tmp/test_broker
 
-cargo build --manifest-path /src/sensors/tls-preload/codec/Cargo.toml --release --locked --offline --quiet
-gcc -DBROKER_CODEC -O2 -Wall -Werror sensors/tls-preload/src/test_native.c /target/http-events/release/libbroker_codec.a -ldl -pthread -lm -o /tmp/test_native
+cargo build --manifest-path /src/sensors/capture/tls-preload/codec/Cargo.toml --release --locked --offline --quiet
+gcc -DBROKER_CODEC -O2 -Wall -Werror sensors/capture/tls-preload/src/test_native.c /target/http-events/release/libbroker_codec.a -ldl -pthread -lm -o /tmp/test_native
 /tmp/test_native
 
 if [ "$(uname -m)" = aarch64 ]; then
     # Both ARM64 consumers must build with the shared state machine.
     gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib -mno-outline-atomics \
-        -c sensors/static-sensor/src/static_sensor.c -o /target/http-events/release/test_static_sensor.o
-    gcc -O2 -Wall -Werror sensors/tls-preload/src/test_block_bounds.c -ldl -pthread -o /target/http-events/release/test_block_bounds
+        -c sensors/capture/static-sensor/src/static_sensor.c -o /target/http-events/release/test_static_sensor.o
+    gcc -O2 -Wall -Werror sensors/capture/tls-preload/src/test_block_bounds.c -ldl -pthread -o /target/http-events/release/test_block_bounds
     /target/http-events/release/test_block_bounds
 fi
 
@@ -43,7 +43,7 @@ echo "==> [3/5] Rust unit tests: core/span-export"
 cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --quiet
 
 echo "==> [4/5] Rust unit & 18-sensor hierarchy tests: core/agent-runner"
-cargo test --manifest-path /src/sensors/tls-preload/codec/Cargo.toml --locked --offline --release --quiet
+cargo test --manifest-path /src/sensors/capture/tls-preload/codec/Cargo.toml --locked --offline --release --quiet
 cargo test --manifest-path /src/tools/sensor-probe/Cargo.toml --locked --offline --release --quiet
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet
 cargo test --manifest-path /src/core/agent-runner/Cargo.toml --offline --release --quiet --example sensor_cost

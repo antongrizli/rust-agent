@@ -22,7 +22,7 @@ it between handlers. Only discovery belongs to warmup. Expect 18 spans.
 Run `python3 -B -m unittest` in this directory for offline verifier tests.
 
 The shared fixture sets RUST_AGENT_CQL_COPY=1 for rust-agent-run. Build
-libcql_copy.so with sh sensors/tokio-corr/build.sh. The opt-in glibc
+libcql_copy.so with sh sensors/capture/tokio-corr/build.sh. The opt-in glibc
 sensor observes memcpy in the target process. It pairs an allocation hint
 from the submitting task with the destination address and frame digest
 in the writer buffer. Entries are consumed once and expire after about

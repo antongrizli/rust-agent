@@ -2,98 +2,98 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
 
-**Goal:** Воспроизводимая проверка 30 библиотек в Linux без SDK агента.
+**Goal:** Reproducible verification of 30 libraries on Linux without agent SDK.
 
-**Architecture:** Изолированные приложения в `experiments/runtime-matrix/<app>`, каждое со своим Cargo.toml, Cargo.lock и src/main.rs. Запуск через rust-agent-run с JSONL, проверка метаданных и дерева в Python. Синтетические проверки декодера остаются отдельным уровнем.
+**Architecture:** Isolated applications in `experiments/runtime-matrix/<app>`, each with its own Cargo.toml, Cargo.lock, and src/main.rs. Launched via rust-agent-run with JSONL, metadata and span tree validation performed in Python. Synthetic decoder validation remains at a separate level.
 
 **Tech Stack:** Rust, Docker, Python unittest, Jaeger v2.
 
-**Spec:** AGENTS.md и список 30 библиотек из оценки 16 декабря 2026.
+**Spec:** AGENTS.md and list of 30 libraries from the December 16, 2026 evaluation.
 
 ## Global Constraints
 
-Для каждой строки сначала воспроизвести провал проверки на отсутствующем или неверном дочернем спане, затем добавить вызов реальной библиотеки и повторить запуск. Проверять release + strip, неизменность SHA256, код выхода, отсутствие SECRET_, корректные trace_id и parent_span_id, отсутствие лишних спанов. Закрепить Cargo.lock и повторить с OFFLINE=1. Отдельно фиксировать версии, архитектуру, TLS и способ линковки. Доля загрузок не измеряет пользователей.
+For each line, first reproduce the failure of a check on missing or invalid child span, then add a call to the real library and rerun. Check release + strip, SHA256 integrity, exit code, absence of SECRET_, correct trace_id and parent_span_id, absence of extra spans. Lock Cargo.lock and rerun with OFFLINE=1. Separately record versions, architecture, TLS, and linking method. The load ratio does not measure users.
 
 ## Review Focus
 
-- Повторное соединение и два запроса не должны смешивать трассы.
-- При отказе сервера нужен статус ошибки без содержимого ответа.
-- При дроблении чтения и обрыве не должно возникать ложных успешных спанов.
-- Статический SQLite проверить отдельно от перехвата динамических символов.
-- При параллельных задачах и пулах исключить привязку к чужому родителю.
+- Reconnection and two requests should not mix traces.
+- On server failure, return an error status without response body.
+- During fragmentation and read breaks, false successful spans should not occur.
+- Static SQLite should be tested separately from dynamic symbol interception.
+- In parallel tasks and pools, avoid binding to a foreign parent.
 
-## Этапы
+## Stages
 
-Пути ниже относительно experiments/runtime-matrix. Для отдельных стендов команда проверки — sh <app>/run.sh, для общей матрицы — sh run.sh.
+Paths are relative to experiments/runtime-matrix. For individual stands, the verification command is sh <app>/run.sh; for the full matrix, it is sh run.sh.
 
-- [ ] 1. В run.sh и verify.py повторить tokio-modern, tokio-legacy и actix-app (axum, reqwest, actix-web). Для hyper повторить ../context-lab/run.sh и для tokio-postgres — стенд ../real-db-e2e. Проверять CLIENT → SERVER → SELECT для PostgreSQL.
-- [x] 2. ureq-app через run.sh и verify.py. Два GET со статусами 200 и 503, ровно две независимые пары CLIENT → SERVER. Добавить отрицательные примеры в test_verify.py.
-- [ ] 3. ws-app с tokio-tungstenite. Проверить upgrade, обмен сообщениями, закрытие и отсутствие содержимого кадров. tonic-app с tonic. Проверить unary Health, путь RPC, статус gRPC и привязку SERVER к CLIENT. Затем добавить обрыв и streaming.
-- [ ] 4. sqlite-app с rusqlite и sqlx. Выполнить SELECT внутри обработчика, проверить родителя SQLite и отсутствие литералов. Повторить со статической сборкой и явно указать ограничения.
-- [x] 5. redis-app с redis. Проверить GET, промах и ошибку на локальном Redis. В pg-app с sqlx, diesel и sea-orm повторить параметризованный SELECT и отказ транзакции на PostgreSQL, проверить конкурентное использование пула.
-- [x] 6. mysql-app для mysql и mysql_async, mongo-app для mongodb, scylla-app для scylla, clickhouse-app для clickhouse. Запускать по одному локальному сервису, проверять SELECT или find, ошибку и родителя SERVER. Для ClickHouse различать HTTP и семантику БД.
-- [x] 7. broker-app с rdkafka, lapin и async-nats. На локальных брокерах проверить SERVER → PRODUCER → CONSUMER, повторную доставку и отсутствие payload.
-- [x] 8. web-app с warp, rocket, salvo, poem, tide и клиентами isahc, surf. Для каждого отдельно повторить контракт шага 2, затем keep-alive и TLS.
-- [x] 9. mqtt-app с rumqttc и локальным MQTT-брокером. Реализовать в core/agent-runner/src/decoders/mqtt.rs разбор PUBLISH, QoS 0/1, PUBACK и ограничение длины. Не экспортировать CONNECT credentials и payload.
-- [x] 10. tds-app с tiberius и SQL Server. В core/agent-runner/src/decoders/tds.rs начать с SQL Batch, RPC, DONE и ERROR, исключить LOGIN7 и параметры. Отдельно проверить шифрованный транспорт.
+- [ ] 1. In run.sh and verify.py, repeat tokio-modern, tokio-legacy, and actix-app (axum, reqwest, actix-web). For hyper, repeat ../context-lab/run.sh; for tokio-postgres, use the test setup ../real-db-e2e. Verify CLIENT → SERVER → SELECT for PostgreSQL.
+- [x] 2. ureq-app via run.sh and verify.py. Two GET requests with status codes 200 and 503, exactly two independent pairs CLIENT → SERVER. Add negative cases to test_verify.py.
+- [ ] 3. ws-app with tokio-tungstenite. Verify upgrade, message exchange, connection closure, and absence of payload in frames. tonic-app with tonic. Verify unary Health, RPC path, gRPC status, and SERVER-to-CLIENT binding. Then add connection drop and streaming.
+- [ ] 4. sqlite-app with rusqlite and sqlx. Execute SELECT inside the handler, verify parent SQLite and absence of literals. Repeat with static compilation and explicitly specify limits.
+- [x] 5. redis-app with redis. Verify GET, miss, and error on local Redis. In pg-app with sqlx, diesel, and sea-orm, repeat parameterized SELECT and transaction rollback on PostgreSQL, check pool concurrent usage.
+- [x] 6. mysql-app for mysql and mysql_async, mongo-app for mongodb, scylla-app for scylla, clickhouse-app for clickhouse. Launch one local service at a time, verify SELECT or find, error, and parent SERVER. For ClickHouse, distinguish HTTP and database semantics.
+- [x] 7. broker-app with rdkafka, lapin, and async-nats. On local brokers, verify SERVER → PRODUCER → CONSUMER, retry delivery, and absence of payload.
+- [x] 8. web-app with warp, rocket, salvo, poem, tide and clients isahc, surf. Repeat the contract of step 2 separately for each, then keep-alive and TLS.
+- [x] 9. mqtt-app with rumqttc and a local MQTT broker. Implement parsing of PUBLISH, QoS 0/1, PUBACK and length limitation in core/agent-runner/src/decoders/mqtt.rs. Do not export CONNECT credentials and payload.
+- [x] 10. tds-app with tiberius and SQL Server. Start in core/agent-runner/src/decoders/tds.rs with SQL Batch, RPC, DONE and ERROR, exclude LOGIN7 and parameters. Check separately encrypted transport.
 
-## Приёмка
+## Acceptance
 
-- [ ] Для каждого нового протокола добавить распознавание в сенсоре и LiveDecoder, модуль в decoders/mod.rs, offline unit-тесты split/truncated/error/redaction/drain, сценарий в core/agent-runner/tests/common/fixtures.rs и COVERED_DECODERS с verify_hierarchy в core/agent-runner/tests/sensor_hierarchy.rs.
-- [ ] Запустить sh scripts/test-fast.sh и sh scripts/test-jaeger-hierarchy.sh. Проверить матрицу на arm64 и amd64, публиковать только прошедшие конфигурации.
+- [ ] For each new protocol, add recognition in the sensor and LiveDecoder, module in decoders/mod.rs, offline unit-tests split/truncated/error/redaction/drain, scenario in core/agent-runner/tests/common/fixtures.rs and COVERED_DECODERS with verify_hierarchy in core/agent-runner/tests/sensor_hierarchy.rs.
+- [ ] Run sh scripts/test-fast.sh and sh scripts/test-jaeger-hierarchy.sh. Check the matrix on arm64 and amd64, publish only passed configurations.
 
 
-## Результат первого этапа на Linux ARM64
+## Result of the first stage on Linux ARM64
 
-- [x] Девять приложений общей матрицы прошли офлайн, включая пять новых библиотек. Повтор с UREQ_SPLIT_STATUS=1 проверяет восстановление строки статуса.
-- [x] WebSocket связывает сообщения с HTTP 101 при отсутствии контекста задачи. Unary Health/Check с явным traceparent не классифицируется как streaming при пустом END_STREAM. Пустая тема Kafka отбрасывается при разборе Produce.
-- [x] rusqlite и sqlx проверены с системной SQLite в задаче Tokio. Ограничения и команды воспроизведения приведены в experiments/runtime-matrix/README.md.
-- [x] Связать обе стороны tonic без явного traceparent в одном процессе по h2c loopback. Исправить корреляцию SQLite в блокирующем обработчике. Повторить тесты с TONIC_AUTO_CONTEXT=1 и SQLITE_BLOCKING=1.
+- [x] Nine applications in the overall matrix passed offline, including five new libraries. Repeat with UREQ_SPLIT_STATUS=1 to verify status string recovery.
+- [x] WebSocket links messages to HTTP 101 in the absence of a task context. Unary Health/Check without an explicit traceparent is not classified as streaming when END_STREAM is empty. An empty Kafka topic is discarded during Produce parsing.
+- [x] rusqlite and sqlx have been verified with the system SQLite in the Tokio task. Limitations and reproduction commands are provided in experiments/runtime-matrix/README.md.
+- [x] Connect both sides of tonic without an explicit traceparent within the same process over an h2c loopback. Fix SQLite correlation in the blocking handler. Retest with TONIC_AUTO_CONTEXT=1 and SQLITE_BLOCKING=1.
 
-## Результат этапа 5 на Linux ARM64
+## Result of stage 5 on Linux ARM64
 
-- [x] Redis 7 прошёл GET, промах и WRONGTYPE в Tokio и с блокирующим HTTP.
-- [x] PostgreSQL 16 прошёл две параллельные транзакции для SQLx, SeaORM и Diesel. У Diesel создание пула выполняется в отдельном запросе прогрева, четыре SET проверяются в дереве этого запроса.
-- [x] OFFLINE=1 sh experiments/runtime-matrix/run-coverage.sh, sh scripts/test-fast.sh и sh scripts/test-jaeger-hierarchy.sh прошли. В матрице Jaeger 20 трасс и 84 спана без сирот.
+- [x] Redis 7 passed GET, miss, and WRONGTYPE in Tokio and with blocking HTTP.
+- [x] PostgreSQL 16 passed two parallel transactions for SQLx, SeaORM, and Diesel. For Diesel, pool creation is performed in a separate warming request; four SET checks are verified in the tree of this request.
+- [x] OFFLINE=1 sh experiments/runtime-matrix/run-coverage.sh, sh scripts/test-fast.sh, and sh scripts/test-jaeger-hierarchy.sh passed. In the Jaeger matrix, 20 traces and 84 spans without orphans.
 
-## Результат этапа 6 на Linux ARM64
+## Result of stage 6 on Linux ARM64
 
-- [x] Межпроцессный tonic Health/Check по h2c с автоматическим и явным контекстом, последовательные запросы на одном соединении SQLx SQLite, стартовые SET в diesel-eager.
-- [x] Проверены по отдельности MySQL 8.4 с mysql и mysql_async, MongoDB 7.0, ScyllaDB 6.2 с отдельной сессией на запрос и ClickHouse 25.8 по HTTP. Общая команда `sh experiments/runtime-matrix/run-databases.sh`.
-- [x] test-fast.sh и test-jaeger-hierarchy.sh прошли. В матрице Jaeger 21 трасса и 89 спанов без сирот.
-- [x] SCYLLA_SHARED=1 с RUST_AGENT_CQL_COPY=1. Проверены две параллельные задачи и общий писатель, 18 спанов. Без общей сессии проверено 20 спанов.
-- [ ] Проверить очередь команд SQLite без повторной парковки потока.
-- [ ] Проверить AMD64, статическую SQLite и повторные gRPC-вызовы на одном межпроцессном соединении.
+- [x] Inter-process tonic Health/Check over h2c with automatic and explicit context, sequential requests on the same connection with SQLx SQLite, startup SETs in diesel-eager.
+- [x] Tested individually MySQL 8.4 with mysql and mysql_async, MongoDB 7.0, ScyllaDB 6.2 with separate session per query and ClickHouse 25.8 over HTTP. Overall command `sh experiments/runtime-matrix/run-databases.sh`.
+- [x] test-fast.sh and test-jaeger-hierarchy.sh passed. In Jaeger 21 traces and 89 spans without orphans.
+- [x] SCYLLA_SHARED=1 with RUST_AGENT_CQL_COPY=1. Two parallel tasks and overall writer tested, 18 spans. Without shared session, 20 spans tested.
+- [ ] Check command queue with SQLite without re-parking thread.
+- [ ] Check AMD64, static SQLite, and repeated gRPC calls on the same inter-process connection.
 
-## Результат этапа 7 на Linux ARM64 с glibc
+## Result of stage 7 on Linux ARM64 with glibc
 
-- [x] rdkafka 0.38 на Apache Kafka 3.9.1 и Redpanda 23.3.10. Два чтения одного offset. Metadata v12, Fetch v16 и ответ по частям. Сбой до полного подтверждения публикации сохраняет спан с ошибкой.
-- [x] lapin 2.5.5 на RabbitMQ 4. Повторная доставка после nack с requeue, проверка флага redelivered.
-- [x] async-nats 0.42 на NATS 2 JetStream. Две доставки после истечения срока подтверждения первой.
-- [x] Пройдены run-coverage.sh, оба режима scylla-app, broker-app, test-fast.sh и test-jaeger-hierarchy.sh. В Jaeger 23 трассы и 96 спанов без сирот.
-- [x] Общий producer и автоматическая передача без заголовков приложения. Проверены две последовательные публикации одинаковых сообщений на каждом брокере, два независимых дерева по пять спанов.
-- [x] Проверить два параллельных HTTP-обработчика с общим соединением и одинаковыми сообщениями. Проверить TLS через OpenSSL, разделение полных публикаций в одной записи и повтор после частичной отправки.
-- [x] async-nats 0.42.0 с rustls без X-Agent-Pad. Агент добавляет контекст перед шифрованием в rustls 0.23.49 без пересборки приложения. Проверены обычный publish и publish_with_headers, сохранение пользовательского заголовка и независимые родители.
-- [x] Две записи одного Kafka RecordBatch v2 в одной партиции через TCP и TLS. Проверяются размер каждой записи, два чтения и точные связи с HTTP-запросами.
-- [x] Сжатые RecordBatch v2 через FutureProducer::send в готовом бинарнике с rdkafka 0.38.0 и librdkafka 2.16.0. Проверены gzip, Snappy, LZ4 и Zstandard, несколько пакетов одной партиции в декодере.
-- [x] Linux ARM64 и x86_64 с glibc. Проверены готовые бинарники без символов, три байта в NATS с rustls, откат traceparent после отказа при выборе партиции Kafka и четыре кодека через TLS. В тесте x86_64 клиент запускается под эмуляцией, брокер на ARM64.
-- [x] Поиск функций по ELF-символам без сигнатур. На готовых ARM64-бинарниках проверены наборы Rust 1.99.0 / rustls 0.23.43 / librdkafka 2.12.1 и Rust 1.100.1 / rustls 0.23.49 / librdkafka 2.16.0. Второй набор также проверен на x86_64 под эмуляцией. В режиме поиска по символам для stripped нужен файл той же сборки.
-- [x] Запустить те же три stripped-бинарника с RUST_AGENT_BROKER_PORTABLE=1 без файлов символов и сканирования инструкций. Пройдено 15 проверок NATS и Kafka по TLS, SHA-256 клиентов сохранены. Ограничения описаны в experiments/runtime-matrix/broker-app/README.md.
-- [ ] Проверить альтернативные аллокаторы и несколько партиций.
+- [x] rdkafka 0.38 on Apache Kafka 3.9.1 and Redpanda 23.3.10. Two reads from the same offset. Metadata v12, Fetch v16, and partial responses. Failure before full publication acknowledgment retains the span with an error.
+- [x] lapin 2.5.5 on RabbitMQ 4. Redeliver after nack with requeue, redelivered flag check.
+- [x] async-nats 0.42 on NATS 2 JetStream. Two deliveries after expiration of the first acknowledgment timeout.
+- [x] Passed run-coverage.sh, both scylla-app and broker-app modes, test-fast.sh and test-jaeger-hierarchy.sh. In Jaeger 23, traces and 96 spans with no orphans.
+- [x] General producer and automatic transmission without application headers. Two consecutive identical message publications tested on each broker, two independent trees with five spans.
+- [x] Test two parallel HTTP handlers with shared connection and identical messages. Test TLS via OpenSSL, full publication split into a single record, and retry after partial send.
+- [x] async-nats 0.42.0 with rustls without X-Agent-Pad. Agent adds context before encryption in rustls 0.23.49 without application recompilation. Standard publish and publish_with_headers tested, custom header preservation and independent parents verified.
+- [x] Two records from a single Kafka RecordBatch v2 in the same partition over TCP and TLS. The test verifies each record size, both reads, and the exact links to HTTP requests.
+- [x] Compressed RecordBatch v2 via FutureProducer::send in a prebuilt binary with rdkafka 0.38.0 and librdkafka 2.16.0. Gzip, Snappy, LZ4, and Zstandard are tested; multiple packages in one partition are decoded in the decoder.
+- [x] Linux ARM64 and x86_64 with glibc. Prebuilt binaries without symbols are tested, three bytes in NATS with rustls, traceparent rollback after partition selection failure in Kafka, and four codecs via TLS. In the test, the x86_64 client is launched under emulation, while the broker runs on ARM64.
+- [x] Symbol search by ELF symbols without signatures. Tested ARM64 binaries with Rust 1.99.0 / rustls 0.23.43 / librdkafka 2.12.1 and Rust 1.100.1 / rustls 0.23.49 / librdkafka 2.16.0. The second set was also tested under x86_64 emulation. For symbol-based search on stripped binaries, a file of the same build is required.
+- [x] Run the same three stripped binaries with RUST_AGENT_BROKER_PORTABLE=1 without symbol files and instruction scanning. Passed 15 checks of NATS and Kafka over TLS; SHA-256 client fingerprints are preserved. Limitations are described in experiments/runtime-matrix/broker-app/README.md.
+- [ ] Test alternative allocators and several partitions.
 
-## Результат этапа 8 на Linux ARM64 с glibc
+## Result of stage 8 on Linux ARM64 with glibc
 
-- [x] В одном приложении web-app попарно запущены пять серверов и два клиента. По каждой паре проверены HTTP/1.1 и HTTPS до локального прокси, keep-alive, ответы 200 и 503, отсутствие секретов и независимые трассы.
-- [x] OFFLINE=1 sh experiments/runtime-matrix/run-web-brokers.sh прошёл 26 проверок. Дополнительно прошли Redpanda, SCYLLA_SHARED=1 и run-coverage.sh.
-- [x] test-fast.sh и test-jaeger-hierarchy.sh прошли. В матрице Jaeger 25 трасс и 112 спанов без сирот.
-- [ ] Отдельно проверить завершение TLS в самих фреймворках и запуск на AMD64.
+- [x] In one web-app application, five servers and two clients were launched pairwise. For each pair, HTTP/1.1 and HTTPS were tested to a local proxy, keep-alive, 200 and 503 responses, absence of secrets, and independent traces.
+- [x] OFFLINE=1 sh experiments/runtime-matrix/run-web-brokers.sh passed 26 checks. Additionally, Redpanda, SCYLLA_SHARED=1, and run-coverage.sh were executed.
+- [x] test-fast.sh and test-jaeger-hierarchy.sh passed. In the Jaeger matrix, 25 traces and 112 spans without orphans.
+- [ ] Individually verify TLS termination within the frameworks and execution on AMD64.
 
-## Результат этапов 9 и 10 на Linux ARM64 с glibc
+## Results of stages 9 and 10 on Linux ARM64 with glibc
 
-- [x] Mosquitto 2 и rumqttc 0.25.1 по TCP и через native-tls. В каждом дереве два HTTP-спана и двенадцать спанов MQTT. Для QoS 1 идентификаторы разделены по соединению и направлению.
-- [x] Tiberius 0.12.3 по TCP с тестовым сервером TDS и с обязательным TLS на SQL Server 2022 Developer в контейнере linux/amd64. SQL Batch, RPC и ошибка 8134 после метаданных результата.
-- [x] Проверить отдельные деревья одновременных публикаций с подтверждениями Kafka в обратном порядке. После добавления общего сценария Kafka, NATS, MQTT 5 и MARS в Jaeger v2 проверено 32 трассы и 150 спанов без сирот.
-- [x] MQTT 5 и 3.1.1, QoS 0/1/2, раздельные подтверждения, отрицательный PUBREC, повтор и аварийное завершение.
-- [x] SQL Server 2022 с MARS через тестовый адаптер поверх входа tiberius. Два SMP-потока по одному сокету. Отдельно проверены FIN, фрагментация и обратный порядок ответов.
-- [x] MARS с полным TLS на SQL Server Developer. Проверены два SQL Batch на одном TLS-соединении после зашифрованного входа и признак tls.established в обоих спанах.
-- [ ] Проверить дополнительные типы метаданных TDS и MQTT 5 Topic Alias без имени темы.
+- [x] Mosquitto 2 and rumqttc 0.25.1 over TCP and via native-tls. In each tree, two HTTP spans and twelve MQTT spans. For QoS 1, identifiers are separated by connection and direction.
+- [x] Tiberius 0.12.3 over TCP with a test TDS server and mandatory TLS to SQL Server 2022 Developer in a linux/amd64 container. SQL Batch, RPC, and error 8134 after metadata of result.
+- [x] Check individual trees of concurrent publications with acknowledgments from Kafka in reverse order. After adding a combined scenario of Kafka, NATS, MQTT 5, and MARS in Jaeger v2, 32 traces and 150 spans were verified without orphans.
+- [x] MQTT 5 and 3.1.1, QoS 0/1/2, separate acknowledgments, negative PUBREC, retry, and emergency termination.
+- [x] SQL Server 2022 with MARS via test adapter on top of input Tiberius. Two SMP threads per socket. Separate verification of FIN, fragmentation, and reverse response order.
+- [x] MARS with full TLS on SQL Server Developer. Two SQL Batches on one TLS connection after encrypted input and TLS established indicator in both spans.
+- [ ] Verify additional TDS and MQTT 5 Topic Alias metadata types without topic name.

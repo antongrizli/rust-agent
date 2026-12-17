@@ -1,6 +1,6 @@
 //! TLS 1.3 over TCP and QUIC. The HTTP/3 fixture uses static QPACK.
 #[cfg(all(target_os = "linux", feature = "quic-observer"))]
-#[path = "../../../../sensors/rustls-quic/observer.rs"]
+#[path = "../../../../sensors/http/rustls-quic/observer.rs"]
 mod observer;
 use quinn::{
     Endpoint,

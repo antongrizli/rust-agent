@@ -1,29 +1,29 @@
-# rust-agent Beta 1 — Быстрый старт (5 минут, без правок кода)
+# rust-agent Beta 1 — Quick start (5 minutes, no code modifications)
 
-Этот пакет позволяет запустить **zero-code трассировку** любого динамического Rust-сервиса (Linux glibc, ARM64 или x86_64, включая `release` / `LTO` / `stripped`) с отправкой трасс по OTLP в Jaeger, Grafana Tempo, Datadog или Dynatrace.
+This package enables **zero-code tracing** of any dynamic Rust service (Linux glibc, ARM64 or x86_64, including `release` / `LTO` / `stripped`) with OTLP export to Jaeger, Grafana Tempo, Datadog, or Dynatrace.
 
-## Что работает из коробки без SDK
-- **Сетевые протоколы**: HTTP/1.1, HTTP/2, gRPC (`h2c` + Trailers), TLS (`OpenSSL`/`native-tls`, `rustls`+`ring`/`aws-lc-rs`), PostgreSQL v3, MySQL v10, Redis RESP2/3, NATS, Kafka, RabbitMQ (AMQP 0-9-1).
-- **Внутрипроцессная корреляция Tokio (`libtokio_corr.so`)**: автоматически связывает входящий HTTP `SERVER`-запрос с исходящими вызовами БД, брокеров и HTTP внутри той же задачи, дочерних `tokio::spawn` и пула Hyper (проверено на Tokio `1.43.0` и `1.54.x`).
-- **Fail-safe**: если бинарник не использует Tokio (`smol`, `std::thread`) или профиль Tokio/rustc не прошёл строгую валидацию — коррелятор безопасно отключается до `mprotect`, а сетевой захват продолжает работать без сбоев.
+## Works out of the box without SDKs
+- **Network protocols**: HTTP/1.1, HTTP/2, gRPC (`h2c` + Trailers), TLS (`OpenSSL`/`native-tls`, `rustls`+`ring`/`aws-lc-rs`), PostgreSQL v3, MySQL v10, Redis RESP2/3, NATS, Kafka, RabbitMQ (AMQP 0-9-1)
+- **In-process correlation Tokio (`libtokio_corr.so`)**: automatically correlates incoming HTTP `SERVER` requests with outgoing DB, broker, and HTTP calls within the same task, child `tokio::spawn` tasks, and Hyper pool (tested on Tokio `1.43.0` and `1.54.x`).
+- **Fail-safe**: if the binary does not use Tokio (`smol`, `std::thread`) or the Tokio/rustc profile fails strict validation — the correlator safely disables itself before `mprotect`, and network capture continues to operate without failures.
 
-## 1. Поднять локальный Jaeger (OTLP)
+## 1. Launch local Jaeger (OTLP)
 
 ```sh
 docker compose -f deploy/beta-quickstart/docker-compose.yml up -d
 ```
 
-UI откроется на `http://localhost:16686`.
+UI will be available at `http://localhost:16686`.
 
-## 2. Распаковать релиз агента
+## 2. Extract the agent release
 
 ```sh
 tar -xzf target/dist/rust-agent-linux-arm64.tar.gz -C /opt/rust-agent
-# Для x86_64:
+# For x86_64:
 # tar -xzf target/dist/rust-agent-linux-amd64.tar.gz -C /opt/rust-agent
 ```
 
-## 3. Запустить ваш Rust-сервис под агентом
+## 3. Run your Rust service under the agent
 
 ```sh
 RUST_AGENT_BIN_DIR=/opt/rust-agent/rust-agent-linux-arm64 \
@@ -36,20 +36,20 @@ RUST_AGENT_BIN_DIR=/opt/rust-agent/rust-agent-linux-arm64 \
   -- /path/to/your-rust-binary [args...]
 ```
 
-### Полезные флаги для бета-тестировщиков
-- `--tokio-corr auto|on|off` — управление внутрипроцессной корреляцией Tokio (по умолчанию `auto`: включается только для Tokio-бинарников).
-- `--exporter jsonl --spans-out /tmp/spans.jsonl` — локальная отладка без коллектора.
-- `--meta-out /tmp/meta.json` — диагностический JSON: выбранные стратегии, статус `tokio_corr`, статистика экспорта.
+### Useful flags for beta testers
+- `--tokio-corr auto|on|off` — controls intra-process Tokio correlation (default: `auto`: enabled only for Tokio binaries).
+- `--exporter jsonl --spans-out /tmp/spans.jsonl` — local debugging without a collector.
+- `--meta-out /tmp/meta.json` writes diagnostic JSON with the selected strategies, `tokio_corr` status, and export statistics.
 
-## 4. Измеренные накладные расходы `libtokio_corr.so` (ARM64, 3 серии, медианы)
+## 4. Measured overhead of `libtokio_corr.so` (ARM64, 3 series, medians)
 
-| Параллельных запросов | Без агента, RPS | С `libtokio_corr.so`, RPS | Потери RPS | CPU на запрос, мкс | p99, мкс |
+| Number of parallel requests | Without agent, RPS | With `libtokio_corr.so`, RPS | Request loss, RPS | CPU per request, μs | p99, μs |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 14 304 | 13 952 | 2,46% | 37,40 → 39,01 (+1,61) | 117 → 115 |
 | 16 | 76 403 | 75 250 | 1,51% | 43,22 → 44,10 (+0,88) | 366 → 369 |
 | 64 | 84 674 | 83 319 | 1,60% | 40,54 → 41,50 (+0,96) | 1178 → 1180 |
 
-## 5. Известные границы Beta 1
-- Наследование контекста через `tokio::spawn` требует стандартного системного аллокатора glibc (под `jemalloc`/`mimalloc` работает корреляция внутри одной задачи без падений).
-- При мультиплексировании >1 одновременного HTTP/2-потока на одном соединении контекст задачи очищается для гарантии `0` ложных связей.
-- Сжатые Kafka `RecordBatch` (`gzip`/`lz4`/`zstd`/`snappy`) и активная W3C-инъекция внутри `rustls` запланированы на Beta 2.
+## 5. Known boundaries Beta 1
+- Context inheritance through `tokio::spawn` requires the glibc standard system allocator (works under `jemalloc`/`mimalloc` with correlation within a single task without crashes).
+- When multiplexing >1 concurrent HTTP/2 streams on a single connection, the task context is cleared to guarantee `0` false correlations.
+- Compressed Kafka `RecordBatch` (`gzip`/`lz4`/`zstd`/`snappy`) and active W3C injection inside `rustls` are planned for Beta 2.

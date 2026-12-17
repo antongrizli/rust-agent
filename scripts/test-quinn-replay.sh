@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 . ./docker-platform.sh
 docker run --rm --network none --platform "$platform" \
     -v "$PWD/core:/tmp/core:ro" \
+    -v "$PWD/sensors:/tmp/sensors:ro" \
     -v "$PWD/experiments/pair/Cargo.toml:/tmp/experiments/pair/Cargo.toml:ro" \
     -v "$PWD/experiments/pair/Cargo.lock:/tmp/experiments/pair/Cargo.lock:ro" \
     -v "$PWD/experiments/pair/tests:/tmp/experiments/pair/tests:ro" \

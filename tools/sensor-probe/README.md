@@ -1,18 +1,14 @@
-# sensor-probe • выбор доступных сенсоров
+# sensor-probe • selection of available sensors
 
-Только чтение. Linux, ELF64 little-endian. Сборка: `sh tools/sensor-probe/build.sh`.
+Read-only. Linux, ELF64 little-endian. Build: `sh tools/sensor-probe/build.sh`.
 
 ```sh
 target/linux-arm64/sensor-probe <binary> [--pid N] [--log-sample FILE] [--http-proxy] [--format json|text]
 ```
 
-* Бинарник: PT_INTERP, DT_NEEDED, секции, импорты libc, символы Rust,
-  строки callsite в `.rodata`, а также 64-байтовые сигнатуры AArch64
-  `ring` AES-GCM (`rustls_ring_offsets`, работают на stripped и static-crt).
-* `--pid`: библиотеки из maps, имена (не значения) переменных прокси/LD_PRELOAD,
-  число потоков Tokio.
-* `--log-sample`: до 1000 строк NDJSON, строки свыше 64 КиБ пропускаются.
-* Хост: `perf_event_paranoid`, `/sys/fs/bpf`, tracefs. Привилегии не повышаются.
+* Binary inspection covers PT_INTERP, DT_NEEDED, sections, libc imports, Rust symbols, callsite strings in `.rodata`, and 64-byte AArch64 `ring` AES-GCM signatures (`rustls_ring_offsets` works with stripped and static-crt binaries).
+* `--pid`: libraries from maps, variable names (not values) from proxy/LD_PRELOAD, number of Tokio threads.
+* `--log-sample`: up to 1000 NDJSON lines, lines over 64 KiB are dropped.
+* Host: `perf_event_paranoid`, `/sys/fs/bpf`, tracefs. Privileges are not elevated.
 
-Результат: статусы сенсоров, `recommended_sensors`, `limitations`.
-Методика и матрица: [rust-runtime-probe](../../experiments/rust-runtime-probe/README.md).
+Result: sensor statuses, `recommended_sensors`, `limitations`. Methodology and matrix: [rust-runtime-probe](../../experiments/rust-runtime-probe/README.md).

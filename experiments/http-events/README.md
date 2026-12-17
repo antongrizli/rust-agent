@@ -1,93 +1,40 @@
-# Прямой HTTPS • HTTP-события Rust
+# Direct HTTPS • HTTP events in Rust
 
-Воспроизведение из корня проекта в Docker Linux ARM64
+Reproduction from the project root in Docker Linux ARM64
 
 ```sh
 sh experiments/http-events/run.sh > /tmp/http-events.jsonl
 ```
 
-[Результаты](results.jsonl) включают только агрегаты. Сырые события
-оставались в памяти и временной файловой системе тестового контейнера.
-Компиляция использует отдельные Cargo.lock. Во время проверок доступен
-только loopback. У тестовых приложений нет зависимости от агента.
+The [results](results.jsonl) contain only aggregates. Raw events stayed in memory and on the test container's temporary filesystem. Builds use separate Cargo.lock files. Only loopback is available during testing. The test applications have no dependency on the agent.
 
-## Что именно проверили
+## What exactly was verified
 
-Один release-бинарник на каждую конфигурацию сборки работает в двух ролях.
-Сервер использует Axum 0.8.9, Hyper 1.13.1 и tokio-rustls 0.26.6. Клиент
-использует Reqwest 0.13.5 через tower::service_fn. Обе стороны используют
-rustls 0.23.49, Tokio 1.54.2 и проверяемый локальный сертификат.
-В клиентском контроле TraceLayer оборачивает вызов execute. Включение
-обычного Reqwest само по себе этого слоя не добавляет.
+One release binary per build configuration operates in two roles. The server uses Axum 0.8.9, Hyper 1.13.1, and tokio-rustls 0.26.6. The client uses Reqwest 0.13.5 via tower::service_fn. Both sides use rustls 0.23.49, Tokio 1.54.2, and a locally verified certificate. In the client side, TraceLayer wraps the execute call. Enabling Reqwest alone does not add this layer.
 
-Вторая сборка runtime-trace включает hyper/tracing, tokio/tracing и cfg
-hyper_unstable_tracing, tokio_unstable. Это экспериментальная верхняя
-граница доступности событий. В уже готовом бинарнике отсутствующие
-точки наблюдения так включить нельзя. SHA-256 каждого бинарника сравнивается
-до и после серии.
+The second runtime-trace build includes hyper/tracing, tokio/tracing and cfg hyper_unstable_tracing, tokio_unstable. This is an experimental upper bound on event availability. In the already built binary, missing observation points cannot be added. The SHA-256 of each binary is compared before and after a series.
 
-Для каждой сборки проверены HTTP/1.1 и HTTP/2, четыре режима приложения
-и три варианта запуска. Всего 48 запусков пары процессов. В каждом один
-прогревочный запрос и 12 параллельных. Из 13 ответов восемь 200 и пять 503.
-Пути проверяются по отдельности. В HTTP/2 с агентом на стороне клиента
-дополнительно проверен один ClientHello на все 13 ответов. Клиент проверяет
-фактическую версию каждого ответа.
+For each build, HTTP/1.1 and HTTP/2, four application modes, and three launch variants were tested. A total of 48 process pair launches. In each case, one warm-up request and 12 parallel requests were made. Out of 13 responses, eight returned 200 and five returned 503. Paths are verified individually. In HTTP/2 with a client-side agent, one ClientHello was additionally verified on all 13 responses. The client verifies the actual version of each response.
 
-| Режим | Какие данные уже публикует приложение | SERVER | CLIENT | Связанные пары |
+| Mode | Data already published by the application | SERVER | CLIENT | Associated pairs |
 |---|---|---:|---:|---:|
-| silent | Нет subscriber | 0 | 0 | 0 |
-| subscriber | Стандартная диагностика зависимостей до уровня TRACE | 0 | 0 | 0 |
-| tower | JSON subscriber и стандартный TraceLayer с обеих сторон | 156 | 156 | 0 |
-| w3c | Контроль с явными полями контекста в span с обеих сторон | 156 | 156 | 156 |
+| silent | No subscriber | 0 | 0 | 0 |
+| subscriber | Standard dependency diagnostics up to TRACE level | 0 | 0 | 0 |
+| tower | JSON subscriber and standard TraceLayer on both sides | 156 | 156 | 0 |
+| w3c | Control with explicit context fields in span on both sides | 156 | 156 | 156 |
 
-Значения суммируют все запуски режима. Тестовый клиент заранее отправляет
-отдельный синтетический traceparent на каждый запрос во всех режимах.
-Только в w3c приложение явно публикует эти ID в событиях. Для каждого пути
-проверены исходный trace ID, соответствие parent_span_id сервера клиентскому
-span_id и отличие ID самого сервера. Это связь CLIENT → удалённый SERVER.
-Родитель CLIENT внутри вызывающего сервиса неизвестен. Для tower проверено,
-что множества trace ID двух ролей не пересекаются.
+Values aggregate across all runs. The test client sends a separate synthetic traceparent for each request in all modes. Only in W3C does the application explicitly publish these IDs in events. For each path, the original trace ID, server's parent_span_id matching the client's span_id, and difference in the server's own ID are verified. This is the link CLIENT → remote SERVER. The parent CLIENT within the calling service is unknown. For tower, it is verified that the sets of trace IDs for the two roles do not overlap.
 
-## Что дали разные слои
+## What did the different layers provide
 
-* **LD_PRELOAD.** Запуски none, registry и agent используют соответственно
-  обычный процесс, диагностическую библиотеку experiments/events и рабочую
-  библиотеку агента. В registry видны собственные контрольные log и tracing,
-  но не поступают события основного приложения в регистр библиотеки.
-  В agent у клиента нет HTTP span из сокетного наблюдения TLS.
-  Адаптер обрабатывает копию штатного JSON отдельно. Наличие subscriber
-  в приложении не делает его доступным второй копии tracing-core.
-* **Hyper и Axum.** В обычной сборке HTTP/1.1 без слоя Tower в серверном
-  журнале оказалось 0 событий. В runtime-trace без preload тот же сценарий
-  дал 268 событий Hyper, 65 runtime и 132 Tokio. Ни в одном не нашлись
-  одновременно method, uri или path, status и latency в fields и span.
-  Это проверка конкретной схемы, не доказательство отсутствия всех
-  возможных способов реконструкции.
-* **Reqwest и hyper-util.** В обычном HTTP/1.1 клиенте с subscriber без
-  preload было 25 событий Reqwest и 130 hyper-util на 13 запросов.
-  Переиспользование соединения и повторные попытки отделяют события пула
-  и транспорта от логической операции.
-* **h2 и Tokio.** В обычной сборке HTTP/2 с subscriber без preload сервер
-  дал 706 событий h2. Внутренние кадры и операции планировщика имеют иную
-  гранулярность. Номер задачи не идентифицирует HTTP-запрос, что также
-  проверяет [эксперимент с контекстом](../context-lab/README.md).
-* **Tower HTTP 0.6.11.** Слой публикует по 13 on_request и on_response
-  и дополнительно пять on_failure. Из одного on_response с текущим span
-  уже доступны поля операции. Адаптеру не нужна таблица незавершённых
-  запросов. Задержка измерена до получения ответа Tower. Ошибки до ответа,
-  чтение тела и отмены требуют других событий и явной корреляции.
+* **LD_PRELOAD.** Launches use the regular process, the diagnostic library experiments/events, and the agent's working library respectively. In registry, own control logs and tracing are visible, but events from the main application do not flow into the registry library. In agent, the client does not receive an HTTP span from socket-based TLS observation. The adapter processes the standard JSON copy separately. The presence of a subscriber in the application does not make it accessible to a second copy of tracing-core.
+* **Hyper and Axum.** In a regular HTTP/1.1 build without the Tower layer, the server log showed 0 events. In the runtime-trace without preload, the same scenario produced 268 Hyper events, 65 runtime, and 132 Tokio events. No span had simultaneously method, URI, or path, status, and latency fields in its fields and span. This is a check of a specific pattern, not proof that all possible reconstruction methods are absent.
+* **Reqwest and hyper-util.** In a regular HTTP/1.1 client with subscriber and without preload, there were 25 Reqwest events and 130 hyper-util events across 13 requests. Connection reuse and retries separate transport and pool events from the logical operation.
+* **h2 and Tokio.** In a regular build with HTTP/2 and subscriber without preload, the server reported 706 h2 events. Internal frames and scheduler operations have different granularity. The task number does not identify an HTTP request, which was also verified in the [context experiment](../context-lab/README.md).
+* **Tower HTTP 0.6.11.** The layer emits 13 events each for on_request and on_response, plus five on_failure events. A single on_response event with the current span supplies the operation fields, so the adapter needs no pending request table. Latency ends when Tower receives the response. Errors before the response, body reads, and cancellations require other events and explicit correlation.
 
-В results.jsonl поле complete считает события с указанным набором полей,
-records — фактический выход адаптера. Числа низкоуровневых событий могут
-варьироваться. Проверялись успешные HTTP-обмены с ответами 200 и 503.
-Стоимость TRACE-логирования не измерялась. Для работы адаптера достаточно
-подходящих on_response, включать TRACE для всех зависимостей не требуется.
+In results.jsonl the complete field counts events with the specified set of fields, records represents the actual adapter output. Low-level event counts may vary. Successful HTTP exchanges with 200 and 503 responses were verified. The cost of TRACE logging was not measured. For adapter operation, only appropriate on_response events are required; TRACE logging for all dependencies is not necessary.
 
-## Основания
+## Rationale
 
-[Семантика TraceLayer](https://docs.rs/tower-http/latest/tower_http/trace/index.html),
-[формат JSON](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/format/struct.Json.html),
-[регистрация subscriber](https://docs.rs/tracing/latest/tracing/subscriber/fn.set_global_default.html),
-[флаги Hyper](https://docs.rs/hyper/1.13.1/hyper/),
-[идентификатор задачи Tokio](https://docs.rs/tokio/latest/tokio/task/struct.Id.html).
-[Контракт входных событий и запуск адаптера](../../sensors/tower-events/README.md).
+[TraceLayer semantics](https://docs.rs/tower-http/latest/tower_http/trace/index.html), [JSON format](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/format/struct.Json.html), [subscriber registration](https://docs.rs/tracing/latest/tracing/subscriber/fn.set_global_default.html), [Hyper flags](https://docs.rs/hyper/1.13.1/hyper/), [Tokio task identifier](https://docs.rs/tokio/latest/tokio/task/struct.Id.html). [Input event contract and adapter launch](../../sensors/http/tower-events/README.md).

@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 . ./docker-platform.sh
-sh sensors/tls-preload/build.sh >&2
+sh sensors/capture/tls-preload/build.sh >&2
 sh tools/sensor-probe/build.sh >&2
 sh core/agent-runner/build.sh >&2
 docker run --rm --platform "$platform" -v "$PWD:/src:ro" -v "${target_volume}":/target \

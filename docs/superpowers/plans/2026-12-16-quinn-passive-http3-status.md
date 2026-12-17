@@ -1,92 +1,92 @@
-# Пассивный HTTP/3 AES-128-GCM на ARM64 — план исправления
+# Passive HTTP/3 AES-128-GCM on ARM64 — fix plan
 
-> **Приостановлено 16 декабря 2026 года.** Частичная поддержка зафиксирована как [известное ограничение](../../http3-zero-code.md#ограничение-пассивного-режима). Оставшиеся задачи отложены до отдельного решения о возобновлении работ.
+> **On hold as of December 16, 2026.** Partial support has been documented as [a known limitation](../../http3-zero-code.md#passive-monitoring-limitations). Remaining tasks are deferred until a separate decision on resuming work is made.
 
-> Для исполнителя. Применить superpowers:executing-plans при последовательной работе или superpowers:subagent-driven-development при делегировании. Шаги отмечаются флажками.
+> For the executor. Apply superpowers:executing-plans during sequential work or superpowers:subagent-driven-development during delegation. Steps are marked with flags.
 
-**Цель** — подтвердить реальный финальный статус короткого ответа на клиенте в обмене двух неизменённых `secure`. Полная приёмка требует статуса на обеих сторонах.
+**Objective** — verify the actual final status of a short response on the client side in exchange for two unchanged `secure`. Full acceptance requires the status to be confirmed on both sides.
 
-**Архитектура** — сначала проверить наличие события на входе агента и связь с активным запросом. Для уже доступных данных переиспользовать `Http3Decoder`. Условие перехода к интеграции — доказанный источник, который различает ответы на параллельных соединениях. Сейчас такой источник в этой сборке не подтверждён.
+**Architecture** — First verify the presence of an event at the agent input and its association with an active request. For already available data, reuse `Http3Decoder`. Integration condition — a proven source that distinguishes responses from parallel connections. Such a source is currently unverified in this build.
 
-**Стек** — Linux ARM64, Rust, Quinn 0.11.12, quinn-proto 0.11.19, Python, Docker, Jaeger v2.
+**Stack** — Linux ARM64, Rust, Quinn 0.11.12, quinn-proto 0.11.19, Python, Docker, Jaeger v2.
 
-**Спецификация** — [наблюдаемость HTTP/3](../../http3-zero-code.md), [пара приложений](../../../experiments/pair/README.md), [правила тестирования](../../../AGENTS.md). Исследована ревизия `bc81a85`.
+**Specification** — [Observability of HTTP/3](../../http3-zero-code.md), [application pair](../../../experiments/pair/README.md), [testing rules](../../../AGENTS.md). Revision `bc81a85` has been investigated.
 
-## Ограничения
+## Limitations
 
-- Не менять приложение, не подключать SDK, адаптер, qlog, ключи, прокси и активные проверки. Оба процесса используют один ELF с SHA-256 `9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44`.
-- Только пассивное наблюдение. Контрольные ответы известны исключительно тесту. Из URL, trace ID, задержки, размера, номера файла, FIN, ACK и успешного завершения приложения код не выводить.
-- Проверки запускать локально сериями до пяти минут. Исходный строгий тест сохраняет обе стороны и ненулевой выход при ошибке. Этап с одним клиентом оценивается отдельно.
-- В диагностике только агрегаты. Не записывать содержимое событий, секреты и идентификаторы соединений. При отсутствии доказательства сохранять спан с родителем и без HTTP-статуса.
+- Do not modify the application, do not integrate the SDK, adapter, qlog, keys, proxy, or active checks. Both processes use the same ELF with SHA-256 `9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44`.
+- Passive observation only. Response acknowledgments are known exclusively to the test. Do not output from URL, trace ID, latency, file size, file number, FIN, ACK, or successful application completion.
+- Perform tests locally in series up to five minutes. The original strict test preserves both sides and a non-zero exit on error. The single-client phase is evaluated separately.
+- In diagnostics, only aggregates. Do not record event contents, secrets, or connection identifiers. In the absence of evidence, preserve spans with parent and without HTTP status.
 
-## Результаты исследования 16 декабря
+## Research results on December 16
 
-| Проверка | Результат | Вывод |
+| Check | Result | Conclusion |
 | --- | --- | --- |
-| Основная сборка, 24 перестановки и 30 проверок размеров | 216/216 пар CLIENT → SERVER, 0/216 статусов на каждой стороне, 54/54 строгих проверок упали | Обмен завершился, связность запросов сохранилась |
-| 108 отчётов процессов | `responses=0`, `envelopes=0`, `quinn_statuses=0`, `ring_dropped=0`, `export_stats.dropped=0` | Сопоставлять распознанные ответы пока нечего |
-| Диагностика, 24 перестановки | На чтении клиента и записи сервера по 384 остановки на типе `0x1f` | [Quinn](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/frame.rs#L697) определяет его как IMMEDIATE_ACK без дополнительных полей |
-| Повтор с поддержкой `0x1f` во временной копии | Остановок на неизвестном типе в направлении ответа 0, статусов 0/96 | Исправление разбора этого кадра отдельно не решает задачу |
-| Ещё 24 перестановки с подсчётом до и после очереди чтения | На каждом конце в направлении ответа 762 входа, 0 подходящих STREAM до и после очереди. В направлении запроса 866 входов и 96 подходящих STREAM до и после | В этом опыте очередь не потеряла ни одного распознанного фрагмента ответа |
+| Main build, 24 permutations and 30 size checks | 216/216 CLIENT → SERVER pairs, 0/216 statuses per side, 54/54 strict checks failed | Exchange completed, request correlation preserved |
+| 108 process reports | `responses=0`, `envelopes=0`, `quinn_statuses=0`, `ring_dropped=0`, `export_stats.dropped=0` | Match recognized responses until there is something to compare |
+| Diagnostics, 24 retransmissions | On client read and server write, 384 stop on type `0x1f` | [Quinn](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/frame.rs#L697) identifies it as IMMEDIATE_ACK with no additional fields |
+| Retransmission with support for `0x1f` in time copy | Stops on unknown type in response direction 0, status 0/96 | Parsing this frame separately does not resolve the issue |
+| Another 24 reorders with count before and after queue read | At each end in the response direction, 762 inputs, 0 matching STREAMs before and after the queue. In the request direction, 866 inputs and 96 matching STREAMs before and after | In this test, the queue did not lose any recognized response fragments |
 
-Вход — вызов с уже сформированным событием агента. Это не число QUIC-пакетов. Подходящий STREAM — результат `quic_streams` на клиентском двунаправленном потоке. Обе точки используют один парсер, поэтому его общая ошибка остаётся возможной. Отсутствие результата не доказывает отсутствие байтов в исходном событии. Гипотеза о границе 16 байт остаётся гипотезой.
+Input — call with an already formed agent event. This is not a number of QUIC packets. The suitable STREAM is the result of `quic_streams` on the client bidirectional stream. Both points use the same parser, so its overall error remains possible. The absence of a result does not prove the absence of bytes in the original event. The hypothesis of a 16-byte boundary remains a hypothesis.
 
-Повторяемость проверена на сохранённом наборе сенсоров `target/verified-passive-arm64` с заново собранным `rust-agent-run` без дополнительных функций. SHA-256 runner основной проверки `31968a41f2f78d27b59e65709d9281ad0ca7c9f0ae4fc4a61dcf769311b4819e`. Локальные журналы в `target/quinn-plan.03q5pH/{strict,types,ack,entry}.log`. Диагностические изменения находились только в `target`. Исходные результаты по порядку таблицы лежат в `target/pair.{GlYigZ,B2lXMG,8rsgRE,83xPCM}`. Штатная проверка воспроизводит базовый результат. Для замеров по стадиям нужны счётчики из задачи 2. Временные файлы в Git не входят.
+Reproducibility was verified on the preserved sensor set `target/verified-passive-arm64` with a freshly built `rust-agent-run` binary without additional features. SHA-256 hash of the main check runner is `31968a41f2f78d27b59e65709d9281ad0ca7c9f0ae4fc4a61dcf769311b4819e`. Local logs are located in `target/quinn-plan.03q5pH/{strict,types,ack,entry}.log`. Diagnostic changes were present only in `target`. Original results in table order are stored in `target/pair.{GlYigZ,B2lXMG,8rsgRE,83xPCM}`. Standard verification reproduces the baseline result. Counter values from Task 2 are required for stage-by-stage measurements. Temporary files are not included in Git.
 
-**Две независимые причины риска.** В [штатном TRACE Quinn](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/mod.rs#L2765-L2780) есть номер потока, смещение, длина и FIN. У четырёх разных кодов эти признаки совпадают. Даже при наличии [финального поля `:status`](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2) у всех четырёх соединений поток 0. Поэтому нужен либо контекст исходного запроса, либо общая для обеих половин локальная идентичность соединения с полным StreamId. Существующий тест `stream_zero_all_response_orders_need_a_shared_connection_identity` моделирует обе ситуации.
+**Two independent risks.** [Quinn's standard TRACE output](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/mod.rs#L2765-L2780) includes the stream number, offset, length, and FIN. Four different status codes share all these properties. Even if the [final `:status` field](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2) is available, all four connections use stream 0. Correlation therefore requires either the original request context or a local connection identity shared by both halves, together with the complete StreamId. The existing `stream_zero_all_response_orders_need_a_shared_connection_identity` test models both cases.
 
-## Что проверять при ревью
+## What to check during code review
 
-1. Один корректный CLIENT и SERVER без статуса должны давать частичное покрытие и провал полной проверки.
-2. Перед STREAM встречаются IMMEDIATE_ACK, неизвестный тип или оборванное поле. Нельзя искать HEADERS по произвольному смещению.
-3. Отсутствующий источник и неподдерживаемый тип кадра требуют разных диагнозов.
-4. Четыре потока 0, повторное использование соединения, позднее событие и смена задачи не должны смешивать ответы.
-5. Информационный ответ 103, отмена, дубликат статуса и аварийное завершение не создают ложный финальный статус.
+1. One correct CLIENT and SERVER without status should provide partial coverage and a failure in full validation.
+2. Before STREAM, IMMEDIATE_ACK, unknown type, or corrupted field appear; HEADERS must not be searched by arbitrary offset.
+3. Missing source and unsupported frame type require different diagnoses.
+4. Four flows 0, reusing connection, late event, and task switch should not mix responses.
+5. Informational response 103, cancellation, duplicate status, and emergency termination do not create a false final status.
 
-## Порядок работ
+## Work procedure
 
-### 1. Разделить покрытие клиента и сервера в отчёте
+### 1. Separate client and server coverage in the report
 
-**Файлы** — `scripts/e2e/passive_http3.py`, `scripts/e2e/check_pair.py`, `scripts/e2e/test_check_pair.py`.
+**Files** — `scripts/e2e/passive_http3.py`, `scripts/e2e/check_pair.py`, `scripts/e2e/test_check_pair.py`.
 
-**Интерфейс** — `side_counts(out: Path, label: str, expected: dict[str, tuple[str, int]]) -> dict[str, int]` читает JSONL пары A → B. Эталон создаёт тестовая обвязка. Передавать его только проверяющему коду. Возвращать `client_correct`, `server_correct`, `both_correct`, `missing`, `wrong`, `duplicates`. Первые три счётчика считают обмены, последние три — нарушения на отдельных сторонах.
+**Interface** — `side_counts(out: Path, label: str, expected: dict[str, tuple[str, int]]) -> dict[str, int]` reads JSONL pairs A → B. The reference creates a test wrapper. Pass it only to the verification code. Return `client_correct`, `server_correct`, `both_correct`, `missing`, `wrong`, `duplicates`. The first three counters count exchanges; the last three count violations on individual sides.
 
-- [ ] Добавить падающий `PairChecks.test_passive_side_counts`. Для четырёх верных CLIENT и четырёх SERVER без кода проверить `(4, 0, 0, 4, 0, 0)`. Поменять местами 200 и 503 у клиентов и проверить `wrong == 2`. Повтор одного CLIENT исключает эту пару из успешных. Ошибочный родитель исключает её из `both_correct`.
-- [ ] Запустить `python3 -m unittest scripts.e2e.test_check_pair.PairChecks.test_passive_side_counts`. До реализации ожидается отсутствие функции.
-- [ ] Реализовать подсчёт по trace ID, роли, пути и ожидаемому CLIENT span ID. Проверять SERVER parent, фактическое поле статуса и отсутствие нескольких записей одной роли. Для каждого прогона восстановить `expected` из индекса полосы и перестановки `slots` в отдельной чистой функции `expected_h3(group: int, slots: tuple[int, ...]) -> dict[str, tuple[str, int]]`, общей с `h3_requests`. Сохранить результат в `passive.json` даже при падении строгой проверки в `secure()`. Не менять `strict_error` и условия выхода. Перестановка меняет код и задержку одновременно, поэтому тест не разрешает агенту оценивать код по времени.
-- [ ] Повторить unit-тест и проверить сохранённые 54 набора. Ожидается 0 верных кодов и 432 отсутствующих по двум сторонам, 216 связанных пар. После обязательных проверок зафиксировать отчёт отдельным коммитом.
+- [ ] Add a falling `PairChecks.test_passive_side_counts`. For four correct CLIENT and four correct SERVER with no code, verify `(4, 0, 0, 4, 0, 0)`. Swap 200 and 503 among clients and check `wrong == 2`. Repeating one CLIENT excludes this pair from successful ones. A faulty parent excludes it from `both_correct`.
+- [ ] Run `python3 -m unittest scripts.e2e.test_check_pair.PairChecks.test_passive_side_counts`. Prior to implementation, the function is expected to be absent.
+- [ ] Implement counting by trace ID, role, path, and expected CLIENT span ID. Verify SERVER parent, actual status field, and absence of multiple entries per role. For each run, reconstruct `expected` from the band index and permutation `slots` in a separate clean function `expected_h3(group: int, slots: tuple[int, ...]) -> dict[str, tuple[str, int]]`, shared with `h3_requests`. Save the result to `passive.json` even if the strict check in `secure()` fails. Do not modify `strict_error` or exit conditions. Permutation affects both code and latency simultaneously, so the test does not allow the agent to evaluate code based on time.
+- [ ] Repeat the unit test and verify the saved 54 sets of data. Expected: 0 correct codes and 432 missing entries on both sides, 216 linked pairs. After mandatory checks, record the report in a separate commit.
 
-### 2. Проверить границу поступления данных и исключить ошибку разбора
+### 2. Check where the data arrives and rule out a parsing error
 
-**Файлы** — `core/agent-runner/src/main.rs` в месте приёма событий, `src/stream.rs` в `push_parsed_into`, `src/decoders/http3.rs` в `quic_streams` и `Http3Stats` того же крейта. Тесты в `src/decoders/http3.rs` и `experiments/pair/tests/quinn_readiness.rs`.
+**Files** — `core/agent-runner/src/main.rs` at the event reception point, `src/stream.rs` in `push_parsed_into`, `src/decoders/http3.rs` in `quic_streams` and `Http3Stats` of the same crate. Tests in `src/decoders/http3.rs` and `experiments/pair/tests/quinn_readiness.rs`.
 
-**Интерфейс** — в тестовой сборке сравнить `capture_stats.events_read` с количеством событий на входе. Для чтения и записи отдельно считать `input_events`, `unsupported_frame`, `truncated_frame`, `eligible_streams`, `final_headers`. Не включать повторный разбор в штатный цикл.
+**Interface** — in the test setup compare `capture_stats.events_read` with the number of events on input. Count separately for read and write: `input_events`, `unsupported_frame`, `truncated_frame`, `eligible_streams`, `final_headers`. Do not include reprocessing in the regular loop.
 
-- [ ] Добавить `immediate_ack_before_stream_preserves_final_headers` с последовательностью `[0x1f, 0x0b, 0, 5, 1, 3, 0, 0, 0xdc]`. Ожидать один STREAM 0, смещение 0, один статус 503 на известном соединении. Контроли — только `0x1f`, неизвестный тип перед теми же данными, длина STREAM больше остатка. Везде 0 завершений.
-- [ ] Выполнить `cargo test --manifest-path core/agent-runner/Cargo.toml --offline --lib immediate_ack_before_stream`. Подтвердить падение до добавления `0x1f` в группу однобайтных кадров без тела. Повторить после изменения. Не пропускать другие неизвестные типы.
-- [ ] Для независимого контроля сравнить результат парсера с известным содержанием синтетических тестов Quinn. Отдельно проверить сценарии `103 → 503`, разделение перед последним байтом, FIN без финального блока. Запустить `sh scripts/test-quinn-replay.sh`. Успешный replay подтверждает только декодирование.
-- [ ] При повторе на исходном ELF сверить агрегаты входа и выхода с таблицей выше. Если меняется число подходящих STREAM до и после очереди, воспроизвести на двух синтетических `Line` и устранить потерю в `push_parsed_into`. Если значения совпали, оставить очередь без изменений. Зафиксировать проверенный разбор IMMEDIATE_ACK отдельно от исправления статусов.
+- [ ] Add `immediate_ack_before_stream_preserves_final_headers` with the sequence `[0x1f, 0x0b, 0, 5, 1, 3, 0, 0, 0xdc]`. Expect one STREAM 0 at offset 0 and a single 503 status on a known connection. Test three controls with `0x1f` alone, an unknown type before the same data, and a STREAM length exceeding the remaining bytes. Expect 0 completions in each control.
+- [ ] Run `cargo test --manifest-path core/agent-runner/Cargo.toml --offline --lib immediate_ack_before_stream`. Confirm failure until `0x1f` is added to the group of one-byte frames without body. Repeat after the change. Do not skip other unknown types.
+- [ ] For independent validation, compare parser output against known content from synthetic Quinn tests. Separately verify scenarios `103 → 503`, split after the last byte, FIN without final block. Run `sh scripts/test-quinn-replay.sh`. Successful replay confirms only decoding.
+- [ ] On replay of the original ELF, verify the aggregates of input and output against the table above. If the number of matching STREAMs changes before and after the queue, reproduce the issue on two synthetic `Line`s and resolve the loss in `push_parsed_into`. If the values match, leave the queue unchanged. Document the verified parsing of IMMEDIATE_ACK separately from the status fixes.
 
-### 3. Доказать источник и только затем подключить корреляцию
+### 3. Prove the source and only then establish correlation
 
-**Файлы** — `docs/http3-zero-code.md`, `core/agent-runner/src/stream.rs`, `core/agent-runner/src/decoders/http3.rs`. Тесты в `core/agent-runner/tests/common/fixtures.rs` и `core/agent-runner/tests/sensor_hierarchy.rs`.
+**Files** — `docs/http3-zero-code.md`, `core/agent-runner/src/stream.rs`, `core/agent-runner/src/decoders/http3.rs`. Tests in `core/agent-runner/tests/common/fixtures.rs` and `core/agent-runner/tests/sensor_hierarchy.rs`.
 
-**Контракт данных** — клиентский запрос и финальный ответ должны иметь общий ключ. Для фрагментов использовать `(StreamConnection, u64)`, где второе поле — полный StreamId. Направление и смещение определяют половину потока и позицию внутри неё. Для готового события нужны направление, StreamId, исходный traceparent и код. Серверный спан не наследует клиентский статус автоматически.
+**Data contract** — client request and final response must share a common key. For fragments use `(StreamConnection, u64)`, where the second field is the full StreamId. Direction and offset determine half of the stream and its position within it. For completed events, direction, StreamId, original traceparent, and code are required. Server spans do not automatically inherit client status.
 
-**Условие начала интеграции** — показать на двух исходных процессах реальное событие разрешённой телеметрии с финальным кодом и связью с конкретным запросом. В проверенном коде `QHS1` создаётся тестами. Рабочий вызов `process_stream_chunk` за пределами тестов относится к активному клиенту. Оба факта проверяются командой `rg -n 'QHS1|process_stream_chunk' core experiments sensors`. Наличие декодера само по себе источник не создаёт.
+**Integration start condition** — demonstrate a real authorized telemetry event on two original processes with final code and linkage to a specific request. In the verified code, `QHS1` is created by tests. A working call to `process_stream_chunk` outside of tests refers to an active client. Both facts are verified by the command `rg -n 'QHS1|process_stream_chunk' core experiments sensors`. The presence of a decoder alone does not generate the source.
 
-- [ ] Проверить происхождение события на клиенте. Для каждого из четырёх фиксированных запросов в 24 перестановках один и тот же идентификатор должен получить все четыре кода по шесть раз. Требуется прямое подтверждение статуса, независимое от матрицы ожидаемых значений. Отчёт без входных событий, счётчики ACK и коды остановки потока это условие не выполняют.
-- [ ] Если доступны уже наблюдаемые фрагменты запроса и ответа с общей меткой соединения, использовать `Http3Decoder::open_connection()` один раз за срок жизни соединения и `process_stream_chunk(connection, stream_id, offset, &line, out, next_id)` для обоих направлений. Учитывать смену задачи и запретить перенос фрагментов после закрытия. Если доступно только готовое событие статуса с исходным W3C-контекстом и полным StreamId, использовать существующий путь `QHS1` и проверку активного запроса. Для одного обмена выбирать один подтверждённый путь.
-- [ ] **Если ни один источник не подтверждён**, зафиксировать в документации конкретный недостающий факт и результат воспроизведения. Оставить `response_unobserved` без статуса, не расширять таймаут и не подменять код. Задача остаётся открытой. На текущей сборке ожидается именно этот исход. Новую реализацию источника можно спроектировать только после установления доступного интерфейса.
-- [ ] При наличии источника добавить падающий `http3_passive_client_status_identity` в иерархию. Четыре одинаковых пути, четыре соединения с потоком 0, перестановка ответов, повтор события, поздний ответ после закрытия, новый срок жизни с тем же локальным номером. Проверять точный код у каждого trace ID, одного родителя, отсутствие повторов, отсутствие секретов. Оборванный ответ при аварии сохраняет родителя, `outcome=crash`, без кода.
-- [ ] Подключить доказанный путь в `LiveDecoder`, повторить `cargo test --manifest-path core/agent-runner/Cargo.toml --offline --test sensor_hierarchy http3` и добавить сценарий в `run_all_sensor_scenarios`. Коммит интеграции допустим после прохождения клиентского этапа ниже.
+- [ ] Verify the origin of the event on the client side. For each of the four fixed requests in 24 permutations, the same identifier must receive all four codes exactly six times. A direct status confirmation is required, independent of the expected value matrix. Reports without input events, ACK counters, and flow stop codes do not satisfy the condition.
+- [ ] If observable request and response fragments with a common connection label are available, use `Http3Decoder::open_connection()` once per connection lifetime and `process_stream_chunk(connection, stream_id, offset, &line, out, next_id)` for both directions. Account for task switching and prohibit fragment transfer after closure. If only a completed status event with original W3C context and full StreamId is available, use the existing `QHS1` path and active request check. For a single exchange, select one confirmed path.
+- [ ] **If no source is confirmed**, document exactly what information is missing and what happened when reproducing the issue. Leave `response_unobserved` without a status. Keep the timeout unchanged and never substitute a status code. The task remains open. This is the expected outcome for the current build. Design a new source implementation only after identifying an available interface.
+- [ ] If a source is present, add a falling `http3_passive_client_status_identity` in the hierarchy. Four identical paths, four connections with flow 0, reordered responses, repeated events, late response after closure, new lifetime with the same local number. Verify the exact code for each trace ID, one parent, no duplicates, no secrets. A broken response during failure retains the parent, `outcome=crash`, without code.
+- [ ] Connect the proven path in `LiveDecoder`, rerun `cargo test --manifest-path core/agent-runner/Cargo.toml --offline --test sensor_hierarchy http3` and add the scenario to `run_all_sensor_scenarios`. The integration commit is acceptable only after passing the client phase below.
 
-### 4. Приёмка на неизменённых процессах
+### 4. Acceptance on unchanged processes
 
-**Файлы** — `scripts/test-pair.sh`, `scripts/e2e/check_pair.py`, `docs/http3-zero-code.md`. Результат — раздельная таблица покрытия клиента и сервера с хешами приложения и сборки агента.
+**Files** — `scripts/test-pair.sh`, `scripts/e2e/check_pair.py`, `docs/http3-zero-code.md`. Result — a separate table of client and server coverage with application and agent build hashes.
 
-- [ ] Перед каждым коммитом выполнить `sh scripts/test-fast.sh`. Для изменений декодера, корреляции или экспорта также `sh scripts/test-jaeger-hierarchy.sh`. Ожидать `FAST_REGRESSION_SUITE_OK`, `JAEGER_V2_VERIFY_PASSED` и 0 сирот.
-- [ ] Проверить сохранённый ELF и актуальный пакет агента. Для повторения базового замера указать `RUST_AGENT_TEST_BUNDLE="$PWD/target/quinn-plan.03q5pH/bundle"`. Для приёмки указать каталог с новой сборкой агента. По умолчанию ниже используется каталог релиза, его содержимое нужно сверить с проверяемой ревизией. При отсутствии файла не разрешать тестовой обвязке собирать новый `secure`.
+- [ ] Before each commit run `sh scripts/test-fast.sh`. For changes to the decoder, correlation, or export also run `sh scripts/test-jaeger-hierarchy.sh`. Wait for `FAST_REGRESSION_SUITE_OK`, `JAEGER_V2_VERIFY_PASSED`, and 0 orphans.
+- [ ] Verify the saved ELF and the current agent bundle. To reproduce the baseline measurement specify `RUST_AGENT_TEST_BUNDLE="$PWD/target/quinn-plan.03q5pH/bundle"`. For acceptance specify the directory containing the new agent build. By default the release directory is used, its contents must match the checked revision. If the file is missing, do not allow the test harness to build a new `secure`.
 
 ```sh
 set -eu
@@ -100,6 +100,6 @@ echo "9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44  $PAIR_SE
 PAIR_JAEGER=0 PAIR_H3_PASSIVE_STATS=1 sh scripts/test-pair.sh
 ```
 
-- [ ] Клиентский этап — 96/96 в перестановках и 120/120 при разных размерах, 0 неверных и повторных CLIENT, 216 правильных связей. Строгий запуск останется красным, пока SERVER не подтверждён. При неуспехе читать `passive.json` в каталоге Results.
-- [ ] Полная приёмка — те же 216/216 на SERVER, 0 ошибок в 54 испытаниях. Затем в том же окружении `PAIR_JAEGER=1 sh scripts/test-pair.sh` для A → B и B → A. Ожидаются 8 трейсов AES-GCM и 16 спанов, фактические коды 200, 304, 404, 503, правильные родители и длительности, нулевые потери. Проверить хеши обеих копий ELF после запусков.
-- [ ] Записать результаты и ограничения в документацию. Зелёная матрица Jaeger на синтетических данных и успешный обмен без статусов не закрывают эту задачу.
+- [ ] Client stage — 96/96 in permutations and 120/120 at different sizes, 0 incorrect or duplicate CLIENTs, 216 correct connections. The strict launch will remain red until SERVER is confirmed. On failure, read `passive.json` in the Results directory.
+- [ ] Full acceptance — the same 216/216 on SERVER, 0 errors in 54 tests. Then, in the same environment run `PAIR_JAEGER=1 sh scripts/test-pair.sh` for A → B and B → A. Expect 8 AES-GCM traces and 16 spans, actual codes 200, 304, 404, 503, correct parents and durations, zero drops. Verify hashes of both ELF copies after execution.
+- [ ] Document results and limitations. The green Jaeger matrix on synthetic data and successful exchange without status codes does not close this issue.

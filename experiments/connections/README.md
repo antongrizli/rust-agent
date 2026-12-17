@@ -1,56 +1,56 @@
-# Соединения в готовом приложении
+# Connections in a prebuilt application
 
-Запуск из корня проекта через `sh experiments/run.sh`. В проверке connections.py внутри процесса A работает только librust_agent.so. Python запускает тестовый клиент и зависимость B, сверяет HTTP-ответы, число обращений к B и SHA-256 A. В этом опыте нет HTTP-прокси. Внешняя сеть контейнера отключена.
+Launch from project root via `sh experiments/run.sh`. Inside process A, connections.py works only with librust_agent.so. Python launches a test client and dependency B, verifies HTTP responses, number of calls to B, and SHA-256 of A. No HTTP proxy is used in this experiment. External container network is disabled.
 
-Linux amd64, glibc. Библиотека регистрирует успешные accept4 и попытки connect, включая неблокирующие. Вывод в stderr синхронный и рассчитан на малый тест. Счётчики относятся ко всему процессу и могут включать другие протоколы.
+Linux amd64, glibc. The library records successful accept4 and connect attempts, including non-blocking ones. Output to stderr is synchronous and intended for small-scale testing. Counters apply to the entire process and may include other protocols.
 
-## HTTP span на локальном стенде
+## HTTP span on local test setup
 
-Тест включает режим `RUST_AGENT_FIXTURE_HTTP=1`. Для IPv4-соседа 127.0.0.1 агент распознаёт начало запроса и первые 13 байт ответа HTTP/1.1 с конечным статусом 200–599. На каждую завершённую операцию в stderr появляется отдельная строка JSON. Тест печатает пример записи с кодом 429.
+Test includes the mode `RUST_AGENT_FIXTURE_HTTP=1`. For IPv4 neighbor 127.0.0.1, the agent detects the start of the request and the first 13 bytes of the HTTP/1.1 response with a final status code 200–599. A separate JSON line is printed to stderr for each completed operation. The test prints an example entry with status code 429.
 
-| Поле | Источник и границы |
+| Field | Source and boundaries |
 |---|---|
-| `http.request.method`, `name` | GET, POST, PUT, DELETE, HEAD, OPTIONS или PATCH. Для неизвестного метода пропускаем атрибут, имя операции — HTTP |
-| `url.path` | Разрешены /orders/, /stock/, /price/ с числовым ID в пределах u64 и /missing. Другие пути и незавершённые значения пропускаются. Query, заголовки и тело в запись не попадают |
-| `server.address`, `server.port` | Для SERVER локальный адрес принимающего сокета A, для CLIENT адрес назначения B. В стенде они совпадают с адресами HTTP-сервисов. Виртуальные хосты и прокси требуют другого источника |
+| `http.request.method`, `name` | GET, POST, PUT, DELETE, HEAD, OPTIONS or PATCH. For an unknown method, skip the attribute; operation name — HTTP |
+| `url.path` | Allowed: /orders/, /stock/, /price/ with numeric ID in range of u64 and /missing. Other paths and incomplete values are skipped. Query, headers, and body do not appear in the record |
+| `server.address`, `server.port` | For SERVER, local socket address of the receiving endpoint A; for CLIENT, destination address B. In the test setup, they match the HTTP service addresses. Virtual hosts and proxies require a different source |
 
-Время начала `start_unix_ns` соответствует первой успешной передаче части запроса на сокете (чтение на сервере, запись на клиенте). Монотонная длительность `duration_ns` заканчивается при распознавании кода и следующего пробела. Подключение клиента до первой записи, оставшиеся заголовки и тело ответа выходят за границы измерения.
+The start time `start_unix_ns` corresponds to the first successful transmission of a request portion over the socket (read on the server, write on the client). The monotonically increasing duration `duration_ns` ends upon detection of the code and the following space. Client connection before the first write, remaining headers, and the response body exceed the measurement boundaries.
 
-При первом фрагменте операции [общий модуль контекста](../trace-context/src/lib.rs) выдаёт случайный `span_id`. Когда доступны все заголовки запроса, SERVER наследует проверенный внешний контекст и сохраняет локальный ID. Для CLIENT 4xx и обеих ролей 5xx записываются ERROR и строковый `error.type`. Для остальных ответов статус UNSET. Имя сервиса фиксировано для стенда. При недоступности случайных ID запись пропускается.
+In the first operation fragment, the [general context module](../trace-context/src/lib.rs) generates a random `span_id`. When all request headers are available, the SERVER inherits the verified external context and stores the local ID. For the CLIENT, 4xx errors and both 5xx error types are recorded as ERROR with a string `error.type`. For all other responses, the status is UNSET. The service name is fixed for the test setup. If random IDs are unavailable, the record is skipped.
 
-## Входящий W3C Trace Context
+## Incoming W3C Trace Context
 
-Для SERVER на разрешённых путях обработчик проверяет один `traceparent` версии 00 в первых 4096 байтах запроса, включая строку запроса и завершающую заголовки пустую строку. Состояние хранит числовые ID и флаги. При корректном значении SERVER наследует trace ID и бит sampled. Входящий parent-id попадает в parent_span_id. Даже при sampled=0 локальная запись создаётся. При отсутствии контекста, дубликате, ошибке, неподдерживаемой версии или превышении лимита начинается новый корень с trace_flags=1. Поддержка tracestate и будущих версий в этот опыт не входит.
+For SERVER on allowed paths, the handler checks one `traceparent` version 00 within the first 4096 bytes of the request, including the request line and the trailing headers empty line. The state stores numeric IDs and flags. Upon correct value, SERVER inherits trace ID and the sampled bit. The incoming parent-id is placed into parent_span_id. Even when sampled=0, a local record is created. In the absence of context, duplicate, error, unsupported version, or limit exceeded, a new root is started with trace_flags=1. Support for tracestate and future versions is not included in this experiment.
 
-Тест проверяет сброс контекста на одном keep-alive соединении, два параллельных запроса с одинаковыми путём и trace ID, а также запросы с разными путями и trace ID. В первом случае сравнивается набор двух родителей, во втором проверяется точное соответствие каждого родителя пути. На трёх сборках получены 84 SERVER, из них 45 с удалённым родителем, и 156 CLIENT. Повреждённые ID, повторные заголовки, дробление строки и ложный traceparent в теле проверены отдельно. Маркер PRIVATE из query, заголовка и тела отсутствует в выводе.
+The test checks context reset on a single keep-alive connection, two parallel requests with the same path and trace ID, as well as requests with different paths and trace IDs. In the first case, a set of two parent spans is compared, while in the second case, exact path-level parent matching is verified. On three builds, 84 SERVERs were observed, of which 45 had a removed parent, and 156 CLIENTs. Separate checks were performed for corrupted IDs, duplicate headers, string splitting, and false traceparent in the body. The PRIVATE marker from query, header, and body is absent in the output.
 
-## Как проверить связь SERVER → CLIENT
+## How to verify the SERVER → CLIENT link
 
-Сервис A отвечает парой статусов, полученных от stock и price. Для двух параллельных GET /orders/0 внешний клиент задаёт одинаковый trace ID и разные parent ID. Сервис B ждёт все четыре запроса и отвечает разными статусами в пределах каждой ветви. Внешний клиент узнаёт из ответа A, какие два вызова относятся к конкретному входу. Только тест видит эту пару. Порядок прихода запросов на B может меняться.
+Service A responds with a pair of statuses obtained from stock and price. For two parallel GET /orders/0 requests, the external client sets the same trace ID and different parent IDs. Service B waits for all four requests and responds with different statuses within each branch. The external client learns from response A which two calls correspond to a specific input. Only the test sees this pair. The order of request arrival at B may vary.
 
-Проверка восстанавливает ожидаемый SERVER span ID по входящему parent ID и сопоставляет его с parent_span_id каждого CLIENT. Статусы служат метками только в проверке. В отдельном обычном сценарии все пары ответов одинаковы. Перестановка двух ветвей между родителями сохраняет наблюдаемые методы, пути и статусы. При полном перекрытии интервалов время тоже допускает обе перестановки. Даже для двух родителей есть четыре варианта распределения двух stock и двух price, если каждый обработчик вызвал обе зависимости по одному разу.
+Trace recovery restores the expected SERVER span ID from the incoming parent ID and matches it against the parent_span_id of each CLIENT. Statuses serve as labels only in the verification scenario. In a regular scenario, all response pairs are identical. Swapping two branches between parents preserves observed methods, paths, and statuses. Time also allows both swaps under complete interval overlap. Even for two parents, there are four possible distributions of two stock and two price values, if each handler invoked both dependencies once.
 
-Для release, stripped и prefer-dynamic в проверке с метками по четыре CLIENT без связи и ноль ошибочных назначений. Во всех 156 вызовах A → B на основном стенде отсутствует traceparent. CLIENT остаётся отдельной трассой. Вывод ограничен доступными агенту сетевыми событиями. [Явный контроль](../context-lab/README.md) проверяет, что при наличии контекста обработчика можно получить достоверное дерево.
+For release, stripped and prefer-dynamic builds, with four CLIENT labels, no linkage and zero erroneous assignments. Across all 156 A → B calls on the main test setup, traceparent is absent. CLIENT remains in a separate trace. The output is limited by the network events available to the agent. [Explicit control](../context-lab/README.md) verifies that with context in the handler, a reliable trace tree can be obtained.
 
-Для автономной реализации остаются два независимых требования. Нужен проверяемый перенос контекста из выполняемой future обработчика к конкретной операции клиента, включая передачу работы другой задаче. Для продолжения трассы на B дополнительно нужен доступ к запросу до формирования исходящих заголовков. Текущий наблюдатель видит успешную запись на сокет уже после отправки.
+For autonomous implementation, two independent requirements remain. A verifiable context transfer is needed from the executing future handler to a specific client operation, including offloading work to another task. For continuing the trace on B, additional access to the request prior to outgoing header formation is required. The current observer sees a successful socket write only after transmission has occurred.
 
-Ограничения эксперимента — дескрипторы 0–1023, Linux SO_COOKIE, последовательные обмены без pipelining, одна финальная строка статуса на обмен. Смена направления передачи служит сигналом начала следующего обмена. При промежуточных ответах, одновременной отправке и чтении, TLS и HTTP/2 такая модель непригодна. При конкуренции за слот агент может пропустить событие. Отдельная связь SERVER → CLIENT остаётся открытой.
+Experiment limitations — descriptors 0–1023, Linux SO_COOKIE, sequential exchanges without pipelining, one final status line per exchange. Switching direction of transmission serves as a signal to start the next exchange. The model is inapplicable for TLS and HTTP/2 when intermediate responses, simultaneous send and read operations occur. Under contention for a slot, an agent may miss an event. A separate connection SERVER → CLIENT remains open.
 
-## Счётчики соединений
+## Connection counters
 
-| Входящие GET | Режим клиента | accept4 | connect | GET на B |
+| Incoming GET | Client mode | accept4 | connect | GET on B |
 |---|---|---|---|---|
-| 0 | простой | 0 | 0 | 0 |
+| 0 | simple | 0 | 0 | 0 |
 | 1 | keep-alive | 1 | 2 | 2 |
 | 5 | keep-alive | 1 | 2 | 10 |
-| 5 | новое соединение на запрос | 5 | 2 | 10 |
+| 5 | new connection per request | 5 | 2 | 10 |
 
-Одинаковый результат для release, stripped и prefer-dynamic. Точное число соединений с B зависит от работы пула, поэтому тест для серии запросов проверяет сам факт повторного использования. Обычный release использует BIND_NOW, список динамических импортов сам по себе не измеряет вызовы.
+Same result for release, stripped, and prefer-dynamic. Exact number of connections to B depends on the pool behavior, so the test for a series of requests verifies the fact of connection reuse. Regular release uses BIND_NOW, and the list of dynamic imports alone does not measure function calls.
 
-По последовательности открытий соединений нельзя восстановить границы HTTP-запросов. Для W3C ещё нужны наблюдение каждого HTTP-сообщения и привязка клиентской операции к серверной future. Этап 0.3 открыт.
+Connection opening sequence does not allow reconstruction of HTTP request boundaries. For W3C, per-HTTP-message observation and client-to-server future binding are still needed. Phase 0.3 is open.
 
-## Закрытие до получения статуса
+## Closure before receiving status
 
-[Тест отключений](../observer/disconnect.py) проверяет по девять уникальных span на каждой из трёх сборок. Если зависимость обрывает строку статуса, CLIENT завершается с `outcome=failure`, `error.type=unexpected_eof` и `status=ERROR`. EOF на сервере допускает отправку ответа в обратном направлении.
+[Test of disconnections](../observer/disconnect.py) checks for nine unique spans on each of three builds. If the dependency interrupts the status line, CLIENT terminates with `outcome=failure`, `error.type=unexpected_eof`, and `status=ERROR`. EOF on the server allows sending a response in the reverse direction.
 
-Успешный close при активном запросе без распознанного статуса даёт `outcome=dropped` без HTTP-кода. При отключении внешнего клиента во время ожидания двух зависимостей тест наблюдает три таких записи. Причина закрытия неизвестна. Следующий запрос завершается с тремя ответами 200 без переноса предыдущего контекста.
+A successful close during an active request without recognized status yields `outcome=dropped` without an HTTP code. Upon client disconnection during waiting for two dependencies, the test observes three such entries. The reason for the close is unknown. The next request terminates with three 200 responses without carrying over the previous context.

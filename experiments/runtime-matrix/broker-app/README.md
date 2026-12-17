@@ -43,7 +43,7 @@ BROKER_AUTO=1 KAFKA_BACKEND=redpanda OFFLINE=1 sh experiments/runtime-matrix/bro
 To enable the experimental transport in a target process, set
 `RUST_AGENT_BROKER_W3C=1` and use `rust-agent-run --inject-w3c` with
 the Tokio and broker sensors enabled. The glibc copy interposer
-`libcql_copy.so` is built by `sh sensors/tokio-corr/build.sh`.
+`libcql_copy.so` is built by `sh sensors/capture/tokio-corr/build.sh`.
 It matches allocation context to a copied buffer by destination address
 and digest for about five seconds. The table stores no payload bytes.
 A partially written frame retains its pending bytes until completion or

@@ -4,6 +4,7 @@ pub mod config;
 pub mod decoders;
 #[allow(dead_code)]
 pub mod memfd_inject;
+#[path = "../../../sensors/http/http3/quinn_probe/mod.rs"]
 pub mod quinn_probe;
 pub mod sampler;
 pub mod strategy;

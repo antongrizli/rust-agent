@@ -9,6 +9,7 @@ out=$(mktemp -d "$PWD/target/quinn-size.XXXXXX")
 echo "Results $out"
 docker run --rm --network none --cap-drop=ALL --platform "$platform" \
     -v "$PWD/experiments/pair:/tmp/experiments/pair:ro" -v "$PWD/core:/tmp/core:ro" \
+    -v "$PWD/sensors:/tmp/sensors:ro" \
     -v "$PWD/scripts/e2e:/checks:ro" -v "$out:/out" -v "$bundle:/agent:ro" \
     -v "$target_volume:/target" -v rust-agent-registry:/usr/local/cargo/registry \
     -w /tmp -e CARGO_TARGET_DIR=/target/async-corr -e PAIR_CERT_DIR=/tmp \

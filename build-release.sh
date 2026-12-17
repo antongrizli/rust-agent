@@ -5,11 +5,11 @@ cd "$(dirname "$0")"
 . ./docker-platform.sh
 
 echo "==> Building & testing rust-agent for linux/$arch (glibc + musl)..."
-sh sensors/tls-preload/build.sh
-sh sensors/tokio-corr/build.sh
-sh sensors/static-sensor/build.sh
+sh sensors/capture/tls-preload/build.sh
+sh sensors/capture/tokio-corr/build.sh
+sh sensors/capture/static-sensor/build.sh
 sh tools/sensor-probe/build.sh
-sh sensors/tower-events/build.sh
+sh sensors/http/tower-events/build.sh
 sh core/agent-runner/build.sh
 
 docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
@@ -35,18 +35,18 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     "$alpine_image" sh -ec '
     apk add --no-cache rust cargo gcc musl-dev linux-headers >/dev/null
     mkdir -p /target/musl-c /out/musl
-    gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /target/musl-c/test_rings
+    gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_rings.c -pthread -o /target/musl-c/test_rings
     /target/musl-c/test_rings
-    gcc -O2 -Wall -shared -fPIC sensors/tls-preload/src/tls_preload.c -ldl -o /out/musl/libtls_preload.so.new
+    gcc -O2 -Wall -shared -fPIC sensors/capture/tls-preload/src/tls_preload.c -ldl -o /out/musl/libtls_preload.so.new
     mv /out/musl/libtls_preload.so.new /out/musl/libtls_preload.so
-    gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /out/musl/libtokio_corr.so.new sensors/tokio-corr/src/tokio_corr.c -ldl -lpthread
+    gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /out/musl/libtokio_corr.so.new sensors/capture/tokio-corr/src/tokio_corr.c -ldl -lpthread
     mv /out/musl/libtokio_corr.so.new /out/musl/libtokio_corr.so
-    gcc -O2 -Wall -Wextra -Werror -rdynamic -o /target/musl-c/test-tokio-corr sensors/tokio-corr/src/test.c -ldl -lpthread
+    gcc -O2 -Wall -Wextra -Werror -rdynamic -o /target/musl-c/test-tokio-corr sensors/capture/tokio-corr/src/test.c -ldl -lpthread
     /target/musl-c/test-tokio-corr
     cargo build --release --locked --target "$ALPINE_TRIPLE" --manifest-path tools/sensor-probe/Cargo.toml --target-dir /target/sensor-probe
     cp "/target/sensor-probe/$ALPINE_TRIPLE/release/sensor-probe" /out/sensor-probe.new
     mv /out/sensor-probe.new /out/sensor-probe
-    cargo build --release --locked --target "$ALPINE_TRIPLE" --manifest-path sensors/tower-events/Cargo.toml --target-dir /target/tower-events
+    cargo build --release --locked --target "$ALPINE_TRIPLE" --manifest-path sensors/http/tower-events/Cargo.toml --target-dir /target/tower-events
     cp "/target/tower-events/$ALPINE_TRIPLE/release/tower-events" /out/tower-events.new
     mv /out/tower-events.new /out/tower-events
     cargo build --release --locked --target "$ALPINE_TRIPLE" --manifest-path core/agent-runner/Cargo.toml --target-dir /target/agent-runner

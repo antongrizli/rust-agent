@@ -4,10 +4,10 @@
 # 2. x86_64 (linux/amd64) ChaCha20-Poly1305 & AES-GCM on stripped silent LTO rustls
 set -eu
 cd "$(dirname "$0")/../.."
-sh sensors/tls-preload/build.sh >&2
+sh sensors/capture/tls-preload/build.sh >&2
 sh tools/sensor-probe/build.sh >&2
 sh core/agent-runner/build.sh >&2
-RUST_AGENT_ARCH=amd64 sh sensors/tls-preload/build.sh >&2
+RUST_AGENT_ARCH=amd64 sh sensors/capture/tls-preload/build.sh >&2
 
 # 1. ARM64 unprivileged ChaCha20-Poly1305 verification
 . ./docker-platform.sh

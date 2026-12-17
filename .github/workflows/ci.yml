@@ -16,9 +16,9 @@ jobs:
 
       - name: Run C unit tests (tokio-corr & tls_rings)
         run: |
-          gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -pthread -o /tmp/test_tokio_corr
+          gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/capture/tokio-corr/src/test.c -ldl -pthread -o /tmp/test_tokio_corr
           /tmp/test_tokio_corr
-          gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /tmp/test_rings
+          gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_rings.c -pthread -o /tmp/test_rings
           /tmp/test_rings
 
       - name: Run Rust unit & 18-sensor hierarchy tests (span-export & agent-runner)
@@ -34,8 +34,8 @@ jobs:
       - name: Build native sensors & agent-runner (x86_64)
         run: |
           mkdir -p target/linux-amd64
-          gcc -O2 -Wall -Wextra -Werror -shared -fPIC sensors/tokio-corr/src/tokio_corr.c -ldl -pthread -o target/linux-amd64/libtokio_corr.so
-          gcc -O2 -Wall -shared -fPIC sensors/tls-preload/src/tls_preload.c -ldl -o target/linux-amd64/libtls_preload.so
+          gcc -O2 -Wall -Wextra -Werror -shared -fPIC sensors/capture/tokio-corr/src/tokio_corr.c -ldl -pthread -o target/linux-amd64/libtokio_corr.so
+          gcc -O2 -Wall -shared -fPIC sensors/capture/tls-preload/src/tls_preload.c -ldl -o target/linux-amd64/libtls_preload.so
           cargo build --manifest-path core/agent-runner/Cargo.toml --release
           cp core/agent-runner/target/release/rust-agent-run target/linux-amd64/rust-agent-run
 
@@ -51,21 +51,21 @@ jobs:
             mkdir -p /tmp/agent/musl /tmp/work
 
             # 1. C unit tests, musl sensors & freestanding static-sensor.bin
-            gcc -O2 -Wall -Wextra -Werror sensors/tls-preload/src/test_rings.c -pthread -o /tmp/work/test_rings
+            gcc -O2 -Wall -Wextra -Werror sensors/capture/tls-preload/src/test_rings.c -pthread -o /tmp/work/test_rings
             /tmp/work/test_rings
-            gcc -O2 -Wall -shared -fPIC sensors/tls-preload/src/tls_preload.c -ldl -o /tmp/agent/musl/libtls_preload.so
-            gcc -O2 -Wall -Wextra -Werror -shared -fPIC sensors/tokio-corr/src/tokio_corr.c -ldl -lpthread -o /tmp/agent/musl/libtokio_corr.so
-            gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/tokio-corr/src/test.c -ldl -lpthread -o /tmp/work/test_tokio_corr
+            gcc -O2 -Wall -shared -fPIC sensors/capture/tls-preload/src/tls_preload.c -ldl -o /tmp/agent/musl/libtls_preload.so
+            gcc -O2 -Wall -Wextra -Werror -shared -fPIC sensors/capture/tokio-corr/src/tokio_corr.c -ldl -lpthread -o /tmp/agent/musl/libtokio_corr.so
+            gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/capture/tokio-corr/src/test.c -ldl -lpthread -o /tmp/work/test_tokio_corr
             /tmp/work/test_tokio_corr
             EXTRA=""
             case "$(uname -m)" in aarch64) EXTRA="-mno-outline-atomics" ;; esac
             gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib \
               -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden $EXTRA \
-              -c sensors/static-sensor/src/entry.S -o /tmp/work/entry.o
+              -c sensors/capture/static-sensor/src/entry.S -o /tmp/work/entry.o
             gcc -O2 -Wall -Wextra -Werror -fpie -fno-plt -ffreestanding -nostdlib \
               -fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden $EXTRA \
-              -c sensors/static-sensor/src/static_sensor.c -o /tmp/work/static_sensor.o
-            ld -T sensors/static-sensor/sensor.ld --no-dynamic-linker -static -Bsymbolic \
+              -c sensors/capture/static-sensor/src/static_sensor.c -o /tmp/work/static_sensor.o
+            ld -T sensors/capture/static-sensor/sensor.ld --no-dynamic-linker -static -Bsymbolic \
               /tmp/work/entry.o /tmp/work/static_sensor.o -o /tmp/work/static-sensor.elf
             ! readelf -r /tmp/work/static-sensor.elf | grep -q "R_"
             ! readelf -S /tmp/work/static-sensor.elf | grep -q " \.got"

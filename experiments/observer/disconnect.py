@@ -50,7 +50,7 @@ def exercise(binary, server):
            "RUST_AGENT_FIXTURE_HTTP": "1",
            "LD_PRELOAD": "/target/release/librust_agent.so"}
     if len(sys.argv) > 2:
-        env = {"DOWNSTREAM": env["DOWNSTREAM"], "RUST_AGENT_CONFIG": "/src/sensors/preload/agent.json",
+        env = {"DOWNSTREAM": env["DOWNSTREAM"], "RUST_AGENT_CONFIG": "/src/sensors/capture/preload/agent.json",
                "LD_PRELOAD": sys.argv[2]}
     with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:

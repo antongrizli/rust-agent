@@ -1,73 +1,46 @@
-# Hyper HTTP/1.1 и контекст Tokio
+# Hyper HTTP/1.1 and Tokio context
 
-Выполнить `sh experiments/context-lab/run.sh` из корня проекта с Docker. Стенд явно задаёт синтетические ID и заголовки внутри отдельного приложения. Проверка выполняется в контейнере с доступом только к loopback.
+Run `sh experiments/context-lab/run.sh` from the project root with Docker. The test setup explicitly assigns synthetic IDs and headers within a separate application. The check is performed inside the container with access restricted to loopback.
 
-Hyper обрабатывает два последовательных запроса на единственном принятом TCP-соединении. В каждом обработчике две ветви join! отправляют запросы через Reqwest. Принимающий Axum возвращает увиденный traceparent. В запуске Linux amd64 обе обработки и все четыре ветви выполнялись в задаче 4. Принимающая сторона подтвердила четыре разных parent-id. Конкретные номера задач могут меняться.
+Hyper processes two sequential requests over a single accepted TCP connection. In each handler, two branches join! send requests through Reqwest. The Axum accepting side returns the observed traceparent. In the Linux amd64 run, both handlers and all four branches executed within task 4. The receiving side confirmed four different parent-ids. Specific task numbers may vary.
 
-Обычный spawn не унаследовал значение task_local!, при явном переносе снимка получены значения 1 и 2. После каждого запроса область очищена. Для такой модели серверный контекст нужно ограничивать future конкретного запроса, клиентский ID хранить отдельно в каждой операции. Один ID задачи не различает ни последовательные запросы, ни параллельные ветви.
+A regular spawn does not inherit the task_local! value; when explicitly transferring the snapshot, values 1 and 2 are obtained. The scope is cleared after each request. For this model, the server context must be limited to the future of a specific request, and the client ID should be stored separately in each operation. A single task ID cannot distinguish between sequential requests or parallel branches.
 
-Открытый вопрос этапа 0.3 — доступ к этим границам в уже скомпилированном приложении. Стенд не подключает агент, не проверяет автоматическое извлечение W3C, HTTP/2 или TLS.
+Open question from stage 0.3 — access to these boundaries in an already compiled application. The test setup does not attach the agent and does not verify automatic extraction of W3C, HTTP/2, or TLS.
 
-## Контроль родительских связей
+## Parental relationship control
 
-Второй пример [parentage.rs](examples/parentage.rs) запускается той же командой. Он использует общий с агентом [контекст](../trace-context/src/lib.rs) и явно задаёт область Tokio на время обработки. Барьер удерживает 100 одновременных запросов к одному URL. У 50 запросов общий trace ID, у всех разные удалённые parent ID. Для каждого входа выполняются две операции, одна в текущей задаче, другая через spawn с явным снимком контекста.
+Run the second example, [parentage.rs](examples/parentage.rs), with the same command. It shares the agent's [context](../trace-context/src/lib.rs) and explicitly sets the Tokio scope during request processing. A barrier holds 100 concurrent requests to the same URL. Of those, 50 share a trace ID, and all have distinct remote parent IDs. Each incoming request triggers two operations, one in the current task and another via spawn with an explicit context snapshot.
 
-Перед отправкой Reqwest получает traceparent клиентской операции. B создаёт собственный SERVER и возвращает его ID. Внешний клиент проверяет обе полученные цепочки B.SERVER → A.CLIENT → A.SERVER → исходный parent ID, сохранение trace ID и sampled и отсутствие дублей. Проверено 500 контекстов span и 200 связей от обработчиков до B. Это контроль с явной передачей контекста внутри отдельного приложения. [Проверка на исходном бинарнике](../connections/README.md) запускается отдельно.
+Before sending the request, Reqwest receives a traceparent from the client operation. B creates its own SERVER and returns its ID. The external client verifies both chains: B.SERVER → A.CLIENT → A.SERVER → original parent ID, preserving trace ID, sampled flag, and ensuring no duplicates. 500 span contexts and 200 links from handlers to B were checked. This is a control test with explicit context propagation within a single application. [Verification on the original binary](../connections/README.md) runs separately.
 
-## Контекст при повторном использовании соединения
+## Context upon reuse of a connection
 
-[Третий пример](examples/lifecycle.rs) сравнивает ID задачи Tokio и доступность явно заданного контекста при вызове Reqwest, открытии соединения и первом poll_frame тела POST по HTTP/1.1. Два разных вызывающих задания использовали одно соединение. Коннектор сработал только для первого запроса и видел его контекст. Оба тела читала одна отдельная задача без этого контекста.
+[Third example](examples/lifecycle.rs) compares the Tokio task ID and availability of an explicitly provided context when calling Reqwest, establishing a connection, and the first poll_frame of the POST body over HTTP/1.1. Two different calling tasks used the same connection. The connector worked only for the first request and observed its context. Both body readers operated within a separate task without this context.
 
-Третий запрос прерывается после получения тела зависимостью. При четвёртом запросе коннектор увидел новый контекст, а задача чтения тела снова работала без него. Вывод ограничен проверенной конфигурацией и телом POST. Для GET без тела этот сигнал не проверен.
+The third request is canceled after the body dependency receives it. On the fourth request, the connector observed a new context, and the body reading task resumed working without it. The conclusion is limited to the tested configuration and the POST body. For GET without a body, this signal has not been verified.
 
-Для независимого агента нужно найти наблюдаемую связь между конкретной операцией и её отправкой до передачи работы задаче соединения. Контекст при открытии соединения нельзя распространять на все последующие запросы.
+For an independent agent, it is necessary to find an observable link between a specific operation and its initiation prior to handing off the work to the connection task. The context upon opening a connection cannot be propagated to all subsequent requests.
 
-## Передача GET без тела
+## GET request without body
 
-Полный запуск `sh experiments/run.sh` включает [dispatch.py](dispatch.py).
-После сборки трёх вариантов A и заполнения кеша Cargo можно повторить проверку
-командой `CHECK_DISPATCH=1 sh experiments/context-lab/run.sh` из корня проекта.
+Full execution of `sh experiments/run.sh` includes [dispatch.py](dispatch.py). After building three variants A and populating the Cargo cache, the check can be repeated using the command `CHECK_DISPATCH=1 sh experiments/context-lab/run.sh` from the project root.
 
-В проверенных версиях Reqwest 0.13.5 вызывает hyper.call(req), hyper-util 0.1.22
-передаёт запрос через pooled.try_send_request, а HTTP/1 в Hyper 1.13.1
-вызывает self.dispatch.try_send(req). В очереди Envelope содержит запрос
-и канал возврата результата. Receiver::poll_recv извлекает эту пару.
+In verified versions of Reqwest 0.13.5, hyper.call(req) is invoked, hyper-util 0.1.22 passes the request through pooled.try_send_request, and HTTP/1 in Hyper 1.13.1 calls self.dispatch.try_send(req). The envelope queue contains the request and a return result channel. Receiver::poll_recv extracts this pair.
 
-Для [двух одинаковых последовательных GET](examples/dispatch.rs) тест добавляет
-в Envelope ID задачи отправителя только во временной копии Hyper. Сборка
-работает офлайн с копией Cargo.lock. Кеш исходников и три бинарника A доступны
-тесту для чтения и не патчатся. В одном прогоне отправители 4 и 8 совпали
-с вызывающими задачами, получателем обоих запросов была задача 6.
-Проверка отношений между ID прошла в 30 из 30 повторных запусков.
-ID задачи не уникален для операции, например при нескольких запросах из одной задачи.
+For [two identical consecutive GET](examples/dispatch.rs) requests, the test adds the sender task's Envelope ID only to the Hyper's temporary copy. The build runs offline using a copy of Cargo.lock. Source caches and three binary A outputs are available for reading by the test and are not modified. In one run, senders 4 and 8 matched the calling tasks, and both requests were delivered to task 6. The relationship checks passed in 30 out of 30 repeated runs. The task ID is not unique per operation, for example, when multiple requests originate from the same task.
 
-В обычной, stripped и prefer-dynamic сборках A вывод nm -DC не содержит
-символов hyper::, hyper_util:: или reqwest::. Прямой перехват указанных
-функций через динамический загрузчик здесь недоступен. Добавленный ID
-существует только в контрольной сборке. Агент по-прежнему не связывает
-SERVER с CLIENT автоматически.
+In regular, stripped, and prefer-dynamic builds, the nm -DC output does not contain hyper::, hyper_util::, or reqwest:: symbols. Direct interception of the specified functions via dynamic loader is not available here. The added ID exists only in the debug build. The agent still does not automatically bind SERVER to CLIENT.
 
-## Пробуждение получателя очереди
+## Queue receiver awakening
 
-[WakeProbe](wake_probe.rs) во временной копии Hyper оборачивает Waker,
-переданный в poll_recv очереди MPSC. При пробуждении он записывает ID
-текущей задачи и задачи получателя, затем вызывает исходный Waker.
-Проверка ищет совпадение обоих ID с передачей Envelope. События без
-текущей задачи (outside) не участвуют в сопоставлении.
+[WakeProbe](wake_probe.rs) in the Hyper time copy wraps the Waker passed to the poll_recv queue of the MPSC. Upon awakening, it records the ID of the current task and the receiver task, then invokes the original Waker. The matching checks look for a coincidence of both IDs with the transmitted Envelope. Events outside of the current task (outside) do not participate in the matching.
 
-| Tokio | Прогонов | Совпадение для первого GET | Для второго GET |
+| Tokio | Test runs | Match for first GET | For second GET |
 |---|---:|---:|---:|
 | current_thread | 30 | 0 | 30 |
-| два рабочих потока | 30 | 0 | 30 |
+| two worker threads | 30 | 0 | 30 |
 
-В Hyper 1.13.1 функция channel заранее вызывает taker.want(). Первая
-отправка возможна до того, как poll_recv зарегистрирует Waker. Для двух
-потоков результат зависит от планирования, поэтому тест выводит статистику
-без требования фиксированного числа пробуждений. Обёртка тоже может влиять
-на планирование. Каждый GET в этом тесте запускается в своей задаче.
+In Hyper 1.13.1, the channel function pre- invokes taker.want(). The first send may occur before poll_recv registers a Waker. For two threads, the result depends on scheduling, so the test outputs statistics without requiring a fixed number of wakeups. The wrapper may also influence scheduling. Each GET in this test is launched in its own task.
 
-В трёх исходных сборках nm -DC не показал символов tokio::. Импорты
-eventfd и epoll_wait присутствуют, но по ним нельзя прочитать пару ID
-из контрольного эксперимента. Даже внутри контрольной сборки совпадение
-задач не идентифицирует отдельную операцию в общем случае. Агент не
-использует пробуждения для назначения родительского span.
+In three initial builds with nm -DC, tokio:: symbols are not visible. Imports for eventfd and epoll_wait are present, but no pair of IDs can be read from the control experiment. Even within the control build, task matching fails to identify a specific operation in general cases. The agent does not use wakeups for assigning parent spans.

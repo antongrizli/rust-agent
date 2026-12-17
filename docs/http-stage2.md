@@ -1,73 +1,42 @@
-# Этап 2. Независимые HTTP span через LD_PRELOAD
+# Stage 2. Independent HTTP spans via LD_PRELOAD
 
-13 декабря 2026 года. Воспроизведение из корня проекта через `sh sensors/preload/run.sh`.
-Параметры загрузки и ограничения описаны в [README](../sensors/preload/README.md).
-Docker linux/amd64 на ARM64, rustc 1.100.1, glibc, профиль release агента.
-SHA-256 проверенной библиотеки 2af463836909c6f4a7aae9a6240edd81c35141384ac94583ee19901543b6c2d5.
-Axum 0.8.9, Reqwest 0.13.5. Внешняя сеть отключена при тестах стенда.
+December 13, 2026. Reproduction from the project root via `sh sensors/capture/preload/run.sh`. Loading parameters and constraints are described in [README](../sensors/capture/preload/README.md). Docker linux/amd64 on ARM64, rustc 1.100.1, glibc, release agent profile. SHA-256 checksum of the verified library: 2af463836909c6f4a7aae9a6240edd81c35141384ac94583ee19901543b6c2d5. Axum 0.8.9, Reqwest 0.13.5. External network is disabled during test stand execution.
 
-## Сравнение с эталоном
+## Comparison with reference.
 
-В эталоне Этапа 1 есть явно переданный контекст и записи A и B. Здесь
-использован неизменённый service-a из экспериментов. Пути зависимостей включают
-ID заказа для независимого подсчёта обращений. B отвечает 200 на stock и 503
-на price и проверяет наличие traceparent. Клиент проверяет ответ A (200,
-тело 200,503). В сценарии 100 все запросы запускаются одновременно, первые
-два имеют общий trace ID и разные parent ID. В каждом режиме проверены
-контрольный запуск и запуск с заданным LD_PRELOAD. Загрузка проверяется отдельно
-по /proc/PID/maps. У контроля всегда 0 записей.
+The Stage 1 reference uses explicit context propagation and records from A and B. This test uses the unchanged service-a from the experiments. Dependency paths include the order ID so calls can be counted independently. B returns 200 for stock and 503 for price and checks for traceparent. The client checks A's response (status 200, body 200,503). In scenario 100, all requests start simultaneously. The first two share a trace ID and have distinct parent IDs. Each mode includes a control and a run with LD_PRELOAD set. The test verifies loading separately via /proc/PID/maps. The control always yields 0 records.
 
-| Вариант A | Загружен | SERVER + CLIENT в A, 1 вход | SERVER + CLIENT в A, 100 входов | Входной родитель, 100 | traceparent у B, 100 |
+| Variant A | Loaded | SERVER + CLIENT in A, 1 input | SERVER + CLIENT in A, 100 inputs | Parent input, 100 | traceparent from B, 100 |
 |---|---|---:|---:|---:|---:|
-| Эталон Этапа 1 | явный контекст | 1 + 2 | 100 + 200 | 100 | 200 |
-| debug с DWARF | да | 1 + 2 | 100 + 200 | 100 | 0 |
-| release | да | 1 + 2 | 100 + 200 | 100 | 0 |
-| release prefer-dynamic | да | 1 + 2 | 100 + 200 | 100 | 0 |
-| release fat LTO, 1 codegen unit | да | 1 + 2 | 100 + 200 | 100 | 0 |
-| release strip | да | 1 + 2 | 100 + 200 | 100 | 0 |
-| static PIE | нет | 0 | 0 | — | 0 |
+| Benchmark Stage 1 | explicit context | 1 + 2 | 100 + 200 | 100 | 200 |
+| debug with DWARF | yes | 1 + 2 | 100 + 200 | 100 | 0 |
+| release | yes | 1 + 2 | 100 + 200 | 100 | 0 |
+| release prefer-dynamic | yes | 1 + 2 | 100 + 200 | 100 | 0 |
+| release fat LTO, 1 codegen unit | yes | 1 + 2 | 100 + 200 | 100 | 0 |
+| release strip | yes | 1 + 2 | 100 + 200 | 100 | 0 |
+| static PIE | no | 0 | 0 | — |  0 |
 
-По каждой динамической сборке все ожидаемые пути и статусы совпали, span ID
-уникальны, контрольный маркер SECRET из query, Cookie, Authorization и Set-Cookie
-не появился в JSON. Входящий traceparent читается через context::extract.
-У CLIENT нет родителя. На уровне libc не наблюдается связь с future и нет
-надёжной точки для исходящей инъекции родительского контекста. Буферы приложения
-не меняются. Маршрут Axum неизвестен. Дополнительные 200 SERVER span B эталона
-не собираются, B здесь внешний наблюдатель.
+For each dynamic build, all expected paths and statuses matched, span IDs are unique, the control marker SECRET did not appear in JSON from query, Cookie, Authorization, or Set-Cookie. The incoming traceparent is read via context::extract. The CLIENT has no parent. No linkage to future is observed at the libc level, and there is no reliable point for outgoing injection of the parent context. Application buffers do not change. The Axum route is unknown. An additional 200 SERVER span B benchmarks are not collected; B here is an external observer.
 
-Дополнительно прошли 27 тестов Rust, 9 записей при обрывах и восстановлении,
-проверка с 1100 заранее открытыми файлами и 1100 ответов при остановленном
-чтении stderr. В последнем случае ожидаемо зафиксирована потеря записей.
-TLS и HTTP/2 проверены только отрицательными тестами на префиксах протоколов.
-Полноценные прогоны HTTPS и HTTP/2 остаются открытыми.
+Additionally conducted 27 Rust tests, 9 record checks during restart and recovery, file opening checks with 1100 pre-opened files, and 1100 responses during stderr reading while stopped. In the latter case, expected loss of records was observed. TLS and HTTP/2 were tested only through negative tests on protocol prefixes. Full runs of HTTPS and HTTP/2 remain open.
 
-## Накладные расходы
+## Overhead costs
 
-Шесть пар запусков ordinary, порядок чередуется, каждый раз новый процесс A
-с двумя рабочими потоками Tokio, 20 запросов прогрева, 3000 измеряемых по
-10 параллельно. Каждый вход открывает TCP-соединение, A переиспользует пул
-Reqwest. Клиент замеряет от подключения до чтения семи байт ответа.
-Для каждого запуска взяты порядковые статистики ceil(p × N), далее медиана
-шести запусков. CPU — сумма user и system процесса A из /proc/PID/stat
-за измеряемую часть с ожиданием экспорта, шаг 10 мс. Память — VmHWM
-за всю жизнь процесса на момент замера. Внешний клиент и B работают в одном
-цикле asyncio с чтением stderr. Их CPU в таблицу не входит, нагрузка на
-этот цикл влияет на задержки. Эмуляция и loopback ограничивают переносимость.
+Six pairs of runs with ordinary order alternating, each run involving a new process A with two Tokio worker threads, 20 warming-up requests, 3000 measured requests executed in parallel across 10 pairs. Each input opens a TCP connection; process A reuses a Reqwest pool. The client measures the time from connection establishment to reading seven bytes of response. For each run, order statistics ceil(p × N) are taken, then the median of six runs is computed. CPU is the sum of user and system time for process A from /proc/PID/stat during the measured period with a 10 ms step, including wait time for export. Memory is VmHWM for the entire lifetime of the process at the time of measurement. The external client and B operate in the same asyncio cycle with stderr reading. Their CPU is not included in the table; the load from this cycle affects latency. Emulation and loopback limit portability.
 
-| Метрика | Контроль | Агент | Разница |
+| Metric | Control | Agent | Difference |
 |---|---:|---:|---:|
-| p50, мс | 0,952 | 1,101 | +15,6% |
-| p95, мс | 1,345 | 1,479 | +10,0% |
-| p99, мс | 1,716 | 1,846 | +7,6% |
-| CPU, мс на 3000 | 350 | 545 | +55,7% |
-| Пик RSS, КиБ | 11090 | 12938 | +1848 КиБ |
+| p50, ms | 0.952 | 1.101 | +15.6% |
+| p95, ms | 1.345 | 1.479 | +10.0% |
+| p99, ms | 1.716 | 1.846 | +7.6% |
+| CPU, ms per 3000 | 350 | 545 | +55.7% |
+| Peak RSS, KiB | 11090 | 12938 | +1848 KiB |
 
-До внедрения повторить на физическом amd64 с реальными маршрутами и
-профилировать CPU. Эти результаты не подтверждают готовность к production.
+Before integration, repeat on physical amd64 with real routes and profile CPU. These results do not confirm readiness for production.
 
-## Исходные данные
+## Source data
 
-После trial указаны номер пары, наличие агента, p50/p95/p99 в мс, CPU в мс и RSS в КиБ.
+After trial, pair numbers, agent presence, p50/p95/p99 in ms, CPU in ms, and RSS in KiB are specified.
 
 ```text
 8c986f2cf6dfd5c5af4e296b8351265dd72258330166d8cfdcb2adc78f275888  /target/ordinary

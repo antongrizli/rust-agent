@@ -1,35 +1,33 @@
 # rust-agent
 
-Zero-code непривилегированный агент для сбора трассировок Rust-приложений без изменений в исходном коде и без eBPF (работает на glibc Linux, Alpine/musl и `FROM scratch` / `distroless`). Для автономного запуска начните с
-[agent-runner](core/agent-runner/README.md). Конфигурация задаётся через JSON-файл (`--config` / `RUST_AGENT_CONFIG` / `./rust-agent.json`) и переменные среды (`OTEL_*`, `RUST_AGENT_*`); активная W3C-инъекция включена по умолчанию.
+rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
 
-**HTTP/3 с AES-128-GCM на Linux ARM64 поддерживается частично.** При пассивном наблюдении через `LD_PRELOAD` агент может связать запросы CLIENT и SERVER по `traceparent`, но пропустить короткий ответ. В таком случае HTTP-статус и длительность неизвестны. [Ограничение и влияние на метрики](docs/http3-zero-code.md#ограничение-пассивного-режима).
+**HTTP/3 support with AES-128-GCM on Linux ARM64 is partial.** When monitoring traffic passively through `LD_PRELOAD`, the agent can correlate CLIENT and SERVER requests via `traceparent` yet miss a short response. In that case, the HTTP status and duration are unknown. See [passive monitoring limitations and their effect on metrics](docs/http3-zero-code.md#passive-monitoring-limitations).
 
-## Где искать код
+## Where to find the code
 
-| Каталог | Назначение |
+| Directory | Purpose |
 |---|---|
-| [src/core](src/core/) | Базовые примитивы трассировки — спаны, атрибуты, W3C-контекст (используются внутренними сенсорами, например `tower-events`) |
-| [core/agent-runner](core/agent-runner/) | Запуск процесса, автовыбор сенсоров (`LD_PRELOAD` / `static_memfd`), конфиг из файла и env, сэмплирование |
-| [core/agent-runner/src/decoders](core/agent-runner/src/decoders/) | Разбор HTTP/1, HTTP/2, HTTP/3 (QPACK/QUIC), gRPC (`tonic`), AWS/GCP/Azure SDK, GenAI/LLM (`OpenAI`/`Anthropic`/`Gemini`/`Ollama`), GraphQL, ClickHouse, ES/OpenSearch, Qdrant, PostgreSQL (`sqlx`/`diesel`), Redis, MySQL, MongoDB, Scylla/CQL, Memcached, WebSockets, SQLite, DNS (`getaddrinfo`), NATS, Kafka (`rdkafka` + `GZIP`/`Snappy`/`LZ4`), RabbitMQ/AMQP, `TKE1` и аномалий рантайма (`tokio.long_poll`, `lock.contention`, `tokio.blocking_fsync`, `memory.large_alloc`, `rust.panic`) |
-| [core/span-export](core/span-export/README.md) | Очередь и пакетная отправка спанов в OTLP, OneAgent и JSONL |
-| [sensors/preload](sensors/preload/README.md) | Rust-сенсор сокетов, HTTP и метаданных TLS (glibc) |
-| [sensors/tls-preload](sensors/tls-preload/README.md) | C-сенсор TLS, протоколов БД/брокеров и W3C-контекста (glibc + musl) |
-| [sensors/tokio-corr](sensors/tokio-corr/) | C-сенсор асинхронной корреляции Tokio/Actix/потоков и аномалий рантайма (glibc + musl) |
-| [sensors/static-sensor](sensors/static-sensor/) | Freestanding PIC-сенсор для статических ELF (`+crt-static`, `FROM scratch`) без `PT_INTERP` и без eBPF (`memfd_create` + `SECCOMP_RET_TRAP` + отложенный Tokio Vtable) |
-| [sensors/tower-events](sensors/tower-events/README.md) | Чтение событий Tower из журналов приложения |
-| [tools/sensor-probe](tools/sensor-probe/README.md) | Анализ ELF и окружения для выбора сенсоров |
-| [tools/scripts](tools/scripts/) | Извлечение сигнатур из ELF |
-| [tests](tests/) | Интеграционные тесты ядра |
-| [experiments](experiments/) | Экспериментальные сенсоры, стенды и проверки совместимости |
-| [deploy](deploy/README.md) | Конфигурация и запуск демонстрационного окружения |
+| [src/core](src/core/) | Basic tracing primitives — spans, attributes, W3C context (used by internal sensors, e.g. `tower-events`) |
+| [core/agent-runner](core/agent-runner/) | Process launch, automatic sensor selection (`LD_PRELOAD` / `static_memfd`), config from file and env, sampling |
+| [sensors](sensors/README.md) | Decoders for HTTP/1, HTTP/2, HTTP/3 (QPACK/QUIC), gRPC (`tonic`), AWS/GCP/Azure SDK, GenAI/LLM (`OpenAI`/`Anthropic`/`Gemini`/`Ollama`), GraphQL, ClickHouse, ES/OpenSearch, Qdrant, PostgreSQL (`sqlx`/`diesel`), Redis, MySQL, MongoDB, Scylla/CQL, Memcached, WebSockets, SQLite, DNS (`getaddrinfo`), NATS, Kafka (`rdkafka` + `GZIP`/`Snappy`/`LZ4`), RabbitMQ/AMQP, `TKE1` and runtime anomalies (`tokio.long_poll`, `lock.contention`, `tokio.blocking_fsync`, `memory.large_alloc`, `rust.panic`) |
+| [core/span-export](core/span-export/README.md) | Span queueing and batched export to OTLP, OneAgent, and JSONL |
+| [sensors/capture/preload](sensors/capture/preload/README.md) | Rust sensor for sockets, HTTP, and TLS metadata (glibc) |
+| [sensors/capture/tls-preload](sensors/capture/tls-preload/README.md) | C sensor for TLS, database/broker protocols, and W3C context (glibc + musl) |
+| [sensors/capture/tokio-corr](sensors/capture/tokio-corr/) | C sensor for asynchronous correlation with Tokio/Actix/threads and runtime anomaly detection (glibc + musl) |
+| [sensors/capture/static-sensor](sensors/capture/static-sensor/) | Standalone PIC sensor for static ELF (`+crt-static`, `FROM scratch`) without `PT_INTERP` and without eBPF (`memfd_create` + `SECCOMP_RET_TRAP` + deferred Tokio vtable) |
+| [sensors/http/tower-events](sensors/http/tower-events/README.md) | Reading Tower events from application logs |
+| [tools/sensor-probe](tools/sensor-probe/README.md) | Analyzes ELF and environment to select sensors |
+| [tools/scripts](tools/scripts/) | Extracts signatures from ELF |
+| [tests](tests/) | Integration tests for the tracing core |
+| [experiments](experiments/) | Experimental sensors, test setups, and compatibility checks |
+| [deploy](deploy/README.md) | Configuration and launch scripts for the demo environment |
 
-[Архитектура и выбор сенсоров](ARCHITECTURE.md) описывают путь данных от приложения до экспортёра.
+[Architecture and sensor selection](ARCHITECTURE.md) explains how data travels from the application to the exporter.
 
-## Проверка и сборка
+## Testing and building
 
-Выполняйте команды из корня репозитория. Корневой Cargo workspace включает библиотеку и
-`sensors/preload`. Остальные Rust-компоненты имеют собственные манифесты и lock-файлы.
+Run these commands from the repository root. The root Cargo workspace includes the library and `sensors/capture/preload`. Other Rust components have their own manifests and lockfiles.
 
 ```sh
 cargo test -p rust-agent
@@ -37,9 +35,4 @@ cargo test --locked --manifest-path core/agent-runner/Cargo.toml
 sh build-release.sh
 ```
 
-Последняя команда запускает Docker, проверяет компоненты под glibc и musl и создаёт
-единый dual-ABI архив `target/dist/rust-agent-linux-arm64.tar.gz` (статические musl CLI-бинарники
-`rust-agent-run`/`sensor-probe`/`tower-events`, glibc-сенсоры в корне, `musl/*.so` для Alpine Linux
-и `static-sensor.bin` для полностью статических бинарников в `FROM scratch`/`distroless`;
-`rust-agent-run` автоматически выбирает нужную стратегию и ABI по `PT_INTERP` целевого приложения). Для x86-64
-используйте `RUST_AGENT_ARCH=amd64 sh build-release.sh`.
+The last command starts Docker, tests the components on glibc and musl, and builds a single dual-ABI archive at `target/dist/rust-agent-linux-arm64.tar.gz`. It contains static musl CLI binaries (`rust-agent-run`, `sensor-probe`, and `tower-events`), glibc sensors at the archive root, `musl/*.so` for Alpine Linux, and `static-sensor.bin` for fully static binaries in `FROM scratch` or `distroless` images. `rust-agent-run` automatically selects the strategy and ABI based on the target application's `PT_INTERP`. For x86-64, run `RUST_AGENT_ARCH=amd64 sh build-release.sh`.

@@ -16,6 +16,7 @@ if [ "${PAIR_JAEGER:-0}" = 1 ]; then
 fi
 docker run --rm --platform "$platform" --network "$network" -e PAIR_JAEGER \
     -v "$PAIR_SECURE_BIN:/fixture/secure:ro" -v "$PWD/core:/src/core:ro" \
+    -v "$PWD/sensors:/src/sensors:ro" \
     -v "$PWD/scripts/e2e:/checks:ro" -v "$out:/out" -v "$target_volume:/target" \
     -v rust-agent-registry:/usr/local/cargo/registry -e CARGO_TARGET_DIR=/target/async-corr \
     -e PAIR_AES_GCM=1 -e PAIR_H3_HEADER_ORDER -w /tmp/server "$image" timeout 240 sh -ec '

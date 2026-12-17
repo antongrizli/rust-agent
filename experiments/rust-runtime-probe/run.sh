@@ -7,7 +7,7 @@ docker run --rm --platform "$platform" -v "$PWD:/src:ro" -w /src \
     -e CARGO_TARGET_DIR=/target/http-events -e TRIPLE="$triple" "$image" sh -ec '
     M=experiments/rust-runtime-probe/Cargo.toml
     cargo build --release --locked --manifest-path tools/sensor-probe/Cargo.toml >&2
-    cargo build --release --locked --manifest-path sensors/tower-events/Cargo.toml >&2
+    cargo build --release --locked --manifest-path sensors/http/tower-events/Cargo.toml >&2
     cargo build --release --locked -p rust-agent-preload --target-dir /target/stage2 >&2
     rm -rf /target/rrp; mkdir -p /target/rrp
     b() { name=$1; shift; env CARGO_TARGET_DIR=/target/rrp-$name "$@" >&2; }

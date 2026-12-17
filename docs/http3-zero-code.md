@@ -1,238 +1,98 @@
-# HTTP/3 без SDK на Linux ARM64
+# HTTP/3 without an SDK on Linux ARM64
 
-## Ограничение пассивного режима
+## Passive monitoring limitations
 
-**Поддержка частичная. Исследование приостановлено.** На Linux ARM64 при
-использовании Quinn с AES-128-GCM через `LD_PRELOAD` без адаптера агент
-может пропустить короткий ответ или не установить, к какому соединению он
-относится. Связь между спанами по `traceparent` при этом может сохраниться.
+**Partial support. Investigation suspended.** On Linux ARM64 when using Quinn with AES-128-GCM via `LD_PRELOAD` without an adapter, the agent may miss a short response or fail to associate it with a connection. The span linkage via `traceparent` may still be preserved.
 
-Если агент не наблюдал ответ, он сохраняет спан с `agent.response_observed=false`
-и `outcome=response_unobserved` без поля `http.response.status_code`.
-Нулевая длительность в такой записи означает отсутствие измерения.
-При расчёте задержек, Apdex и доли HTTP-ошибок исключайте такие записи
-и отдельно показывайте долю запросов без наблюдаемого ответа.
-Метрики по оставшимся ответам могут быть смещены.
+If the agent does not observe a response, it retains the span with `agent.response_observed=false` and `outcome=response_unobserved` without the `http.response.status_code` field. A zero duration in such a record indicates the absence of measurement. When calculating latencies, Apdex, and HTTP error rates, exclude these records and separately report the proportion of requests without observed responses. Metrics derived from the remaining responses may be biased.
 
-## Вывод
+## Findings
 
-В [пассивном тесте двух экземпляров secure](#пассивный-тест-двух-экземпляров-secure)
-после [поддержки IMMEDIATE_ACK](#результат-после-поддержки-immediate_ack)
-агент связал по W3C все 864 пары CLIENT → SERVER за четыре серии.
-Финальные статусы пятибайтных ответов AES-128-GCM остались неизвестными во всех 864 случаях.
-Увеличение запроса до 4096 байт не помогло.
+In the [passive test with two secure instances](#passive-test-with-two-secure-instances) after [support for IMMEDIATE_ACK](#results-after-adding-immediate_ack-support), the agent connected all 864 pairs of CLIENT → SERVER via W3C in four series. The final five-byte response statuses for AES-128-GCM remained unknown in all 864 cases. Increasing the request size to 4096 bytes did not help.
 
-В [активной проверке](../experiments/pair/README.md#активная-проверка-secure-из-агента)
-`rust-agent-run` сам открывает четыре соединения с неизменённым сервером
-`secure`. На Linux ARM64 получены все 96 статусов AES-128-GCM для 24 перестановок.
-При перемещении `traceparent` перед `:authority` получены ещё 96 из 96.
-В отдельном прогоне четыре CLIENT-спана с их статусами и длительностями
-подтверждены через API Jaeger v2. Эти измерения относятся только к GET-запросам
-самого агента. Их можно выделить по `agent.https.source=quinn_active_probe`.
+In [active probing](../experiments/pair/README.md#active-secure-probe-from-the-agent) `rust-agent-run` establishes four connections to the unchanged server `secure`. On Linux ARM64, all 96 AES-128-GCM status codes for 24 permutations were obtained. When `traceparent` is moved before `:authority`, an additional 96 out of 96 were obtained. In a separate run, four client spans with their statuses and durations were verified via the Jaeger v2 API. These measurements pertain exclusively to GET requests from the agent itself and can be filtered by `agent.https.source=quinn_active_probe`.
 
-При пассивном наблюдении обмена двух `secure` без адаптера агент связывает CLIENT и SERVER
-для обоих шифров. Для пятибайтных ответов AES-128-GCM агент не получил
-ни одного финального статуса в 80 обменах. Строгий тест остаётся красным.
-В контрольной группе ChaCha20-Poly1305 подтверждены все 80 статусов.
-[Условия опыта и ограничения](#проверка-влияния-планирования-на-arm64).
+When passively monitoring traffic between two `secure` instances without an adapter, the agent correlates CLIENT and SERVER for both ciphers. In 80 exchanges with five-byte AES-128-GCM responses, it captured no final status codes. The strict test still fails. The ChaCha20-Poly1305 control confirmed all 80 status codes. See [test conditions and limitations](#testing-the-impact-of-scheduling-on-arm64).
 
-На уровне потоков [проверена корреляция данных Quinn](#проверка-фрагментов-quinn-в-декодере-агента).
-Тест передаёт фрагменты декодеру явно. В контрольном `secure` по-прежнему
-нет штатного источника этих событий для внешнего агента.
+The [Quinn data correlation test](#testing-quinn-fragments-in-the-agent-decoder) verifies correlation at the stream level. It passes fragments directly to the decoder. The control build of `secure` still has no built-in way to supply these events to an external agent.
 
-## Как Quinn доставляет короткий ответ
+## How Quinn delivers a short response
 
-Разбор относится к версиям из [Cargo.lock](../experiments/pair/Cargo.lock)
-для Linux ARM64. В Quinn 0.11.12 приём и отправка устроены асимметрично.
-[EndpointDriver](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/endpoint.rs#L772-L850)
-разделяет пакетное чтение UDP на датаграммы и направляет их по соединениям.
-Обычные данные в обратном направлении отправляет сам
-[ConnectionDriver](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/connection.rs#L1016-L1081)
-через общий сокет. Одно пробуждение драйвера может обслужить несколько потоков.
+The breakdown applies to versions from [Cargo.lock](../experiments/pair/Cargo.lock) for Linux ARM64. In Quinn 0.11.12, reception and transmission are asymmetric. [EndpointDriver](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/endpoint.rs#L772-L850) splits UDP packet reading into datagrams and routes them to connections. Regular data in the reverse direction is sent by the [ConnectionDriver](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/connection.rs#L1016-L1081) through a shared socket. A single driver wake-up can serve multiple threads.
 
-Внутри соединения пути данных и уведомлений расходятся.
+Within the data path and notification flow, the paths diverge.
 
-1. В [quinn-proto 0.11.19](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/mod.rs#L2765-L2813)
-   кадр STREAM передаётся в состояние потоков вместе с данными. В TRACE для
-   этого кадра попадают только ID потока, смещение, длина и FIN.
-2. [Состояние потоков](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/streams/state.rs#L676-L695)
-   отмечает открытие удалённых потоков общим флагом для направления.
-   Для ответа на локально открытом двунаправленном потоке в очередь
-   попадает `Readable { id }`. Драйвер [обрабатывает событие](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/connection.rs#L1124-L1175)
-   и пробуждает ожидающего читателя, если тот зарегистрирован.
-3. [RecvStream](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/recv_stream.rs#L348-L398)
-   сначала проверяет буфер и регистрирует `Waker`, только когда чтение
-   заблокировано. Вызываемый [клиентом](../experiments/pair/src/bin/secure.rs#L146)
-   метод [read_to_end](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/recv_stream.rs#L436-L486)
-   допускает получение фрагментов вне порядка и собирает их по смещениям.
-   Итог чтения — массив байтов. В этой точке Quinn не проверяет HTTP/3.
+1. In [quinn-proto 0.11.19](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/mod.rs#L2765-L2813), a STREAM frame is transmitted along with data into the stream state. For the TRACE frame of this frame, only the stream ID, offset, length, and FIN are included.
+2. [Stream state](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/streams/state.rs#L676-L695) marks the opening of remote streams with a common flag for direction. For a locally opened bidirectional stream, `Readable { id }` is enqueued. The driver [handles the event](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/connection.rs#L1124-L1175) and wakes up the waiting reader if one is registered.
+3. [RecvStream](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/recv_stream.rs#L348-L398) first checks the buffer and registers a `Waker`, only when reading is blocked. The client-[called](../experiments/pair/src/bin/secure.rs#L146) method [read_to_end](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/recv_stream.rs#L436-L486) allows receiving fragments out of order and assembles them by offset. The final read result is a byte array. At this point, Quinn does not validate HTTP/3.
 
-### Проверка пробуждений читателя
+### Testing reader wake-ups
 
-`sh scripts/test-quinn-replay.sh` запускает [изолированный тест](../experiments/pair/tests/quinn_readiness.rs)
-на двух локальных узлах Quinn с AES-128-GCM. Бинарник `secure` не собирается.
-Тест считает только вызовы `wake` для одного `read_to_end`. Перед последним
-`poll` отправитель дожидается подтверждения всех данных и FIN через
-`stopped()`. Промежуточных чтений, кроме указанных в таблице, нет.
+`sh scripts/test-quinn-replay.sh` runs an [isolated test](../experiments/pair/tests/quinn_readiness.rs) on two local Quinn nodes using AES-128-GCM. The `secure` binary is not built. The test counts only `wake` calls for a single `read_to_end`. Before the final `poll`, the sender waits for confirmation of all data and FIN via `stopped()`. No intermediate reads, except those specified in the table, occur.
 
-| Порядок событий | Вызовы wake | Результат read_to_end |
+| Event order | wake calls | read_to_end result |
 | --- | ---: | --- |
-| Первый poll после подтверждения | 0 | 5 байт |
-| Первый poll до отправки, затем ответ целиком | 1 | 5 байт |
-| Первый poll до отправки, повторный после первых четырёх байт, затем последний байт | 2 | 5 байт |
+| First poll after confirmation | 0 | 5 bytes |
+| First poll before transmission, then full response | 1 | 5 bytes |
+| First poll before sending, repeated after first four bytes, then last byte | 2 | 5 bytes |
 
-Десять повторов по 15 обменов дали одинаковую картину для кодов 200, 304,
-404, 503 и контрольного повреждённого ответа. В последнем HEADERS объявлял
-четыре байта полезной нагрузки, а до FIN пришло три. Транспорт успешно
-доставил все отправленные байты даже в этом случае. В раздельной отправке
-первое пробуждение произошло ещё до отправки байта с кодом.
+Ten repetitions of 15 exchanges produced the same pattern for responses with status codes 200, 304, 404, 503, and the control corrupted response. In the last HEADERS frame, four bytes of payload were declared, and three arrived before FIN. Transport successfully delivered all sent bytes in this case. In separate transmission, the first awakening occurred before sending a byte with the code.
 
-Эти числа зависят от заданного порядка `poll`. Они показывают, почему по
-уведомлениям Tokio нельзя установить момент получения финального статуса.
-Для HTTP/3 требуется [поле `:status`](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2)
-из корректного блока HEADERS. В тесте четыре значения занимают по одному
-байту благодаря [статической таблице QPACK](https://www.rfc-editor.org/rfc/rfc9204.html#appendix-A).
-Эксперимент проверяет поведение транспорта и не измеряет охват агента.
+These values depend on the specified order `poll`. They explain why, via Tokio notifications, the exact timestamp of final status cannot be established. For HTTP/3, the `:status` field must be present in a properly formed HEADERS block, as specified in [field :status](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2). In the test, four values occupy one byte each due to the [static QPACK table](https://www.rfc-editor.org/rfc/rfc9204.html#appendix-A). The experiment verifies transport behavior and does not measure agent coverage.
 
-### Подтверждение доставки со стороны отправителя
+### Delivery confirmation on the sender side
 
-В [тесте с четырьмя потоками](../experiments/pair/tests/quinn_readiness.rs)
-одно соединение Quinn использует AES-128-GCM. У каждого потока свой сценарий.
+In [the test with four streams](../experiments/pair/tests/quinn_readiness.rs) one Quinn connection uses AES-128-GCM. Each stream has its own scenario.
 
-| Отправленные HEADERS | Результат `SendStream::stopped()` |
+| Sent HEADERS | Result of `SendStream::stopped()` |
 | --- | --- |
-| Отдельные блоки 103 и 503 | Ожидание даже после чтения обоих блоков клиентом. После FIN и подтверждения получен `Ok(None)` |
-| Только 103 и FIN | `Ok(None)` до первого чтения клиентом |
-| 200 и 503 внутри одного блока и FIN | `Ok(None)` до первого чтения клиентом |
-| Отмена клиентом до ответа | `Ok(Some(0x10c))`, код ошибки [H3_REQUEST_CANCELLED](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1) |
+| Separate blocks 103 and 503 | Waiting even after client reads both blocks. After FIN and confirmation, receives `Ok(None)` |
+| Only 103 and FIN | `Ok(None)` before client's first read |
+| Blocks 200 and 503 within one block and FIN | `Ok(None)` before client's first read |
+| Client cancellation before response | `Ok(Some(0x10c))`, error code [H3_REQUEST_CANCELLED](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1) |
 
-В [quinn-proto](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/streams/state.rs#L697-L732)
-подтверждение отправленных данных и FIN приводит к событию `Finished`.
-Успешное завершение [stopped()](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/send_stream.rs#L233-L269)
-с `None` не гарантирует, что клиент получил корректный финальный статус HTTP/3.
+In [quinn-proto](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/streams/state.rs#L697-L732), acknowledgment of sent data and FIN triggers the `Finished` event. Successful completion of [stopped()](https://github.com/quinn-rs/quinn/blob/eaec0db4bcb698f76df736d89938743c88a2ad5f/quinn/src/send_stream.rs#L233-L269) with `None` does not guarantee that the client received the correct final HTTP/3 status.
 
-Когда данные HEADERS доступны, декодер агента проверяет уникальность
-`:status` внутри каждого блока и допускает только три цифры в диапазоне
-[100–599](https://www.rfc-editor.org/rfc/rfc9110.html#section-15).
-После отдельного блока 103 он ждёт финальный ответ. При двух статусах
-внутри одного блока запрос остаётся без подтверждённого статуса.
-Тест иерархии проверяет, что при истечении времени ожидания такой спан
-сохраняет родителя и получает результат `response_unobserved`.
+When HEADERS data is available, the agent decoder verifies uniqueness of `:status` within each block and allows only three digits in the range [100–599](https://www.rfc-editor.org/rfc/rfc9110.html#section-15). After a separate 103 block, it waits for a final response. If two statuses appear within a single request block, the request remains without a confirmed status. The span hierarchy test verifies that when the timeout expires, the span retains its parent and receives the result `response_unobserved`.
 
-## Проверка корреляции только по метаданным ответа
+## Testing correlation using only response metadata
 
-Второй путь в `sh scripts/test-quinn-replay.sh` проверяет, можно ли завершить
-уже наблюдаемый запрос без передачи декодеру содержимого ответа.
-Тест собирает собственные фрагменты по смещению, объединяя их по стороне,
-`Connection::stable_id()` и полному StreamId. Из полученного пятибайтного
-HEADERS он извлекает код и передаёт событие `0x8` в LiveDecoder. Формат
-фиксированный — `QHS1`, номер потока (8 байт), статус (2 байта), W3C
-traceparent запроса (55 ASCII-байт). Числа передаются в сетевом порядке.
-Направление берётся из события. Идентификаторы исходящих спанов должны
-быть уникальными. Декодер проверяет наличие ожидающего запроса той же
-стороны, номер потока, trace ID и span ID. Дубликат после завершения
-не создаёт второй спан. Счётчик успешных совпадений — `quinn_statuses`.
+The second path in `sh scripts/test-quinn-replay.sh` checks whether an already observed request can be terminated without passing the decoder the response body content. The test collects its own fragments by offset, merging them by side, `Connection::stable_id()`, and full StreamId. From the resulting five-byte HEADERS it extracts the code and passes event `0x8` to LiveDecoder. The format is fixed — `QHS1`, stream number (8 bytes), status (2 bytes), W3C traceparent request (55 ASCII bytes). Numbers are transmitted in network byte order. Direction is taken from the event. Output span identifiers must be unique. The decoder checks for an awaiting request on the same side, same stream number, trace ID, and span ID. A duplicate after completion does not create a second span. The counter of successful matches is `quinn_statuses`.
 
-Когда повторное наблюдение уточняет соединение, декодер ищет запрос по
-сохранённой связи W3C с соединением. Он повторно проверяет trace ID,
-span ID и время начала. Если один контекст обнаружен на нескольких
-соединениях, статус остаётся неоднозначным. При обработке ответа без
-идентификатора также учитываются активные запросы с известным соединением
-на том же потоке и в той же роли.
+When a repeated observation refines the connection, the decoder looks up the request using the preserved W3C connection context. It revalidates the trace ID, span ID, and start time. If one context is detected across multiple connections, the status remains ambiguous. When processing a response without an identifier, active requests with a known connection on the same thread and same role are also considered.
 
-На Linux ARM64 тест AES-GCM подтвердил четыре пары CLIENT → SERVER
-с кодами 200, 304, 404 и 503. Вход формируется только тестом через
-публичный API Quinn. В поставляемом агенте источника этих событий нет.
-Результаты строгой проверки сохранённого `secure` ниже остаются в силе.
+On Linux ARM64, the AES-GCM test confirmed four pairs of CLIENT → SERVER with status codes 200, 304, 404, and 503. Input is generated exclusively through the public Quinn API. No event source agent is provided in the distributed agent. Results of strict verification of the saved `secure` remain valid.
 
-## Различимость статусов на неизменённом приложении
+## Distinguishing status codes in the unmodified application
 
-Проверка `PAIR_H3_PERMUTATIONS=1` описана в [примере двух сервисов](../experiments/pair/README.md#проверка-привязки-статуса-к-запросу).
-В `secure` клиент сравнивает пять байт ответа с эталоном и после этого
-закрывает соединение с одним и тем же кодом 0 и причиной `done`.
-Успешный выход подтверждает выполнение всех проверок клиента. Код выхода
-не указывает, какой ответ получила конкретная задача.
+The `PAIR_H3_PERMUTATIONS=1` check is described in [the two-service example](../experiments/pair/README.md#matching-response-status-to-requests). In the `secure` client, it compares five bytes of the response with the reference and then closes the connection with the same code 0 and reason `done`. A successful exit confirms that all client checks have been passed. The exit code does not indicate which specific task received the response.
 
-На Linux ARM64 для каждого из четырёх фиксированных запросов проверены
-по шесть ответов 200, 404, 503 и 304. В каждом из 24 запусков клиент
-подтвердил правильность всех четырёх ответов. Во всех 48 отчётах процессов
-`requests=4`, `responses=0`, `envelopes=0`. Потерь в очереди и экспортёре
-нет. После исключения времени старта и ID спана для каждого URL осталась
-ровно одна комбинация полей CLIENT и SERVER на все четыре статуса.
-Следовательно, функция только от этих полей даст один ответ на четыре
-разных случая. Время и очередность не служат доказательством статуса.
-В этой фикстуре задержка тоже определяется номером файла.
+On Linux ARM64, for each of four fixed requests, six responses (200, 404, 503, and 304) were tested. In each of 24 client runs, all four responses were correctly verified. In all 48 process reports, `requests=4`, `responses=0`, `envelopes=0`. There are no losses in the queue or exporter. After excluding start time and span ID for each URL, exactly one combination of fields CLIENT and SERVER remains for all four status codes. Therefore, a function depending only on these fields will produce one response for each of the four different cases. Time and order do not serve as evidence of status. In this fixture, latency is also determined by the file number.
 
-В [проекте спецификации HTTP/3 qlog](https://www.ietf.org/archive/id/draft-ietf-quic-qlog-h3-events-14.html#section-4.2.2)
-описан отдельный источник прикладных данных. События `http3:frame_created`
-и `http3:frame_parsed` могут содержать декодированные поля HEADERS. Если
-приложение уже публикует такие события, для локальной привязки нужны
-соединение, полный номер потока, направление и финальный `:status`.
-В `secure` заголовки формируются вручную. В закреплённой версии
-`quinn-proto` транспортный qlog описывает пакеты и метрики, а в самой
-сборке он отключён. Источника HTTP/3 qlog в ней нет.
+In the [HTTP/3 qlog specification project](https://www.ietf.org/archive/id/draft-ietf-quic-qlog-h3-events-14.html#section-4.2.2) an application data source is described. Events `http3:frame_created` and `http3:frame_parsed` may contain decoded HEADERS fields. If the application already publishes such events, for local correlation connection, full stream ID, direction, and final `:status` are required. In `secure` headers are manually constructed. In the fixed version of `quinn-proto`, the transport qlog describes packets and metrics, while the qlog in the build itself is disabled. The HTTP/3 qlog source is absent in it.
 
-## Проверенные факты
+## Verified facts
 
-- Контрольный secure без quic-observer имеет SHA-256
-  `9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44`.
-  Копия уже имеющегося release-артефакта после strip дала тот же SHA-256.
-  Артефакт с символами позволяет исследовать эту конкретную сборку без
-  изменения приложения. У stripped-копии нет .symtab, DWARF и заметок USDT.
-- Quinn 0.11.12, quinn-proto 0.11.19 и rustls собраны внутри приложения.
-  В дереве зависимостей выключен qlog. Включение переменной окружения
-  не добавляет скомпилированный код. Пример формирует HEADERS сам, без
-  отдельной библиотеки h3. Поэтому интеграция исключительно с h3 его пропустит.
-- Символы операций записи и чтения потоков сохранились в release до strip.
-  Это не доказывает доступность параметров, идентичности соединения или
-  полноту покрытия оптимизированных путей. [Rust ABI нестабилен](https://doc.rust-lang.org/reference/items/external-blocks.html).
-- В обычном тестовом контейнере perf_event_paranoid равен 2, файл
-  /sys/kernel/tracing/uprobe_events не виден. Попытка открыть отключённый uprobe
-  на собственном тестовом процессе через perf_event_open вернула EPERM.
-  Тот же результат получен для обычного счётчика времени своего процесса.
-  Это ограничение проверенного контейнера. На отдельной VM удалось проверить счётчики вызовов Quinn.
+- Test secure without quic-observer has SHA-256 `9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44`. A copy of an existing release artifact after strip produced the same SHA-256. The artifact with symbols enables investigation of this specific build without modifying the application. The stripped copy lacks .symtab, DWARF, and USDT notes.
+- Quinn 0.11.12, quinn-proto 0.11.19, and rustls are compiled inside the application. The dependency tree has qlog disabled. Setting the environment variable does not add compiled code. The example generates HEADERS itself, without an external h3 library. Thus, integration with h3 is bypassed.
+- Operation symbols for read and write stream operations remain in release builds even after stripping. This does not prove availability of parameters, connection identity, or completeness of optimized path coverage. [Rust ABI is unstable](https://doc.rust-lang.org/reference/items/external-blocks.html).
+- In a regular test container, perf_event_paranoid is set to 2, and the file /sys/kernel/tracing/uprobe_events is not visible. Attempting to open a disabled uprobe on its own test process via perf_event_open returned EPERM. The same result was obtained for the process's own time counter. This is a restriction of the tested container. On a separate VM, counter calls for Quinn were successfully verified.
 
-## Исходный план проверки
+## Original test plan
 
-1. На тестовом Linux-хосте проверить [uprobes](https://docs.kernel.org/trace/uprobetracer.html)
-   для известной сборки. Сначала считать только завершения операций, без содержимого.
-   Проверить, можно ли связать обе половины потока с одним логическим соединением.
-   Если агент обязан работать только через LD_PRELOAD, это отдельное ограничение.
-   Uprobes требуют поддержки со стороны хоста.
-2. Проверить идентичность соединения на четырёх одновременных stream 0.
-   Модель соответствует [Connection::stable_id](https://docs.rs/quinn/latest/quinn/struct.Connection.html#method.stable_id).
-   Это локальный идентификатор на время жизни соединения. Сам метод может
-   вообще не вызываться. Между процессами связь задаёт traceparent.
-3. Для каждого направления учитывать смещения и фактически принятый объём.
-   [read_to_end](https://docs.rs/quinn/latest/quinn/struct.RecvStream.html#method.read_to_end)
-   допускает произвольный порядок чанков. Проверить Pending, отмену, частичные
-   записи, повторные poll, FIN, RESET и очистку состояния по таймауту.
-4. Для подтверждённых сборок предусмотреть отдельный вход потоковых событий в
-   [Http3Decoder](../core/agent-runner/src/decoders/http3.rs). Существующий 0x7
-   ожидает заголовки соединения и QUIC-фреймы. На уровне потока уже идут
-   HTTP/3-фреймы. Переиспользовать обработку HEADERS и создание спанов.
-   Ограничить память на незавершённые заголовки. Исключить DATA, cookie,
-   authorization и параметры запроса из экспорта. Не включать два источника
-   спанов для одного соединения.
-5. Проверить [QPACK](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.1).
-   Пример использует статическую таблицу и литералы. Декодер поддерживает
-   Huffman для имён и значений. В A ↔ B запрос /lane/1 проверяет сжатый
-   путь и имя traceparent. Динамическая таблица пока не поддерживается. При недостающем контексте
-   сообщать о неполном декодировании, не угадывать родителя.
+1. On the test Linux host, verify [uprobes](https://docs.kernel.org/trace/uprobetracer.html) for a known build. First, capture only operation completions, without content. Check whether both halves of a thread stream can be linked to a single logical connection. If the agent is required to operate only via LD_PRELOAD, this constitutes a separate constraint. Uprobes require host-side support.
+2. Verify identity of the connection across four concurrent stream 0. The model matches [Connection::stable_id](https://docs.rs/quinn/latest/quinn/struct.Connection.html#method.stable_id). This is a local identifier valid for the duration of the connection. The method itself may not be called at all. Between processes, the connection is identified by traceparent.
+3. For each direction, account for offsets and the actual received volume. [read_to_end](https://docs.rs/quinn/latest/quinn/struct.RecvStream.html#method.read_to_end) allows arbitrary chunk ordering. Check Pending, cancellation, partial records, repeated poll, FIN, RESET, and state cleanup due to timeout.
+4. Provide a separate stream of event input for verified builds in [Http3Decoder](../sensors/http/http3/mod.rs). The existing 0x7 expects connection headers and QUIC frames; at the stream level, HTTP/3 frames are already being transmitted. Reuse the processing of HEADERS and span creation. Limit memory usage for pending headers. Exclude DATA, cookie, authorization, and request parameters from export. Do not include two span sources for a single connection.
+5. Check [QPACK](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2.1). The example uses a static table and literals. The decoder supports Huffman for names and values. In A ↔ B request /lane/1, the compressed path and traceparent name are verified. Dynamic tables are not yet supported. When the context is missing, report incomplete decoding; do not guess the parent.
 
-## Условия приёмки
+## Acceptance criteria
 
-Использовать PAIR_SECURE_BIN с сохранённым secure и PAIR_JAEGER=1.
-Сверить хеш до и после. Для двух шифров, двух направлений и четырёх
-соединений ожидается 16 трейсов и 32 спана. Проверить путь, статус,
-родителя SERVER, отсутствие дубликатов, потерь и утечек секретов.
-Отдельно сравнить CPU и p99 с тем же бинарником без наблюдения.
-Если нельзя подтвердить идентичность соединения и смещения, ограничить
-поддержку метриками транспорта и явно указать причину.
+Use PAIR_SECURE_BIN with preserved secure and PAIR_JAEGER=1. Compare hashes before and after. For two ciphers, two directions, and four connections, expect 16 traces and 32 spans. Verify the path, status, parent SERVER, absence of duplicates, losses, and secret leakage. Separately compare CPU and p99 with the same binary without observation. If connection and offset identity cannot be confirmed, limit support to transport-level metrics and explicitly state the reason.
 
-## Проверка на Debian ARM64, 16 декабря 2026
+## Test on Debian ARM64, December 16, 2026
 
-Для проверки окружения на Linux без сборки агента запустите в корне проекта
+To verify the environment on Linux without agent build, run from the project root
 
 ```sh
 mkdir -p target
@@ -240,181 +100,80 @@ cc -O2 -Wall -Wextra -Werror scripts/check-linux-perf.c -o target/check-linux-pe
 target/check-linux-perf
 ```
 
-Программа считает только вызовы собственной тестовой функции. Код возврата 0
-означает 32 из 32 вызовов, 2 означает недоступность uprobe, 1 означает ошибку
-измерения. Доступность task-clock выводится отдельно. На Docker Desktop получен
-EPERM, на Debian 13 ARM64 в Lima с perf_event_paranoid=3 обычному пользователю
-отказано в доступе. В изолированной VM с повышенными правами счётчика получено
-32/32. Настройки ядра не менялись.
+The program counts only calls to its own test function. Return code 0 means 32 out of 32 calls, 2 indicates unavailability of uprobe, 1 indicates measurement error. Task-clock availability is reported separately. On Docker Desktop, EPERM is received; on Debian 13 ARM64 in Lima with perf_event_paranoid=3, regular users are denied access. In an isolated VM with elevated privileges, 32/32 calls were recorded. Kernel settings remained unchanged.
 
-На Linux 6.12.118 с perf 6.12.121 проверены четыре одновременных соединения
-примера secure без адаптера. SHA-256 stripped ELF до и после совпал с указанным
-выше. Для идентификации функций использовался локальный артефакт с символами,
-копия которого после strip побайтно совпала с контрольным файлом. Приложения
-выполнялись от обычного пользователя. Считались только входы в функции.
+On Linux 6.12.118 with perf 6.12.121, four concurrent example secure connections without adapter were tested. SHA-256 stripped ELF before and after matched the one mentioned above. Function identification used a local artifact with symbols; a copy after strip byte-by-byte matched the reference file. Applications ran under a regular user. Only function entries were counted.
 
-| Роль | poll_read_chunk | write_all (async closure) |
+| Role | poll_read_chunk | write_all (async closure) |
 | --- | ---: | ---: |
-| Клиент | 12 | 8 |
-| Сервер | 8 | 8 |
+| Client | 12 | 8 |
+| Server | 8 | 8 |
 
-Результат одинаков в двух запусках на каждый шифр. Ещё три общих замера
-дали по 20 и 16 соответственно. Это наблюдение для данной сборки, не
-инвариант. Есть служебный поток SETTINGS, а один Future может опрашиваться
-несколько раз. Создавать спан на каждый вызов нельзя. Следующая проверка
-должна различать завершённые операции и повторные опросы, а также четыре
-разных соединения с потоком 0. Ни разбор заголовков, ни корреляция запросов
-этими счётчиками не проверены.
+The result is the same across two runs for each cipher. Additionally, three common measurements yielded 20 and 16, respectively. This observation holds for this build and is not invariant. There is a helper thread SETTINGS, and one Future may be polled multiple times. It is not feasible to create a span for each call. The next check should distinguish between completed operations and repeated polls, as well as four distinct connections to stream 0. Header parsing and request correlation using these counters have not been verified.
 
-## Эталон завершения операций и фрагментация
+## Reference behavior for operation completion and fragmentation
 
-В scripts/test-pair.sh тест quinn_lifecycle запускается без адаптера при
-сборке примера. После обмена тест вызывает библиотеку декодера. На каждом из четырёх соединений клиент отменяет
-ожидающее чтение до разрешения серверу ответить. Чтение возобновляется
-в том же режиме (ordered или unordered). В Quinn переход от unordered
-к ordered может вернуть IllegalOrderedRead даже после отмены ожидания.
-Тест собирает пять байт ответа по смещениям, сверяет статус и проверяет
-уникальность stable_id среди одновременно активных соединений одной стороны.
-Число опросов зависит от планировщика. Это эталон поведения Quinn, а не
-измерение возможностей zero-code агента. С PAIR_SECURE_BIN тест пропускается,
-чтобы сохранённый бинарник можно было проверить без сборки примера secure.
+In scripts/test-pair.sh the quinn_lifecycle test is run without an adapter when building the example. After exchange, the test calls the decoder library. On each of the four connections, the client cancels pending reads until the server responds. Reading is resumed in the same mode (ordered or unordered). In Quinn, transitioning from unordered to ordered may return IllegalOrderedRead even after canceling pending reads. The test collects five bytes of response by offset, verifies the status, and checks uniqueness of stable_id among simultaneously active connections on one side. The number of polls depends on the scheduler. This is the reference behavior of Quinn, not a measurement of zero-code agent capabilities. The PAIR_SECURE_BIN test is skipped to allow verifying the saved binary without rebuilding the secure example.
 
-В агенте для событий с известным соединением добавлена сборка начального
-HEADERS по смещениям QUIC STREAM. Ключ включает локальный идентификатор
-соединения, направление и номер потока. Поддерживаются повторы, пропуски
-с последующим заполнением и фрагменты в обратном порядке. Конфликтующие
-байты исключают сборку. Для фрагментированных заголовков предел составляет
-8192 байта на направление и 128 незавершённых записей. При заполнении
-вытесняется самая старая запись. Окно подавления повторов хранит последние
-8192 завершённых ключа. Динамическая таблица QPACK, трейлеры и разбор
-последующих фрагментированных HEADERS здесь не реализованы.
+Added initial HEADERS assembly by offset in QUIC STREAM within the event agent with known connection. The key includes the local connection identifier, direction, and stream number. Retries, gaps with subsequent filling, and out-of-order fragments are supported. Overlapping bytes are excluded from assembly. For fragmented headers, the limit is 8192 bytes per direction and 128 unfinished records. On filling, the oldest record is evicted. The retry suppression window stores the last 8192 completed keys. Dynamic QPACK table, trailers, and parsing of subsequent fragmented HEADERS are not implemented here.
 
-## Проверка фрагментов Quinn в декодере агента
+## Testing Quinn fragments in the agent decoder
 
-Выполните `sh scripts/test-quinn-replay.sh` из корня проекта с заполненным
-кешем Docker. В контейнер монтируются тест, манифесты и код декодера.
-Исходники приложений `pair` и `secure` в сборке отсутствуют. Зависимость
-от `agent-runner` в проекте примера нужна только тестам.
+Run `sh scripts/test-quinn-replay.sh` from the project root with a filled Docker cache. The test, manifests, and decoder code are mounted into the container. The `pair` and `secure` application sources are absent from the build. The dependency on `agent-runner` in the example project is required only for tests.
 
-В [quinn_lifecycle](../experiments/pair/tests/quinn_lifecycle.rs) четыре
-соединения одновременно используют первый двунаправленный поток. Тест
-сохраняет собственные синтетические фрагменты в памяти и передаёт их
-в [Http3Decoder::process_stream_chunk](../core/agent-runner/src/decoders/http3.rs).
-Каждый фрагмент содержит направление, смещение и полный номер потока.
-Проверочные значения пути, порядка ответов и статуса в декодер отдельно
-не передаются. Время в этом тесте задаётся порядком событий, поэтому
-задержку приложения он не измеряет.
+In [quinn_lifecycle](../experiments/pair/tests/quinn_lifecycle.rs) four connections simultaneously use the first bidirectional stream. The test retains its own synthetic fragments in memory and passes them to [Http3Decoder::process_stream_chunk](../sensors/http/http3/mod.rs). Each fragment contains direction, offset, and full stream ID. Path, response order, and status check values are not separately transmitted to the decoder. Application latency is not measured in this test since time is determined by event order.
 
-- Для каждого активного соединения на каждой стороне тест выделяет
-  отдельное поколение через `open_connection()`. Значение
-  [Connection::stable_id](https://docs.rs/quinn/latest/quinn/struct.Connection.html#method.stable_id)
-  стабильно в пределах жизни соединения. При повторном использовании локального
-  идентификатора источник обязан выделить новое поколение.
-- [StreamId::index](https://docs.rs/quinn/latest/quinn/struct.StreamId.html#method.index)
-  совпадает у SETTINGS и первого запроса. Для запроса подходит полный
-  номер 0. Однонаправленные потоки 2 и 3 декодер игнорирует.
-- На клиенте тест передаёт смещения, полученные от Quinn, на сервере —
-  смещения завершённых частей записи. Отмена ожидающего чтения, повторный
-  опрос и EOF не порождают статус. Значение берётся из
-  [финального поля :status](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2).
-  На разных сторонах спаны связываются через W3C `traceparent`.
-- Если запрос виден и в резервном канале, и на известном соединении,
-  декодер сохраняет родителя при совпадении контекста и параметров запроса,
-  независимо от порядка поступления до ответа. Собственный ID исходящего
-  спана исключён из кандидатов в родители.
+- For each active connection on each side, the test assigns a separate generation through `open_connection()`. The value [Connection::stable_id](https://docs.rs/quinn/latest/quinn/struct.Connection.html#method.stable_id) remains stable within the lifetime of the connection. Upon reuse of a local identifier, the source must assign a new generation.
+- [StreamId::index](https://docs.rs/quinn/latest/quinn/struct.StreamId.html#method.index) matches between SETTINGS and the first request. For a request, the full number 0 is appropriate. One-way streams 2 and 3 are ignored by the decoder.
+- On the client, the test transmits displacements obtained from Quinn, while on the server, displacements of completed record segments are transmitted. Cancellation of pending reads, retry, and EOF do not generate a status; the value is taken from the [final field :status](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2). Spans are linked across sides via W3C `traceparent`.
+- If a request is visible both in the backup channel and on a known connection, the decoder retains the parent upon context and request parameter match, regardless of the order of arrival of the response. The originating span ID is excluded from consideration as a parent.
 
-Результаты одного прогона Linux ARM64 на контрольных статусах 200, 404, 503 и 304
+Results from one run of Linux ARM64 on control status codes 200, 404, 503, and 304
 
-| Источник | AES-128-GCM | ChaCha20-Poly1305 |
+| Source | AES-128-GCM | ChaCha20-Poly1305 |
 | --- | ---: | ---: |
-| Фрагменты, предоставленные тестом Quinn | 4/4 пары со статусом | 4/4 пары со статусом |
-| Сохранённый `secure`, только агент, A ↔ B | 0/8 пар со статусом | 8/8 пар со статусом |
+| Fragments provided by test Quinn | 4/4 pairs with status | 4/4 pairs with status |
+| Saved `secure`, only agent, A ↔ B | 0/8 pairs with status | 8/8 pairs with status |
 
-В строгой проверке с `PAIR_SECURE_BIN` агент увидел все восемь запросов
-AES-GCM, но не получил финальные заголовки. Счётчики `responses` и
-`envelopes` равны нулю на обеих сторонах. Хеш `secure` остался прежним.
-Тестовый вход декодера не подключён к источнику фрагментов в этом бинарнике.
+In strict verification with `PAIR_SECURE_BIN`, the agent saw all eight AES-GCM requests but did not receive final headers. The `responses` and `envelopes` counters are zero on both sides. The `secure` hash remained unchanged. The test decoder input is not connected to the fragments source in this binary.
 
-В закреплённых исходниках Quinn 0.11.12 метод `read_to_end` собирает
-неупорядоченные части до EOF (`src/recv_stream.rs`). В quinn-proto 0.11.19
-события `Readable` и `Finished` описывают готовность, подтверждение
-или остановку потока (`src/connection/streams/mod.rs`), а событие
-`tracing` для STREAM содержит номер, смещение, длину и FIN
-(`src/connection/streams/state.rs`). Ни одно из этих событий не содержит
-HTTP-статус. В данном приложении все четыре ответа одинаковой длины.
+In the fixed sources of Quinn 0.11.12, the `read_to_end` method collects fragmented pieces up to EOF (`src/recv_stream.rs`). In quinn-proto 0.11.19, events `Readable` and `Finished` describe readiness, confirmation, or stream termination (`src/connection/streams/mod.rs`), while the `tracing` event for STREAM includes stream ID, offset, length, and FIN (`src/connection/streams/state.rs`). None of these events contain an HTTP status. In this application, all four responses have the same length.
 
-## Проверка запроса без наблюдаемого ответа до исправления границ
+## Testing a request with an unobserved response before the boundary fix
 
-В контрольной сборке AES-128-GCM на Linux ARM64 оба процесса декодируют
-по четыре запроса на направление через существующий датчик, но получают
-ноль маршрутизированных событий и ноль статусов. При завершении захвата
-восстанавливаются пары CLIENT → SERVER по переданному W3C traceparent.
-Используется фактическое время начала. Отсутствие наблюдаемого ответа
-не доказывает таймаут, ошибку приложения или успешный HTTP-статус.
+In the AES-128-GCM test build on Linux ARM64, both processes decode four requests in each direction through an existing sensor, yet report zero routed events and zero statuses. Upon capture completion, client → server pairs are restored via the transmitted W3C traceparent. Actual start time is used. The absence of observable response does not prove timeout, application error, or successful HTTP status.
 
-При наличии второго источника с идентификатором соединения агент отдаёт
-ему приоритет для того же trace ID, span ID, направления и потока.
-Окно распознавания дубликатов содержит до 4096 ключей. При аварийном
-завершении незакрытые спаны помечаются crash с сигналом процесса.
-Проверка запросов и строгий тест полного ответа описаны в
-[инструкции к примеру](../experiments/pair/README.md).
+If a second source with a connection identifier is present, the agent grants it priority for the same trace ID, span ID, direction, and flow. The duplicate detection window contains up to 4096 keys. Unfinished spans are marked with a crash signal upon process termination. Request validation and strict testing of full response are described in [the example instructions](../experiments/pair/README.md).
 
-## Срок ожидания ответа без идентификатора соединения
+## Response timeout without a connection identifier
 
-В конфигурации агента можно изменить окно ожидания для резервного пути
-rustls в режиме preload.
+In the agent configuration, the timeout window for the backup Rustls path in preload mode can be modified.
 
 ```json
 {"sensors":{"http3_fallback_wait_ms":30000}}
 ```
 
-По умолчанию используется 30 секунд. Значение 0 отключает проверку возраста.
-Проверка запускается при обработке очередного события декодером. Отдельного
-таймера нет. При истечении окна увеличивается capture_stats.http3.expired.
-Подтверждённый запрос без ответа получает response_unobserved и нулевую
-длительность. Это ограничение наблюдения агента, а не таймаут приложения.
+The default is 30 seconds. A value of 0 disables age checking. Age checking is triggered upon processing each incoming event by the decoder. A separate timer is not used. When the window expires, capture_stats.http3.expired is incremented. A confirmed request without a response receives response_unobserved and zero duration. This limitation is due to agent observation constraints, not an application timeout.
 
-В течение ещё одного такого окна агент не привязывает ответы без маршрута
-к другим запросам с тем же направлением и номером потока. Это может
-исключить и корректный ответ на другом соединении. Если таблица защиты
-заполняется (4096 ключей), до окончания действующих ограничений защита
-распространяется на все ответы без маршрута. Запросы с идентификатором
-соединения QUIC не используют этот механизм.
+During another such window, the agent does not associate routeless responses with other requests having the same direction and flow ID. This may exclude a correct response from another connection. If the protection table is filled (4096 keys), until the active protection limits expire, routeless responses are protected for all connections. QUIC connection ID requests do not use this mechanism.
 
-## Достаточно ли получить только короткий ответ
+## Is it sufficient to receive only a short response?
 
-Нет. В тесте stream_zero_all_response_orders_need_a_shared_connection_identity
-четыре запроса имеют разные traceparent, но одинаковый номер потока 0.
-Все ответы содержат реальный для фикстуры блок HEADERS со статусом.
-Для каждой из 24 перестановок тест выполняется с точки зрения клиента и
-сервера. Без общей метки соединения декодер видит 192 ответа, но не может
-однозначно сопоставить ни один. При синтетической локальной метке получены
-192 из 192 корректных связей, статусов и длительностей. Это проверка
-декодера с заданными входами, не измерение охвата сенсора.
+No. In the test stream_zero_all_response_orders_need_a_shared_connection_identity, four requests have different traceparent values but the same stream ID of 0. All responses contain a real fixture HEADERS block with a status. For each of the 24 permutations, the test is executed from both client and server perspectives. Without a shared connection identity, the decoder sees 192 responses but cannot uniquely match any of them. With a synthetic local connection identity, 192 out of 192 correct associations, statuses, and durations are obtained. This is a decoder validation test with given inputs, not a sensor coverage measurement.
 
-В отдельном тесте quinn_lifecycle клиент передаёт чтение, а сервер запись
-другой задаче Tokio. Восемь одновременных локальных записей (четыре на
-сторону) сопоставляются по стороне, Connection::stable_id() и StreamId.
-После завершения таблица пуста. Испытаны оба набора шифров. Идентификатор
-используется локально только в течение жизни соединения. Для межпроцессной
-связи по-прежнему нужен W3C-контекст.
+In a separate test, the quinn_lifecycle client sends reads, while the server performs writes to another Tokio task. Eight concurrent local writes (four per side) are matched by side, Connection::stable_id(), and StreamId. After completion, the table is empty. Both encryption suites have been tested. The identifier is used locally only during the lifetime of the connection. For inter-process communication, a W3C context is still required.
 
-Возможный контракт источника телеметрии для следующей проверки
+Potential telemetry source contract for the next check
 
-- Регистрация пары направлений с единым локальным номером операции.
-- Событие окончательного ответа с номером операции, статусом и монотонным
-  временем. Если есть только время завершения, статус остаётся неизвестным.
-- Отмена ожидания не завершает операцию. RESET и завершение соединения
-  освобождают запись. Повторно использованный номер получает новое поколение.
+- Registration of a pair of directions with a single local operation number.
+- Event of final response with operation number, status, and monotonic time. If only completion time is present, the status remains unknown.
+- Cancellation of waiting does not terminate the operation. RESET and connection closure release the record. A reused number receives a new generation.
 
-События можно проверять независимо от шифра. Нынешний stripped secure
-не предоставляет такой контракт внешнему наблюдателю. Ни фактический порядок
-ответов, ни таблица статусов примера не могут служить источником статуса.
+Events can be verified independently of the cipher. The current stripped secure does not provide such a contract to an external observer. Neither the actual response order nor the example status table can serve as a source of status.
 
-## Пассивный тест двух экземпляров secure
+## Passive test with two secure instances
 
-Запуск в корне проекта на Linux ARM64 или в Docker Desktop с готовым
-пакетом агента и сохранённым `secure` без адаптера
+Start at the project root on Linux ARM64 or in Docker Desktop with a pre-packaged agent and saved `secure` without adapter
 
 ```sh
 PAIR_SECURE_BIN="$PWD/target/pair.Cvtcwj/secure" \
@@ -422,198 +181,86 @@ RUST_AGENT_TEST_BUNDLE="$PWD/target/linux-arm64" \
 PAIR_H3_PASSIVE_STATS=1 sh scripts/test-pair.sh
 ```
 
-Это строгий тест. Если пропущен статус, после записи отчёта он возвращает
-ненулевой код. В каталоге `Results` остаются JSONL спанов, метаданные обоих
-процессов и `passive.json`. В нём `linked_requests` считает уникальные
-совпадения trace ID, клиентского span ID с родителем SERVER и пути.
-Поле `strict_error` хранит ошибку проверки. Для короткого запроса
-исходной фикстуры поле `request_bytes` равно null.
+This is a strict test. If the status is missed, after report generation it returns a non-zero exit code. In the `Results` directory, JSONL spans, metadata of both processes, and `passive.json` remain. In passive.json, `linked_requests` counts unique matches of trace ID, client span ID with parent SERVER, and paths. The `strict_error` field stores the validation error. For a short request from the original fixture, the `request_bytes` field is null.
 
-В `passive.json` каждый запуск содержит отдельные счётчики статусов.
-`client_correct` и `server_correct` учитывают совпадение роли, сервиса,
-идентификаторов, пути и кода с эталоном. `both_correct` считает обмены,
-в которых совпали обе стороны. `missing` учитывает отсутствующий спан
-или код, `wrong` — ошибочные данные, `duplicates` — несколько спанов
-одной стороны на ожидаемый trace ID. Один повтор исключает эту сторону
-из успешных. Итоги двух серий выводятся в строках `HTTP3_COVERAGE`.
-Строгая проверка по-прежнему требует правильных длительностей и статусов
-на обеих сторонах.
+In `passive.json` each run contains separate status counters. `client_correct` and `server_correct` count matches of role, service, identifier, path, and status code against the reference. `both_correct` counts exchanges where both sides match. `missing` accounts for missing span or code, `wrong` for erroneous data, `duplicates` for multiple spans from one side on an expected trace ID. A single duplicate excludes that side from successful exchanges. Results from two series are output in the `HTTP3_COVERAGE` lines. Strict validation still requires correct durations and statuses on both sides.
 
-Два процесса запущены из одной копии ELF с SHA-256 `9fec6f5c…6935a44`.
-Контейнер работает без внешней сети, с `--cap-drop=ALL`. Только клиент
-`secure` отправляет запросы. Сервер формирует ответы, клиент сверяет
-их байты внутри приложения. Входы эксперимента меняет тестовая обвязка
-перед запуском процессов. Агент не генерирует трафик.
+Two processes are launched from the same ELF copy with SHA-256 `9fec6f5c…6935a44`. The container runs without external network, with `--cap-drop=ALL`. Only the client `secure` sends requests. The server generates responses, and the client verifies their bytes within the application. The experiment's inputs change the test wrapper before process launch. The agent does not generate traffic.
 
-| Серия | Запуски | Связанные запросы | Статусы на обоих концах |
+| Series | Launches | Associated requests | Statuses on both ends |
 |---|---:|---:|---:|
-| Перестановки исходных GET | 24 | 96/96 | 0/96 |
-| Исходный GET и размеры 256, 512, 1024, 1152, 1280, 1450, 2048, 3072, 4096 байт, по три раза | 30 | 120/120 | 0/120 |
+| Permutations of original GET | 24 | 96/96 | 0/96 |
+| Original GET and sizes 256, 512, 1024, 1152, 1280, 1450, 2048, 3072, 4096 bytes, three times each | 30 | 120/120 | 0/120 |
 
-Во второй серии размер полного HEADERS меняется за счёт поля `x-test`.
-Путь и W3C-контекст сохраняются. Все 54 обмена по четыре соединения
-завершились на стороне приложений. В 108 отчётах процессов суммарно
-ноль потерь в очереди и экспортёре, ноль событий `responses`.
-Во всех 432 спанах отсутствует `http.response.status_code`.
+In the second series, the full HEADERS size changes due to the `x-test` field. The path and W3C context are preserved. All 54 exchanges over four connections completed on the application side. In 108 process reports, there were zero queue and exporter drops, zero `responses` events. In all 432 spans, the `http.response.status_code` is missing.
 
-### Результат после поддержки IMMEDIATE_ACK
+### Results after adding IMMEDIATE_ACK support
 
-В ревизии `b2fc42c` декодер пропускает однобайтный кадр
-[IMMEDIATE_ACK в Quinn](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/frame.rs#L697)
-и продолжает разбор со следующего кадра. Неизвестный тип по-прежнему
-останавливает разбор. В `sh scripts/test-quinn-replay.sh` тест получает
-ответы своих локальных узлов и добавляет синтетическое обрамление QUIC.
-Он подтверждает разбор 103 → 503 и отсутствие ложного завершения при FIN
-после одного 103 или обрыве HEADERS.
+In revision `b2fc42c`, the decoder skips a one-byte frame [IMMEDIATE_ACK in Quinn](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/frame.rs#L697) and continues parsing from the next frame. Unknown frame types still halt parsing. In `sh scripts/test-quinn-replay.sh`, the test receives responses from its local nodes and adds synthetic QUIC framing. It confirms parsing of 103 → 503 and absence of false termination upon FIN after a single 103 or HEADERS loss.
 
-В четырёх обычных сериях на Linux ARM64 использовался заново собранный
-`rust-agent-run` без дополнительных функций и сохранённые библиотеки
-агента. SHA-256 исходного `secure` и копий во всех прогонах совпал.
+On four regular series on Linux ARM64, a recompiled `rust-agent-run` without additional features and preserved agent libraries was used. The SHA-256 of the original `secure` and copies across all runs matched.
 
-| Артефакт | SHA-256 |
+| Artifact | SHA-256 |
 | --- | --- |
 | secure | `9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44` |
 | rust-agent-run | `5b3c25ad235e92d323bbc87cf2f7ede19f780bd4f30487f7d8e76ff89c3dab7c` |
 | libtls_preload.so | `719acd1264726a130b039e336a691c9cc8e247b6b74b738fe0091d9d016ca0b0` |
 
-| Четыре серии | Связано | Код CLIENT | Код SERVER | Оба кода |
+| Four series | Linked | CLIENT Code | SERVER Code | Both Codes |
 | --- | ---: | ---: | ---: | ---: |
-| Перестановки | 384/384 | 0/384 | 0/384 | 0/384 |
-| Изменение размера | 480/480 | 0/480 | 0/480 | 0/480 |
+| Permutations | 384/384 | 0/384 | 0/384 | 0/384 |
+| Size change | 480/480 | 0/480 | 0/480 | 0/480 |
 
-Клиент сверил ответы. У каждого из четырёх запросов в каждой серии
-перестановок эталонный код принимал каждое из четырёх значений по шесть раз.
-На обеих сторонах `responses=0`, потерь в очереди и экспортёре нет.
-Строгая проверка завершилась ошибкой во всех 54 запусках каждой серии.
+Client verified the responses. For each of the four requests in each series of permutations, the reference code took each of the four values six times. On both sides, `responses=0`, there are no losses in the queue or exporter. Strict verification failed in all 54 runs of each series.
 
-В отдельной временной сборке `rust-agent-run` с SHA-256
-`83cdf9a2e362185f3515b44ebffd7866c287bb41d6e61f0b5e819d3bf4ffc15a`
-агрегаты на входе `LiveDecoder` и после очереди чтения совпали.
-Входные события совпали по числу с `capture_stats.events_read`.
-На чтении клиента и записи сервера было по 1715 событий, из них
-по два распознанных финальных блока, без неподдержанных и усечённых
-кадров в этом направлении. Они пришлись на запуски с размерами запросов
-512 и 1152 байта. Это единичные наблюдения, зависимость от размера
-не установлена. Счётчики временной сборки не входят в релиз.
+In a separate temporary build `rust-agent-run` with SHA-256 `83cdf9a2e362185f3515b44ebffd7866c287bb41d6e61f0b5e819d3bf4ffc15a`, the aggregates at the input of `LiveDecoder` and after the queue reading were identical. The input events matched in count with `capture_stats.events_read`. There were 1715 events on client reading and server writing, including two recognized final blocks, with no unsupported or truncated frames in either direction. These occurred during requests of sizes 512 and 1152 bytes. These are isolated observations; a dependency on size has not been established. The build counters are not included in the release.
 
-На каждом конце оба наблюдения попали в `ambiguous_responses`.
-У четырёх одновременных запросов одинаковый StreamId 0, а общей метки
-соединения нет. Во всех сериях `envelopes=0` и `quinn_statuses=0`.
-Источник события с финальным кодом и идентичностью запроса не подтверждён.
-Агент сохраняет `response_unobserved` без кода. Причина отсутствия
-остальных ответов на входе парсера остаётся открытой.
+At each end, both observations ended up in `ambiguous_responses`. For four concurrent requests, the same StreamId 0 was used, with no common connection label. In all series, `envelopes=0` and `quinn_statuses=0`. The event source with final code and request identity is unverified. The agent retains `response_unobserved` without a code. The reason for the absence of other responses at the parser input remains unresolved.
 
-При `PAIR_AES_GCM=1 PAIR_JAEGER=1` проверка HTTP/3 в обоих направлениях
-завершилась ошибкой до экспорта в Jaeger. Отдельная матрица
-`sh scripts/test-jaeger-hierarchy.sh` подтвердила 18 деревьев и 79 спанов
-без сирот на тестовых данных.
+With `PAIR_AES_GCM=1 PAIR_JAEGER=1`, HTTP/3 validation in both directions failed before export to Jaeger. A separate matrix `sh scripts/test-jaeger-hierarchy.sh` confirmed 18 trees and 79 spans without orphans on test data.
 
-### Что видно по размерам
+### What the sizes reveal
 
-Тест опрашивает [счётчики интерфейса lo](https://docs.kernel.org/networking/statistics.html)
-в `/proc/net/dev`. В `deltas` записаны время с начала измерения в наносекундах,
-прирост числа принятых пакетов и прирост байтов. В `tail` попадают группы
-после последнего прироста от 1200 байт, разделённые паузами от 1 мс.
-Если групп не четыре или внутри группы за одно измерение прошло несколько
-пакетов, `tail` равен null. Это эвристика для сравнения серий. Счётчики
-общие для обоих направлений. Они не показывают содержимое, номер потока
-или границы HTTP-ответов. Опрос влияет на планирование потоков, поэтому
-данные не подходят для оценки накладных расходов агента.
+The test queries [interface lo statistics](https://docs.kernel.org/networking/statistics.html) from `/proc/net/dev`. The `deltas` contain timestamps in nanoseconds since the start of measurement, along with increments in packet count and byte count. The `tail` captures groups after an increment of 1200 bytes or more, separated by pauses of 1 ms. If fewer than four groups are detected or multiple packets pass through a single measurement within a group, `tail` is null. This is a heuristic for series comparison. The counters are shared between both directions. They do not show packet content, flow ID, or HTTP response boundaries. The polling affects flow scheduling, so the data is unsuitable for agent overhead evaluation.
 
-В контрольной серии 90 из 96 групп дали последовательность 62, 69, 66 байт.
-В 19 запусках она повторилась во всех четырёх группах. Среди этих 19
-перестановок на каждый URL пришлись все четыре статуса. Даже точное
-совпадение последовательностей размеров не отличает 200 от 304, 404 и 503.
+In the test series of 90 out of 96 groups, the sequence 62, 69, 66 bytes was observed. In 19 runs, this sequence repeated across all four groups. Among these 19 permutations, each URL attained all four status codes. Even exact matches of sequence sizes could not distinguish between 200, 304, 404, and 503.
 
-Для IPv4/UDP с обычным коротким заголовком QUIC в этой сборке и CID
-длиной 8 байт минимальные расходы составляют 54 байта. Это 20 байт IPv4,
-8 UDP, один байт флагов, 8 CID, минимум один байт номера пакета и
-16 байт тега. Поэтому при размерах 62, 69 и 66 на все кадры внутри
-отдельного пакета остаётся максимум 8, 15 и 12 байт соответственно.
-Во всех трёх случаях это меньше одного полного блока AES. Расчёт
-согласуется с пропуском на границе обработки полных блоков. Определить,
-какой именно пакет содержал HEADERS, по счётчикам нельзя.
-См. [формат 1-RTT](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.3.1)
-и [размер тега](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.3).
+For IPv4/UDP with a standard short header, QUIC in this build and 8-byte CID results in minimum overhead of 54 bytes. This comprises 20 bytes of IPv4, 8 bytes of UDP, one byte of flags, 8 bytes of CID, at least one byte of packet number, and 16 bytes of tag. Therefore, for sizes of 62, 69, and 66, respectively, a maximum of 8, 15, and 12 bytes remain for all frames within a single packet. In all three cases, this is less than one full AES block. The calculation aligns with the boundary throughput for full block processing. It is not possible to determine which specific packet contained HEADERS based on counters. See [format 1-RTT](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.3.1) and [tag size](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.3).
 
-### Почему в редких случаях группа начиналась с 71 байта
+### Why some groups started at 71 bytes
 
-После двух неоднозначных ответов повторили четыре серии в порядке
-«обычная, диагностическая, диагностическая, обычная» с теми же хешами
-из раздела выше. Два неизменённых `secure` выполнили ещё 864 обмена.
-Связались все 864 пары спанов, но в этих четырёх сериях обе стороны
-зарегистрировали по нулю `responses`, `envelopes` и `quinn_statuses`.
-Очередь и экспортёр не сообщили о потерях. Каждая серия вернула код 1.
+After two ambiguous responses, four series were repeated in the order "normal, diagnostic, diagnostic, normal" with the same hashes as mentioned above. Two unchanged `secure` parties performed another 864 exchanges. All 864 span pairs were connected, but in these four series, both sides recorded zero `responses`, `envelopes`, and `quinn_statuses`. The queue and exporter did not report any losses. Each series returned code 1.
 
-Вместе с пятью предыдущими сериями получилось 486 запусков по четыре
-соединения. В таблице запуск учитывается один раз. В первую строку
-попадает запуск, где хотя бы одна из четырёх групп `tail` начинается с 71.
+Together with the five previous series, this results in 486 runs, each with four connections. Each run is counted once in the table. A run is included in the first row if at least one of the four `tail` groups starts with 71.
 
-| Наблюдение в `passive.json` | Запуски | Запуски с распознанным ответом |
+| Observation in `passive.json` | Runs | Runs with recognized response |
 | --- | ---: | ---: |
-| 71 байт в начале группы | 2 | 2 |
-| 71 байт только в последующих позициях | 65 | 0 |
-| В группах нет 71 байта | 407 | 0 |
-| Группы не удалось разделить | 12 | 0 |
+| 71 bytes at the start of a group | 2 | 2 |
+| 71 bytes only in subsequent positions | 65 | 0 |
+| No 71 bytes in groups | 407 | 0 |
+| Groups could not be separated | 12 | 0 |
 
-Оба положительных наблюдения относятся к одной прежней диагностической
-серии. В каждом случае на клиенте и сервере было по одному
-`ambiguous_responses`. По агрегатам loopback нельзя доказать, что
-конкретная датаграмма содержала ответ, или установить его соединение.
+Both positive observations relate to the same previous diagnostic series. In each case, there was one `ambiguous_responses` on both the client and server. Aggregated loopback data cannot confirm that a specific datagram contained a response or establish the connection.
 
-**Контроль в памяти Quinn.** [Тест доставки ACK](../experiments/pair/tests/quinn_readiness/ack_delivery.rs)
-использует публичный API `quinn-proto 0.11.19` и виртуальное время. Он
-проверяет один двунаправленный поток с пятибайтным ответом и отдельные
-управляющие потоки. В момент отправки ответа тест проверяет, что Quinn
-сформировал одну датаграмму с одним STREAM, сравнивает счётчики ACK до
-и после отправки и сверяет полученные клиентом байты. В каждом из двух
-режимов передачи меток ECN тест перебирает задержки от 1 до 64 мс
-для кодов 200, 304, 404 и 503.
+**Memory control for Quinn.** [Test for ACK delivery](../experiments/pair/tests/quinn_readiness/ack_delivery.rs) uses the public API `quinn-proto 0.11.19` and virtual time. It checks one bidirectional stream with a five-byte response and separate control streams. At the moment of response transmission, the test verifies that Quinn forms one datagram with one STREAM, compares ACK counters before and after transmission, and validates the bytes received by the client. In each of the two ECN-tagging transmission modes, the test iterates over delays from 1 to 64 ms for HTTP status codes 200, 304, 404, and 503.
 
-| Что отправил Quinn | Байт в полезной нагрузке UDP | С IPv4 и UDP без опций |
+| What Quinn sent | Byte in UDP payload | With IPv4 and UDP without options |
 | --- | ---: | ---: |
-| STREAM без ACK | 34 | 62 |
-| STREAM с ACK без счётчиков ECN | 40 | 68 |
-| STREAM с ACK и счётчиками ECN | 43 | 71 |
+| STREAM without ACK | 34 | 62 |
+| STREAM with ACK without ECN counters | 40 | 68 |
+| STREAM with ACK and ECN counters | 43 | 71 |
 
-Воспроизведение — `sh scripts/test-quinn-replay.sh`, строки `QUINN_ACK`.
-В четырёх повторах (2048 обменов) на каждый код в каждом режиме пришлось
-по 26 отправок без ACK и 38 с ACK за один прогон. Тест проверяет наличие
-обоих вариантов, точные частоты зависят от реализации транспорта.
-[Quinn может добавить ACK к уже сформированным кадрам](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/mod.rs#L3406-L3433).
-Такое объединение объясняет разницу в девять байт в модели. Для реальных
-`secure` это остаётся гипотезой. Все четыре кода дали одинаковые размеры.
-Агент не использует размер или задержку для определения статуса.
+Replay — `sh scripts/test-quinn-replay.sh`, lines `QUINN_ACK`. In four runs (2048 exchanges), each code in each mode produced 26 transmissions without ACK and 38 with ACK per run. The test verifies the presence of both cases; exact frequencies depend on the transport implementation. [Quinn can append ACK to already-formed frames](https://github.com/quinn-rs/quinn/blob/8192ed399a26a6e8f0aba43d10ec8badaa5b905e/quinn-proto/src/connection/mod.rs#L3406-L3433). This frame merging explains the nine-byte difference in the model. For real `secure` this remains a hypothesis. All four codes produced identical sizes. The agent does not use size or delay to determine status.
 
-Тот же тест опрашивает `quinn_proto::Connection::poll()` после отправки
-ответа и до подтверждения доставки серверу. События установления соединения
-и отправки запроса отделены от ответа. В 512 обменах для каждого режима
-(без ACK, с ACK, с ACK и ECN) нашлась одна и та же последовательность
-для всех четырёх кодов. Клиент получил `Readable` для потока 0, сервер
-получил `Finished` для потока 0. Строки `QUINN_EVENTS` показывают
-совпадения. Тест отдельно сверяет байты, полученные клиентом. Даже если
-знать соединение, эти два оповещения и размер датаграммы не позволяют
-различить 200, 304, 404 и 503.
+The same test polls `quinn_proto::Connection::poll()` after sending a response and before the server confirms delivery. Connection establishment and request sending are separated from the response. In 512 exchanges per mode (without ACK, with ACK, with ACK and ECN), the same sequence was found for all four codes. The client received `Readable` for stream 0, the server received `Finished` for stream 0. The `QUINN_EVENTS` lines show matches. The test separately verifies the bytes received by the client. Even knowing the connection, these two notifications and the packet size do not allow distinguishing between 200, 304, 404, and 503.
 
-## Где пропадают короткие ответы AES-GCM
+## Where do short AES-GCM responses disappear?
 
-Для проверки запустите `sh scripts/test-quinn-response-size.sh` с собранным
-пакетом агента в `RUST_AGENT_TEST_BUNDLE`. Скрипт собирает только
-[контрольный пример Quinn](../experiments/pair/examples/quinn_response_size.rs).
-Два процесса обмениваются сообщениями через loopback. У каждого обмена одно
-соединение и один запрос. Это исключает конкуренцию за поток 0. Проверка
-сохраняет `coverage.json` в каталоге Results и завершается с ошибкой при
-пропуске любого статуса. Время и размер не используются для вычисления кода.
+To verify, run `sh scripts/test-quinn-response-size.sh` with the built agent bundle in `RUST_AGENT_TEST_BUNDLE`. The script collects only the [Quinn control example](../experiments/pair/examples/quinn_response_size.rs). Two processes exchange messages via loopback. Each exchange involves one connection and one request. This eliminates contention for stream 0. The verification saves `coverage.json` in the Results directory and fails if any status is skipped. Time and size are not used for code computation.
 
-На Linux ARM64 проверены 60 обменов с кодами 200, 304, 404 и 503.
-Длину HEADERS меняли добавлением поля `x`, задержку ответа перебирали
-отдельно (5, 10, 15, 20 и 55 мс). Клиент сверял байты ответа, а сервер
-передавал тесту разность счётчиков `Connection::stats()` до и после отправки.
-Во всех 60 замерах за этот интервал отправлены одна датаграмма и один STREAM.
-В таблице сгруппированы измеренные данные. При повторе состав групп может
-меняться из-за планирования ACK.
+On Linux ARM64, 60 exchanges with status codes 200, 304, 404, and 503 were tested. The length of HEADERS was varied by adding a field `x`, and the response delay was independently adjusted (5, 10, 15, 20, and 55 ms). The client verified the response bytes, while the server transmitted the difference of counters `Connection::stats()` before and after transmission. In all 60 measurements, one datagram and one STREAM were sent during the interval. The measured data are grouped in the table. The measurement groups may vary upon repetition due to ACK scheduling.
 
-| HEADERS, байт | Полезная нагрузка UDP, байт | ACK в датаграмме | Верный статус и на CLIENT, и на SERVER |
+| HEADERS, bytes | Payload UDP, bytes | ACK in datagram | Correct status on both CLIENT and SERVER |
 | ---: | ---: | ---: | ---: |
 | 5 | 34 | 0 | 0/16 |
 | 12 | 41 | 0 | 0/16 |
@@ -622,279 +269,144 @@ PAIR_H3_PASSIVE_STATS=1 sh scripts/test-pair.sh
 | 12 | 50 | 1 | 4/4 |
 | 13 | 51 | 1 | 5/5 |
 
-Без ACK переход от 12 к 13 байтам HEADERS при трёх байтах заголовка
-STREAM переводит размер данных с 15 на 16 байт. Результат согласуется
-с [границей полного блока датчика](#arm64-проверка-длины-на-входе-датчика).
-Пятибайтный ответ тоже наблюдается, если в ту же датаграмму попадает ACK
-со счётчиками ECN. Это объясняет, почему короткий ответ может пропасть
-даже при единственном запросе. Числа относятся к этой версии Quinn и
-этому примеру. Они не устанавливают состав каждого пакета `secure`.
+Without ACK, transition from 12 to 13 bytes of HEADERS upon three bytes of STREAM headers increases data size from 15 to 16 bytes. The result aligns with [the boundary of full block sensor length](#arm64-sensor-input-length-check). A five-byte response is also observed if an ACK with ECN counters is received in the same datagram. This explains why a short response may be lost even with a single request. The numbers refer to this version of Quinn and this example. They do not specify the composition of each `secure` packet.
 
-Отдельно проверены два неизменённых `secure` с исправлением привязки
-статуса после уточнения соединения. Связаны 216 из 216 пар запросов,
-на каждом конце 0 из 216 статусов. В 108 отчётах `responses`, `envelopes`,
-`quinn_statuses` и потери в буфере и экспортёре равны нулю. Все 54 строгие
-проверки завершились ошибкой. Даже при получении короткого ответа для
-четырёх параллельных соединений остаётся необходимой однозначная привязка
-к запросу.
+Individually verified two unchanged `secure` cases with status binding correction after connection confirmation. 216 out of 216 request pairs linked, with 0 out of 216 statuses at each end. In 108 `responses` reports, `envelopes`, `quinn_statuses`, and buffer/exporter losses are zero. All 54 strict checks ended in error. Even with receiving a short response for four parallel connections, a unique binding to the request remains necessary.
 
-### Короткий ответ после кадра DATAGRAM
+### Short response after a DATAGRAM frame
 
-В `quinn-proto 0.11.19` при заполнении пакета кадр DATAGRAM может идти
-перед STREAM. Раньше на этом месте декодер прекращал разбор. Теперь он
-пропускает DATAGRAM с указанной длиной и продолжает разбор со следующего
-кадра. Без длины DATAGRAM занимает весь остаток пакета. Также поддержан
-`ACK_FREQUENCY` с четырьмя целыми переменной длины. Усечённые и неизвестные
-кадры по-прежнему останавливают разбор.
+In `quinn-proto 0.11.19`, when packing, a DATAGRAM frame may appear before a STREAM frame. Previously, the decoder would stop parsing at this point. Now it passes through the DATAGRAM with specified length and continues parsing from the next frame. Without a length, the DATAGRAM occupies the remaining packet payload. Also supported is `ACK_FREQUENCY` with four integer length fields. Truncated and unknown frames still cause parsing to stop.
 
-Отдельный режим [теста размеров](../scripts/test-quinn-response-size.sh)
-проверяет этот случай на локальном примере Quinn с AES-128-GCM.
+A separate test mode [test size](../scripts/test-quinn-response-size.sh) checks this case on a local Quinn example with AES-128-GCM.
 
 ```sh
 PAIR_QUINN_DATAGRAM=1 sh scripts/test-quinn-response-size.sh
 ```
 
-Пример использует однопоточный исполнитель, чтобы поставить DATAGRAM и
-пятибайтный ответ в очередь до следующего опроса соединения. Содержимое
-DATAGRAM имитирует STREAM с кодом 200. Клиент отдельно проверяет обе
-доставки. Счётчики Quinn должны подтвердить одну UDP-датаграмму, один
-DATAGRAM и один STREAM. Проверяющий код сверяет фактические статусы
-CLIENT и SERVER с ожидаемыми 200, 304, 404 и 503.
+The example uses a single-threaded executor to place a DATAGRAM and a five-byte response in the queue prior to the next connection probe. The DATAGRAM content simulates a STREAM with status code 200. The client separately verifies both deliveries. Quinn counters should confirm one UDP datagram, one DATAGRAM, and one STREAM. The verification code compares actual CLIENT and SERVER statuses against expected values of 200, 304, 404, and 503.
 
-| Linux ARM64 | Обмены без ACK, 44 байта UDP | Обмены с ACK, 53 байта UDP |
+| Linux ARM64 | Ackless exchanges, 44 bytes UDP | Acknowledged exchanges, 53 bytes UDP |
 | --- | ---: | ---: |
-| Агент `2ec32f0` | 0/16 | 0/4 |
-| С исправленным декодером | 16/16 | 4/4 |
+| Agent `2ec32f0` | 0/16 | 0/4 |
+| With fixed decoder | 16/16 | 4/4 |
 
-Кадр DATAGRAM добавляет десять байт и меняет размер пакета. Этот опыт
-изолирует ошибку разбора уже наблюдаемого пакета. Обычный режим теста
-сохранил все 60 проверок без дополнительного кадра. В повторном прогоне
-без ACK потеряны все 15 пятибайтных ответов, с ACK получены все 5.
-На паре исходных `secure` связаны 216/216 запросов, получено 0/216
-финальных статусов на каждой стороне. Приложение `secure` не отправляет
-DATAGRAM. Его бинарник и порядок обмена остались прежними.
+DATAGRAM frame adds ten bytes and modifies the packet size. This test isolates the error in parsing an already observed packet. The normal test mode preserved all 60 checks without an additional frame. In the retry without ACK, all 15 five-byte responses were lost, while with ACK all 5 were received. On the pair of original `secure` there were 216/216 requests, 0/216 final statuses received on each side. The application `secure` does not send DATAGRAM. Its binary and exchange order remained unchanged.
 
-## Проверка входа декодера на прямом обмене
+## Checking decoder input during a direct exchange
 
-В контрольном прогоне Linux ARM64 оба процесса использовали один и тот же
-stripped secure с SHA-256, указанным выше. Временная диагностика до очереди
-чтения считала события, содержащие целиком одну из четырёх заранее известных
-пятибайтных последовательностей ответа из secure.rs. Содержимое событий
-не записывалось. В релизную сборку эта диагностика не входит.
+In the control run on Linux ARM64, both processes used the same stripped secure with SHA-256, as mentioned above. Temporal diagnosis before the read queue counted events containing entirely one of four pre-defined five-byte response sequences from secure.rs. The event contents were not recorded. In the release build, this diagnosis is not included.
 
-| Режим | События двух процессов в обоих направлениях | События с полным ответом фикстуры |
+| Mode | Events from two processes in both directions | Events with full fixture response |
 | --- | ---: | ---: |
 | AES-128-GCM | 405 | 0 |
 | ChaCha20-Poly1305 | 464 | 16 |
 
-Во втором случае восемь ответов видны на отправке и приёме. Поиск целой
-последовательности не исключает разбиения между событиями. Маршрутизированных
-событий QUIC на AES-128-GCM не было. По размеру пакета, номеру потока или
-порядку завершения достоверно определить статус нельзя.
+In the second case, eight responses are visible on both send and receive. The search for a complete sequence does not exclude splitting between events. There were no routed events QUIC on AES-128-GCM. Based on packet size, flow ID, or completion order, the status cannot be reliably determined.
 
-Отдельно исправлен разбор STREAM после кадров управления потоком и проверки
-пути из [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html#section-19).
-Проверка с обрезанными кадрами и непрозрачными данными PATH_CHALLENGE
-исключает интерпретацию содержимого управляющего кадра как ответа.
+Separately fixed the parsing of STREAM after flow control frames and path validation according to [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html#section-19). Path_CHALLENGE validation with truncated frames and opaque data excludes interpreting the content of a control frame as a response.
 
-## ARM64. Проверка длины на входе датчика
+## ARM64 sensor input length check
 
-Контрольный secure с указанным выше SHA-256, ring 0.17.14. Два процесса,
-четыре соединения в каждом направлении. Без адаптера, шлюза и тестового
-участника. Временная сборка датчика считала вызовы с нулевой и ненулевой
-длиной. В сборку релиза эта диагностика не включена.
+Control secure with the above SHA-256, ring 0.17.14. Two processes, four connections in each direction. Without adapter, gateway, and test participant. The time-based sensor assembly counted calls with zero and non-zero lengths. This diagnostic is not included in the release build.
 
-В ring функция in_out_whole_block_bits в src/aead/gcm.rs отбрасывает
-неполный блок. В src/aead/aes_gcm/aarch64.rs обе ветки требуют ненулевой
-длины полных блоков. В src/aead/aes_gcm.rs остаток обрабатывается отдельно.
-В контрольном прогоне зарегистрировано 276 вызовов с ненулевой длиной
-и ни одного с нулевой на четырёх процессах суммарно. Это счётчики операций,
-не количество HTTP-запросов. Отдельная операция короче блока не создаёт
-события на этой границе. Нельзя считать длину HTTP/3 HEADERS полной длиной
-пакета, так как в нём могут присутствовать другие кадры.
+In the ring function in_out_whole_block_bits in src/aead/gcm.rs, an incomplete block is truncated. Both branches in src/aead/aes_gcm/aarch64.rs require a non-zero length of complete blocks. In src/aead/aes_gcm.rs, the remainder is processed separately. In the test run, 276 calls with non-zero length were recorded and zero calls with zero length were observed across four processes in total. These are operation counters, not the number of HTTP requests. A separate operation shorter than a block does not generate an event at this boundary. The length of HTTP/3 HEADERS cannot be considered the full packet length, as other frames may be present.
 
-В sensors/tls-preload/src/tls_preload.c на ARM64 три вызова emit_event
-добавляют 15 байт к заявленной длине. Экспериментальные сборки только
-уменьшали длину. Контрольный бинарник и формат запросов не менялись.
+In sensors/capture/tls-preload/src/tls_preload.c on ARM64, three calls to emit_event add 15 bytes to the declared length. Experimental builds only reduced the length; the control binary and request format remained unchanged.
 
-| Вариант | Распознано на клиенте | Распознано на сервере | Получено ответов |
+| Variant | Recognized on client | Recognized on server | Responses received |
 | --- | ---: | ---: | ---: |
-| До исправления | 8 | 8 | 0 |
-| Ограничено чтение | 8 | 0 | 0 |
-| Ограничена запись | 0 | 8 | 0 |
-| Ограничены оба направления | 0 | 0 | 0 |
+| Before fix | 8 | 8 | 0 |
+| Reading limited | 8 | 0 | 0 |
+| Writing limited | 0 | 8 | 0 |
+| Both directions limited | 0 | 0 | 0 |
 
-Следовательно, результат 8/8 для запросов этой фикстуры зависит от
-доступа за пределами длины полных блоков. Размер выделенного буфера этим
-опытом не установлен. Нет доказательства, что дополнительные байты всегда
-доступны и принадлежат текущей операции. Это риск чтения посторонних данных
-и падения процесса. Увеличение буфера очереди проблему не решит.
+Therefore, the 8/8 result for requests from this fixture depends on access beyond the length of full blocks. The size of the allocated buffer is not established by this test. There is no evidence that additional bytes are always accessible and belong to the current operation. This poses a risk of reading foreign data and process crash. Increasing the queue buffer will not resolve the issue.
 
-## После исправления границ
+## After fixing the boundaries
 
-Оба сенсора ARM64 ограничивают чтение заявленной длиной и не хранят
-указатель на буфер до следующей операции. В автономном тесте preload
-за буфером находится недоступная страница. До исправления тест завершался
-SIGSEGV, после исправления проходят обе проверки границ для размеров
-0, 16, 32, 48 и 64 байта.
+Both ARM64 sensors limit read length to the declared size and do not store a buffer pointer beyond the next operation. In the standalone test, the page following the buffer is inaccessible. Before the fix, the test terminated with SIGSEGV; after the fix, both boundary checks for sizes 0, 16, 32, 48, and 64 bytes pass successfully.
 
-До поддержки точного остатка обмен secure ↔ secure с AES-128-GCM давал по четыре наблюдения
-частичных заголовков на каждом конце в каждом направлении. Для этого
-бинарника тест PAIR_REQUEST_ONLY тогда не проходил. Прошлые 8/8
-связанных трейсов не являются поддерживаемым результатом.
+Before support for exact remainder, secure ↔ secure AES-128-GCM exchange produced four partial header observations per end in each direction. For this binary, the PAIR_REQUEST_ONLY test failed. Previous 8/8 associated traces are not a supported outcome.
 
-Поле capture_stats.http3.fallback_partial_headers считает наблюдения
-начала HEADERS без маршрута, когда доступна начальная статическая запись
-метода QPACK, а заявленная длина превышает доступную. Счётчик может
-включать фрагменты и повторы. Он не измеряет уникальные запросы, статусы
-или длительность.
+The capture_stats.http3.fallback_partial_headers field counts observations of HEADERS without a route when an initial static QPACK method record is available and the declared length exceeds the available space. This counter may include fragments and duplicates. It does not measure unique requests, statuses, or duration.
 
-## Сохранение усечённого запроса с полным traceparent
+## Retaining a truncated request with a complete traceparent
 
-В резервном пути `rustls_trampoline` без маршрута QUIC декодер теперь
-разбирает завершённые поля QPACK из усечённого STREAM/HEADERS и сохраняет
-запрос только в том случае, если до точки обрыва целиком присутствуют
-`:method`, `:path` и валидный W3C `traceparent`. Неполный `traceparent`,
-отсутствие `traceparent` или повреждённое кодирование Хаффмана по-прежнему
-отклоняются.
+In the fallback path `rustls_trampoline` without a QUIC route, the decoder now parses completed QPACK fields from truncated STREAM/HEADERS and retains the request only if the `:method`, `:path`, and valid W3C `traceparent` are fully present up to the point of termination. Incomplete `traceparent`, absence of `traceparent`, or corrupted Huffman encoding are still rejected.
 
-Атрибут `agent.http3.partial_headers=true` отличает спаны, восстановленные
-из неполного блока. Для них декодер требует единственный полный
-`traceparent` версии 00 длиной 55 символов, метод и путь. Динамические
-ссылки QPACK, повторяющиеся поля контекста и `:status` исключают такое
-восстановление. Отдельный атрибут `agent.response_observed=false`
-показывает, что агент не увидел ответ.
+The `agent.http3.partial_headers=true` attribute distinguishes spans reconstructed from an incomplete block. For such spans, the decoder requires a single complete `traceparent` version 00 of 55 characters, including method and path. Dynamic QPACK references, repeated context fields, and `:status` exclude such reconstruction. The separate attribute `agent.response_observed=false` indicates that the agent did not observe a response.
 
-Сравнение до поддержки точного остатка на одном и том же stripped-бинарнике `secure`
-(`SHA-256 9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44`)
-для запросов одинаковой длины с разным порядком полей (безопасные границы
-ARM64-сенсоров сохранены):
+Comparison prior to support for exact remainder on the same stripped binary `secure` (`SHA-256 9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44`) for requests of identical length with different field orders (secure ARM64-sensor boundaries preserved):
 
-| Порядок полей в фикстуре | Длина запросов | `fallback_partial_headers` | Связанных трейсов (`PAIR_REQUEST_ONLY`) | Jaeger (`PAIR_JAEGER=1`) |
+| Field order in fixture | Request length | `fallback_partial_headers` | Associated traces (`PAIR_REQUEST_ONLY`) | Jaeger (`PAIR_JAEGER=1`) |
 | --- | --- | ---: | ---: | --- |
-| Исходный (`:authority` → `traceparent`) | без изменений | 4 + 4 на направление | 0/8 | не проходит |
-| `PAIR_H3_HEADER_ORDER=traceparent_first` (`traceparent` → `:authority`) | та же | 4 + 4 на направление | 8/8 (`incomplete=4`, `response_unobserved`) | `JAEGER_H3_REQUEST_ONLY_OK` (8 + 8) |
+| Original (`:authority` → `traceparent`) | unchanged | 4 + 4 per direction | 0/8 | fails |
+| `PAIR_H3_HEADER_ORDER=traceparent_first` (`traceparent` → `:authority`) | same | 4 + 4 per direction | 8/8 (`incomplete=4`, `response_unobserved`) | `JAEGER_H3_REQUEST_ONLY_OK` (8 + 8) |
 
-Исходный тест `PAIR_REQUEST_ONLY=1` без поддержки остатка падал на
-ARM64, когда `traceparent` находится в хвосте пакета и сам обрезается на
-границе 16-байтного блока. Результаты после исправления приведены ниже.
+Original test `PAIR_REQUEST_ONLY=1` without partial support failed on ARM64 when `traceparent` is at the end of the packet and gets truncated at the 16-byte block boundary. Results after the fix are provided below.
 
-## ARM64 AES-GCM. Точный остаток через ctr32 и gmult
+## ARM64 AES-GCM — Computing the exact remainder using ctr32 and gmult
 
-В `ring 0.17.14` остаток короче блока обрабатывается в `seal_finish` и
-`open_finish`: `aes_hw_ctr32_encrypt_blocks` с одним блоком и
-`gcm_gmult_clmul`. Датчики ARM64 (`tls-preload`, `static-sensor`) теперь
-ставят трамплины и на эти две функции. Целые блоки копируются в ограниченный
-буфер потока в момент вызова ядра. Блок остатка берётся из `in` при шифровании
-и из `out` при расшифровании. Точная длина вычисляется в последнем
-`gcm_gmult_clmul` (`pre_finish`) как `be64(xi[8..16] ^ xi_prev[8..16]) >> 3`.
-Хвост после настоящей длины (нули или keystream) не передаётся.
+In `ring 0.17.14`, the shorter-than-block remainder is processed in `seal_finish` and `open_finish`: `aes_hw_ctr32_encrypt_blocks` with one block and `gcm_gmult_clmul`. ARM64 sensors (`tls-preload`, `static-sensor`) now set traps for these two functions. Full blocks are copied into a bounded stream buffer at kernel invocation time. The remainder block is taken from `in` during encryption and from `out` during decryption. Exact length is computed in the final `gcm_gmult_clmul` (`pre_finish`) as `be64(xi[8..16] ^ xi_prev[8..16]) >> 3`. Data after the true length (zeros or keystream) is not transmitted.
 
-`ring` передаёт `gcm::Context`, а с ним и `Xi`, в `*_finish` по значению. Адрес
-`Xi` меняется между вызовами, поэтому сопоставление идёт по `htable` и
-содержимому `Xi`, но не по указателю. Это нашлось в первом прогоне на
-контрольном secure: до исправления счётчик `fallback_partial_headers` не менялся.
+`ring` passes `gcm::Context`, and with it `Xi`, to `*_finish` by value. The address of `Xi` changes between calls, so the mapping is done via `htable` and the content of `Xi`, not by pointer. This was found in the first run on the control secure: before the fix, the counter `fallback_partial_headers` did not change.
 
-Ограничения. Операции короче 16 байт ядро не вызывают, остаток для них не
-захватывается. Если хуки ctr32 или gmult не найдены, или длина больше
-`CAP - 16`, датчик возвращается к целым блокам. Привязка ответов к соединению
-без наблюдателя rustls по-прежнему не решена.
+Limitations. Kernel operations shorter than 16 bytes do not trigger, and the remainder for them is not captured. If hooks ctr32 or gmult are not found, or the length exceeds `CAP - 16`, the sensor falls back to full blocks. Mapping responses to the connection without an observer in rustls is still not resolved.
 
-Результат на контрольном stripped secure (SHA-256
-9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44), исходный
-порядок полей, тест не ослаблен:
+Result on control stripped secure (SHA-256 9fec6f5c0ab68d98592d44f5b6a048ffc940db4f0974262ffd9fe3cbd6935a44), original field order, test not weakened:
 
-| Проверка | Результат |
+| Check | Result |
 | --- | --- |
-| `PAIR_REQUEST_ONLY=1`, AES-128-GCM, оба направления | 4/4 + 4/4, `fallback_partial_headers` = 0 |
-| `PAIR_REQUEST_ONLY=1 PAIR_JAEGER=1` | A: 8 трейсов, B: 8 трейсов |
-| `scripts/test-pair.sh` целиком (ChaCha20 и AES-GCM) | пройден |
-| `scripts/test-fast.sh` | пройден |
-| `scripts/test-jaeger-hierarchy.sh` | 14 трейсов, 58 спанов, 0 сирот |
-| `PAIR_SECURE_BIN=<secure> PAIR_AES_GCM=1`, строгая проверка без SDK | 8/8 запросов, 0/8 завершённых обменов, тест падает |
+| `PAIR_REQUEST_ONLY=1`, AES-128-GCM, both directions | 4/4 + 4/4, `fallback_partial_headers` = 0 |
+| `PAIR_REQUEST_ONLY=1 PAIR_JAEGER=1` | A: 8 traces, B: 8 traces |
+| `scripts/test-pair.sh` fully (ChaCha20 and AES-GCM) | passed |
+| `scripts/test-fast.sh` | passed |
+| `scripts/test-jaeger-hierarchy.sh` | 14 traces, 58 spans, 0 orphans |
+| `PAIR_SECURE_BIN=<secure> PAIR_AES_GCM=1`, strict validation without SDK | 8/8 requests, 0/8 completed exchanges, test fails |
 
-### Конкуренция потоков в ARM64-сенсорах
+### Thread contention in ARM64 sensors
 
-Оба сенсора используют общий код из `sensors/static-sensor/src/arm64_gcm.h`.
-На 16 буферов могут претендовать несколько потоков. Поток, которому
-достался занятый буфер, пропускает сборку остатка и передаёт только свои
-целые блоки. Он не ждёт освобождения буфера.
+Both sensors use the same code from `sensors/capture/static-sensor/src/arm64_gcm.h`. On 16 buffers, multiple threads may contend. A thread that acquires an occupied buffer skips the remainder processing and passes only its complete blocks. It does not wait for buffer release.
 
-Во время записи, чтения и отправки события буфер принадлежит одному потоку.
-Между вызовами незавершённая операция получает номер поколения. Если с тех пор
-прошло больше 1024 попыток захвата или приостановок во всех буферах, другой
-поток может занять такой буфер. Старые данные отбрасываются. Это ограничение
-по числу операций, поэтому при высокой нагрузке возможна потеря события даже
-у работающего потока. Буфер, оставшийся занятым при аварийном выходе внутри
-критической секции, не переиспользуется до завершения процесса.
+During recording, reading, and event delivery, the buffer belongs to a single thread. Between calls, an incomplete operation acquires a generation number. If more than 1024 capture or suspension attempts have occurred across all buffers since then, another thread may take such a buffer. Old data is discarded. This operation limit may result in event loss even for an active thread under high load. A buffer left occupied during an emergency exit within a critical section is not reused until the process completes.
 
-В `scripts/test-fast.sh` тест принудительно сводит потоки к одному буферу,
-проверяет содержимое каждого события, повторное занятие устаревшего буфера
-и сохранение исключительного доступа при задержке записи. Проверка
-статического сенсора в этом наборе ограничена компиляцией. Тест с двумя
-процессами `secure` проверяет вариант с `LD_PRELOAD`.
+In `scripts/test-fast.sh`, the test forces threads to share a single buffer. It checks each event's contents, reuse of a stale buffer, and exclusive access during a delayed write. This suite only checks that the static sensor compiles. The test with two `secure` processes covers the `LD_PRELOAD` variant.
 
-### Диагностика коротких ответов
+### Diagnosing short responses
 
-Декодер продолжает разбор пакета после RESET_STREAM, STOP_SENDING,
-CRYPTO и NEW_TOKEN согласно [RFC 9000, разделы 19.4–19.7](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.4).
-Он пропускает содержимое CRYPTO и NEW_TOKEN по объявленной длине.
-При обрыве такого поля разбор пакета останавливается.
+The decoder continues parsing the packet after RESET_STREAM, STOP_SENDING, CRYPTO, and NEW_TOKEN according to [RFC 9000, sections 19.4–19.7](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.4). It skips the content of CRYPTO and NEW_TOKEN based on the declared length. Parsing stops upon loss of such a field.
 
-В `capture_stats.http3` счётчик `responses` учитывает распознанные финальные
-статусы, включая повторные наблюдения. Каждый из них попадает в одну группу.
+In `capture_stats.http3`, the `responses` counter accounts for recognized final status codes, including duplicates. Each entry is grouped under one category.
 
-| Счётчик | Значение |
+| Counter | Value |
 | --- | --- |
-| `completed` | Ответ привязан к запросу |
-| `ambiguous_responses` | Несколько запросов подходят по направлению и номеру потока |
-| `guarded_responses` | Действует защита от запоздалого ответа после истечения срока ожидания |
-| `unmatched_responses` | Подходящий запрос отсутствует |
+| `completed` | Response is tied to a request |
+| `ambiguous_responses` | Multiple requests match in direction and stream ID |
+| `guarded_responses` | Guard against late response after timeout expiration |
+| `unmatched_responses` | Matching request is absent |
 
-Если `responses` равен нулю, до этапа сопоставления не дошёл ни один
-распознанный финальный статус. Это само по себе не доказывает, что приложение
-не получило ответ. В тесте `secure` получение проверяет сам клиент.
+If `responses` is zero, no matched final status reached before the matching stage. This alone does not prove that the application did not receive a response. In the test `secure`, the client itself is responsible for verification.
 
-## Проверка влияния планирования на ARM64
+## Testing the impact of scheduling on ARM64
 
-Проверен агент `ab42fc3` на Linux ARM64. В каждом из десяти запусков
-проверен SHA-256 копии `secure` из каталога результатов. Во всех случаях
-он совпал с контрольным хешем в начале документа. Бинарник работал с двумя
-потоками Tokio. Порядок полей запроса и содержимое ответа не менялись.
+The agent `ab42fc3` was tested on Linux ARM64. In each of ten runs, the SHA-256 hash of the `secure` copy from the results directory was verified. In all cases, it matched the reference hash at the beginning of the document. The binary operated with two Tokio threads. The order of request fields and response content remained unchanged.
 
-Для воспроизведения укажите абсолютный путь к контрольному файлу и выполните
-пять запусков для каждого режима. Во втором режиме добавьте `--cpuset-cpus=0`
-к вызову `docker run` с тестовым приложением в локальной копии скрипта.
-Сохраните скрипт рядом с исходным, чтобы относительные пути остались верными.
+To reproduce, specify the absolute path to the reference file and run five executions for each mode. In the second mode, add `--cpuset-cpus=0` to the `docker run` command for the test application using the local script copy. Save the script alongside the original source to ensure relative paths remain valid.
 
 ```sh
 PAIR_SECURE_BIN="$PWD/target/pair.Cvtcwj/secure" PAIR_AES_GCM=0 \
   PAIR_REQUEST_ONLY=0 PAIR_PEER_CHECK=0 PAIR_JAEGER=0 sh scripts/test-pair.sh
 ```
 
-Здесь `PAIR_AES_GCM=0` запускает оба шифра. Каждый запуск завершился
-ошибкой только в `aes-h3-forward` и `aes-h3-reverse`. Клиент проверил
-полученные байты во всех случаях. В таблице обмен учитывается один раз
-по связанной паре CLIENT → SERVER, по четыре соединения в каждом направлении.
+Here `PAIR_AES_GCM=0` enables both ciphers. Each run ended in error only for `aes-h3-forward` and `aes-h3-reverse`. The client verified the received bytes in all cases. In the table, exchange is counted once per associated pair CLIENT → SERVER, with four connections in each direction.
 
-| Доступные CPU | Шифр | Связанные запросы | Верный статус на обоих концах |
+| Available CPU | Cipher | Associated requests | Correct status on both ends |
 | --- | --- | ---: | ---: |
 | 10 | AES-128-GCM | 40/40 | 0/40 |
 | 1 | AES-128-GCM | 40/40 | 0/40 |
 | 10 | ChaCha20-Poly1305 | 40/40 | 40/40 |
 | 1 | ChaCha20-Poly1305 | 40/40 | 40/40 |
 
-Во всех 80 файлах метаданных нет потерь в кольцевом буфере и экспортёре.
-У AES-GCM равны нулю `responses`, `envelopes` и все три счётчика
-несопоставленных ответов. У всех таких спанов `response_unobserved`,
-нулевая длительность и отсутствует статус. Изменение количества доступных
-CPU не устранило потерю. Эти измерения не устанавливают размер каждого
-QUIC-пакета и не исключают влияние других режимов нагрузки.
+In all 80 metadata files, there are no losses in the ring buffer and exporter. For AES-GCM, the `responses`, `envelopes`, and all three counters of non-matching responses are zero. For all such spans, `response_unobserved` is zero duration and has no status. Changing the number of available CPUs did not resolve the loss. These measurements do not establish the size of each QUIC packet and do not rule out the impact of other load modes.
 
-Дерево зависимостей Linux ARM64 для `--no-default-features` подтверждает
-отсутствие `qlog` в quinn-proto 0.11.19. В этой версии даже событие
-`PacketSent` в `src/connection/qlog.rs` содержит сведения о пакете без
-HTTP-статуса. В тесте все четыре статуса занимают одинаковое число байт.
-Для полноценного результата агенту нужны два наблюдаемых факта — финальный
-статус и принадлежность ответа конкретному соединению и потоку. В этой
-сборке доступного штатного источника обоих фактов для AES-GCM не найдено.
+The Linux ARM64 dependency tree for `--no-default-features` confirms the absence of `qlog` in quinn-proto 0.11.19. In this version, even the `PacketSent` event in `src/connection/qlog.rs` contains packet metadata without an HTTP status. In the test, all four status codes occupy the same number of bytes. For a complete result, the agent requires two observable facts: the final status and the assignment of the response to a specific connection and stream. In this build, no standard source provides both facts for AES-GCM.

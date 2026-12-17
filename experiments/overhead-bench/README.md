@@ -1,99 +1,67 @@
-# Бенчмарк overhead и OTLP traces + metrics (520 HTTPS HTTP/2 запросов)
+# Measuring overhead and exporting OTLP traces and metrics (520 HTTPS requests over HTTP/2)
 
 ```sh
-# Подготовить stripped-приложение в Docker volume, если его там ещё нет
+# Prepare stripped application in Docker volume if it's not there yet
 sh experiments/rust-runtime-probe/run.sh
 sh build-release.sh
 sh experiments/overhead-bench/run.sh > experiments/overhead-bench/results.jsonl
 ```
 
-100% непривилегированный Docker Linux ARM64 (`--network none --read-only --tmpfs /tmp:exec`).
-Стенд: тихий `stripped` Axum/Hyper/h2/rustls (`/target/rrp/stripped`), 1 прогревочный
-раунд + 40 измерительных раундов по 13 параллельных HTTPS HTTP/2 запросов (520
-измерительных / 533 всего). Скрипт загружает runner и сенсоры из `target/dist/rust-agent-linux-$arch`.
-Проверяется доставка ровно 533 спанов SERVER. Счётчик `otlp.spans` включает также
-аномалии рантайма и должен совпасть с `export_stats.exported`.
+100% non-privileged Docker Linux ARM64 (`--network none --read-only --tmpfs /tmp:exec`). Test setup: quiet `stripped` Axum/Hyper/h2/rustls (`/target/rrp/stripped`), 1 warm-up round + 40 measurement rounds with 13 parallel HTTPS HTTP/2 requests (520 measurement / 533 total). Script loads runner and sensors from `target/dist/rust-agent-linux-$arch`. Exactly 533 spans SERVER delivery is verified. The `otlp.spans` counter includes runtime anomalies and must match `export_stats.exported`.
 
-## Диагностика потерь
+## Diagnostics of losses
 
-При запуске через `rust-agent-run --meta-out meta.json` в итоговой записи доступны:
+When launched via `rust-agent-run --meta-out meta.json`, the final record includes:
 
-- `capture_stats.events_read` — сколько событий получил поток чтения сенсора.
-- `capture_stats.spans_decoded` — сколько спанов сформировал этот декодер до сэмплирования, включая завершение процесса.
-- `capture_stats.ring_dropped` — последнее полученное число событий, отброшенных кольцевыми буферами C-сенсора. При аварийном завершении последние изменения могут не дойти. Для статического пути значение равно `null`.
-- `export_stats.dropped` — сколько спанов отклонила очередь экспортёра для всех источников.
+- `capture_stats.events_read` — number of events received from the sensor read stream.
+- `capture_stats.spans_decoded` — number of spans decoded by this decoder before sampling, including span completion.
+- `capture_stats.ring_dropped` — last recorded number of events dropped by C-sensor ring buffers. Changes at process failure may not be propagated. For static path, value is `null`.
+- `export_stats.dropped` — number of spans dropped by the exporter queue for all sources.
 
-У одного запроса может быть несколько событий. Числа отброшенных событий и спанов нельзя складывать. Если поток чтения не запускался или его статистика недоступна, `capture_stats` равен `null`.
+A single request can have multiple events. The number of dropped events and spans cannot be summed. If the reading stream was not started or its statistics are unavailable, `capture_stats` is `null`.
 
-## Исторические результаты
+## Historical results
 
-Исходный замер — [results.jsonl](results.jsonl).
+Original measurement — [results.jsonl](results.jsonl).
 
-| Метрика | Baseline (без агента) | `rust-agent-run` (OTLP traces + metrics) | Разница |
+| Metric | Baseline (without agent) | `rust-agent-run` (OTLP traces + metrics) | Difference |
 |---|---:|---:|---|
-| `round_p50_ms` (раунд из 13 запросов) | 98.08 мс | 98.29 мс | **+0.21 мс (+0.2%)** |
-| `round_p95_ms` | 102.32 мс | 103.30 мс | **+0.98 мс (+0.96%)** |
-| `round_p99_ms` | 102.77 мс | 103.34 мс | **+0.57 мс (+0.55%)** |
-| Throughput | 135.7 req/s | 140.2 req/s | в пределах шума |
-| RSS сервера | 5.2 МБ | 8.8 МБ | +3.6 МБ (`.so` в памяти) |
-| RSS процесса `rust-agent-run` | — | **4.0 МБ** (`3988 КБ`) | — |
-| OTLP `/v1/traces` | — | **533 / 533 span** (19 батчей) | 0 потерь, 0 ошибок |
-| OTLP `/v1/metrics` | — | **4 снимка (148 метрик)** | 0 потерь, 0 ошибок |
+| `round_p50_ms` (round from 13 requests) | 98.08 ms | 98.29 ms | **+0.21 ms (+0.2%)** |
+| `round_p95_ms` | 102.32 ms | 103.30 ms | **+0.98 ms (+0.96%)** |
+| `round_p99_ms` | 102.77 ms | 103.34 ms | **+0.57 ms (+0.55%)** |
+| Throughput | 135.7 req/s | 140.2 req/s | within noise |
+| RSS of the server | 5.2 MB | 8.8 MB | +3.6 MB (`.so` in memory) |
+| RSS of the `rust-agent-run` process | — | **4.0 MB** (`3988 KB`) | — |
+| OTLP `/v1/traces` | — | **533 / 533 span** (19 batches) | 0 drops, 0 errors |
+| OTLP `/v1/metrics` | — | **4 snapshots (148 metrics)** | 0 drops, 0 errors |
 
-## Пример checkout и проверка всех декодеров
+## Example checkout and verification of all decoders
 
-Нужны Docker, локальная release-сборка (`sh build-release.sh`) и кеш Cargo
-для `experiments/tokio-preload` и `core/agent-runner`. Из корня репозитория
-запустите одну команду.
+Docker, local release build (`sh build-release.sh`), and Cargo cache for `experiments/tokio-preload` and `core/agent-runner` are required. Run one command from the repository root.
 
 ```sh
 sh experiments/overhead-bench/all-sensors.sh
 ```
 
-Команда работает без внешней сети, ограничена пятью минутами и печатает
-каталог результатов. В ней две независимые проверки.
+The command works without external network, is limited to five minutes, and prints the results directory. It includes two independent checks.
 
-1. `replay.txt` содержит название, число событий и спанов. Проверяются
-   33 сценария по отдельности, затем 101 событие в одном LiveDecoder.
-   Для 59 спанов сверяются деревья. Включены HTTP/3, librdkafka, пять
-   runtime-аномалий и сброс незавершённых запросов при аварии.
-2. [Axum-приложение](../tokio-preload/examples/all_sensors.rs) запускается
-   под release-агентом без SDK. Один запрос GET /checkout выполняет DNS,
-   запрос к SQLite в памяти, выделение памяти и обмен по TCP с локальными
-   имитаторами сервисов. Используются HTTP/1, HTTP/2 с gRPC, Kafka
-   (включая gzip, Snappy и LZ4), NATS, AMQP, PostgreSQL, Redis, MySQL,
-   MongoDB, CQL, Memcached, WebSocket, GenAI, S3, Pub/Sub, Azure и GraphQL.
-   Имитаторы сверяют байты запросов и возвращают заранее заданные ответы.
-   Для точного сравнения выключена инъекция W3C. Входящий traceparent
-   задаёт внешний родитель. По умолчанию издатель и потребитель работают
-   в одной задаче Tokio. Для проверки отдельного потока выполните
-   `CHECKOUT_INLINE=0 sh experiments/overhead-bench/all-sensors.sh`. Проверяются 30 спанов, уникальность ID, связи с родителями
-   и отсутствие тестового секрета. Выходные файлы — `spans.jsonl`,
-   `runner.log` и `meta.json`.
+1. `replay.txt` contains name, number of events, and spans. 33 scenarios are verified individually, then 101 events in a single LiveDecoder. For 59 spans, the trees are compared. HTTP/3, librdkafka, five runtime anomalies, and request reset on failure are included.
+2. [Axum-application](../tokio-preload/examples/all_sensors.rs) is launched under a release agent without SDK. A single GET /checkout request performs DNS lookup, SQLite in-memory query, memory allocation, and TCP exchange with local service imitators. HTTP/1, HTTP/2 with gRPC, Kafka (including gzip, Snappy, and LZ4), NATS, AMQP, PostgreSQL, Redis, MySQL, MongoDB, CQL, Memcached, WebSocket, GenAI, S3, Pub/Sub, Azure, and GraphQL are used. Imitators compare request bytes and return pre-defined responses. W3C injection is disabled for precise comparison. The incoming traceparent sets the external parent. By default, the publisher and consumer operate in the same Tokio task. To verify a separate thread, execute `CHECKOUT_INLINE=0 sh experiments/overhead-bench/all-sensors.sh`. 30 spans are checked, uniqueness of IDs, parent relationships, and absence of test secret. Output files are `spans.jsonl`,
+   `runner.log` and `meta.json`.
 
-Проверка всех декодеров использует тестовые события. Живой запрос не
-вызывает аварий, реального QUIC, librdkafka, TLS или внешних облачных API.
-Для длительных блокировок и panic используйте результаты replay.
+All decoders are tested using test events. Live requests do not cause panics, and real QUIC, librdkafka, TLS, or external cloud APIs are not invoked. For long blocks and panics, use replay results.
 
-### CPU и RSS отдельных сценариев
+### CPU and RSS of individual scenarios
 
 ```sh
 sh experiments/overhead-bench/sensor-cost.sh > target/sensor-cost.csv
 ```
 
-Три раунда, отдельный Linux-процесс на сценарий, последняя строка каждого
-раунда — комбинация. Делите cpu_ns на iterations для CPU за сценарий.
-В замер входят создание декодера, копирование входа, обработка и завершение.
-Генерация пакетов, предварительная проверка дерева, перехват и экспорт
-исключены. RSS измеряется для всего процесса до и после цикла. Общий
-HTTP-родитель сохранён для вложенных операций. Результаты отдельных строк
-нельзя складывать для оценки затрат приложения.
+Three rounds, one separate Linux process per scenario, the last line of each round is the combination. Divide cpu_ns by iterations to get CPU time per scenario. Measurements include decoder creation, input copying, processing, and completion. Packet generation, tree pre-check, interception, and export are excluded. RSS is measured for the entire process before and after the loop. The overall HTTP parent is preserved for nested operations. Results from individual lines cannot be summed to evaluate application overhead.
 
-## Стабильность при отключении OTLP
+## Stability with OTLP disabled
 
-Для HTTP/1 на loopback нужны release bundle и заполненный кеш Cargo для
-`experiments/tokio-preload`. Сборка примеров выполняется офлайн.
-Для другого bundle задайте абсолютный путь в `RUST_AGENT_TEST_BUNDLE`.
+For HTTP/1 on loopback, a release bundle and a pre-filled Cargo cache for `experiments/tokio-preload` are required. Example builds are performed offline. For a different bundle, specify an absolute path in `RUST_AGENT_TEST_BUNDLE`.
 
 ```sh
 for mode in clean delayed offline smoke soak; do
@@ -101,63 +69,38 @@ for mode in clean delayed offline smoke soak; do
 done
 ```
 
-По умолчанию 16 клиентов целятся в 30 000 запросов/с (`RATE`), буфер
-занимает до 10 МиБ полезных данных (`RUST_AGENT_OTLP_BUFFER_BYTES`).
-RSS процесса включает и другие выделения памяти. Генератор сверяет
-ответ с ID запроса. При перегрузке фактическая частота может снизиться.
+By default, 16 clients target 30,000 requests/second (`RATE`), with the buffer holding up to 10 MiB of payload data (`RUST_AGENT_OTLP_BUFFER_BYTES`). RSS process memory includes other allocations. The generator verifies the response against the request ID. During overload, the actual rate may drop.
 
-| Режим | Нагрузка | Сценарий |
+| Mode | Load | Scenario |
 |---|---:|---|
-| clean | 5 с | Штатное завершение сразу после нагрузки |
-| delayed | 5 с | Приёмник задерживает ответ на 500 мс в конце теста |
-| offline | 5 с | Приёмник отключён последние 2 с и при выходе |
-| smoke | 12 с | Отключение на 2 с и восстановление |
-| baseline | 5 мин | Без агента |
-| instrumented | 5 мин | С агентом, без отключений |
-| soak | 5 мин | Отключения на 5, 15 и 60 с на 45-й, 105-й и 180-й секундах. Через секунду после нагрузки приложение получает SIGTERM |
+| clean | 5 s | Normal termination immediately after load |
+| delayed | 5 s | Receiver delays the response by 500 ms at the end of the test |
+| offline | 5 s | Receiver disabled for the last 2 s and upon exit |
+| smoke | 12 s | Disabled for 2 s and then restored |
+| baseline | 5 min | Without agent |
+| instrumented | 5 min | With agent, no disconnections |
+| soak | 5 min | Disconnected at 5, 15, and 60 s on the 45th, 105th, and 180th seconds. One second after load, the application receives SIGTERM |
 
-Каждый запуск печатает путь к отдельному каталогу в `target`.
+Each run prints a path to a separate directory in `target`.
 
-- `monitor.csv` содержит секундные пробы, RSS, потоки, дескрипторы и
-  накопленные секунды CPU. Разделите прирост CPU на длительность интервала,
-  чтобы получить среднее число занятых ядер.
-- `load.csv` без заголовка содержит номер клиента, начало окна в секундах,
-  число запросов, ошибки, p50 и p99 в мкс. Перцентили относятся к одному
-  клиенту за окно до 10 с. Задержка до отправки не учитывается.
-- `events.jsonl` фиксирует переключения приёмника и первый пакет после
-  восстановления. Один успешный запрос или проба создаёт три HTTP-спана.
-  Приёмник считает SERVER и CLIENT по компактному OTLP JSON этого агента
-  без дедупликации. Первый пакет не означает, что очередь опустела.
-- `meta.json` содержит счётчики агента. Переполнение очереди и выход
-  с недоступным приёмником допускают потери телеметрии. Тест проверяет
-  ответы приложения, восстановление экспорта и завершение процессов.
+- `monitor.csv` contains second-level samples, RSS, flows, descriptors, and accumulated CPU seconds. Divide CPU increase by interval duration to obtain the average number of occupied cores.
+- `load.csv` without header contains client ID, start time of window in seconds, number of requests, errors, p50 and p99 in microseconds. Percentiles relate to one client per 10-second window. Request send delay is not considered.
+- `events.jsonl` records receiver state transitions and the first packet after recovery. A single successful request or probe generates three HTTP spans. The receiver identifies SERVER and CLIENT spans from the compact OTLP JSON of this agent without deduplication. The first packet does not imply that the queue has emptied.
+- `meta.json` contains agent counters. Queue overflow and receiver unavailability allow telemetry loss. The test verifies application responses, export recovery, and process termination.
 
-### Результаты Linux ARM64, 2026-12-15
+### Results for Linux ARM64, 2026-12-15
 
-Агент из f44f8b1, буфер 10 МиБ, Docker на Apple Silicon, HTTP/1, Tokio.
-Длинный прогон выполнен исходной версией стенда (soak.py, steady и paced
-в архиве) с локальным приёмником. Короткие сценарии выполнены через
-stability.sh. Время восстановления измерено от открытия порта до первого
-принятого пакета по часам стенда.
+Agent from f44f8b1, 10 MiB buffer, Docker on Apple Silicon, HTTP/1, Tokio. The long run was performed using the original test setup (soak.py, steady and paced in the archive) with a local receiver. Short scenarios were executed via stability.sh. Recovery time was measured from port opening to the first received packet by the test setup clock.
 
-За 1800 с прошли 53 999 974 запроса и 1801 проба без ошибок. p99 секундных
-проб составил 2 мс. После пауз 5, 15 и 60 с первые пакеты пришли через
-43,8, 47,2 и 7,0 мс соответственно. Из 162 005 325 ожидаемых HTTP-спанов
-приёмник насчитал 154 840 071. Разница за весь прогон составила 4,42%.
+Over 1800 seconds, 53,999,974 requests and 1801 probes were processed with zero errors. The p99 latency of second-level probes was 2 ms. After pauses of 5, 15, and 60 seconds, the first packets arrived after 43.8, 47.2, and 7.0 ms respectively. Out of 162,005,325 expected HTTP spans, the receiver counted 154,840,071. The total difference over the entire run was 4.42%.
 
-В кольцевом буфере потерь событий не было. Из 162 007 532 декодированных
-спанов всех типов 7 033 235 отброшены до постановки в очередь, ещё
-132 096 не экспортированы после постановки (516 ошибок по 256 спанов).
+In the ring buffer, no event drops occurred. Out of 162,007,532 decoded spans of all types, 7,033,235 were dropped prior to enqueueing, and an additional 132,096 were not exported after enqueueing (516 errors, 256 spans per error).
 
-| Процесс | Средняя загрузка, ядер | Потоки | FD | RSS, медиана первых / последних 5 мин, КиБ | Пик RSS, КиБ |
+| Process | Average load, cores | Throughput | FD | RSS, median of first / last 5 min, KiB | Peak RSS, KiB |
 |---|---:|---:|---:|---:|---:|
-| Приложение с агентом | 2,29 | 7 | 57–60 | 21 680 / 23 884 | 23 976 |
+| Application with agent | 2.29 | 7 | 57–60 | 21,680 / 23,884 | 23,976 |
 | Runner | 0,97 | 5 | 6–7 | 3 606 / 3 680 | 16 444 |
 
-При штатной остановке и задержке ответа на 500 мс все ожидаемые HTTP-спаны
-получены. От команды остановки до выхода runner прошло 32 и 483 мс.
-При недоступном приёмнике выход занял 2,02 с, недоставлено 179 559
-HTTP-спанов за весь сценарий, включая последние 2 с нагрузки.
+At normal stop and with 500 ms response delay, all expected HTTP spans were received. From stop command to runner exit, it took 32 and 483 ms respectively. With an unresponsive receiver, the output took 2.02 s, and 179,559 HTTP spans were missed throughout the scenario, including the last 2 s of load.
 
-В этом прогоне нет контроля без агента. Для оценки накладных расходов
-и причин роста RSS приложения требуется парное сравнение.
+In this run, there is no agent-free control. To evaluate overhead and reasons for application RSS growth, a paired comparison is required.

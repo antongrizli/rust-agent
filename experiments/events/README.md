@@ -1,13 +1,13 @@
-# Видимость событий log и tracing из загруженной библиотеки
+# Visibility of log and tracing events from the loaded library
 
-Запуск из корня проекта через `sh experiments/run.sh`. Последняя проверка запускает пять процессов на Linux amd64. Приёмник записывает только категории событий и имена span. Тела и значения полей не читаются.
+Start from the project root via `sh experiments/run.sh`. The final check launches five processes on Linux amd64. The receiver logs only event categories and span names. The bodies and field values are not read.
 
-Контрольное приложение включает исходный сервис через include! и испускает сигналы application_control. В первой конфигурации код приёмника вызывается напрямую перед стартом сервиса. Во второй та же программа запускается с отдельным cdylib. В обеих случаях приёмник испускает собственные observer_control. Отдельно проверяются три исходных артефакта без изменения их исходников и с проверкой SHA-256.
+The control application includes the original service via include! and emits application_control signals. In the first configuration, the receiver is called directly before the service starts. In the second configuration, the same program is launched as a separate cdylib. In both cases, the receiver emits its own observer_control. Separately, three original artifacts are verified without modifying their source code and with SHA-256 checks.
 
-| Запуск | Сигналы приёмника | Сигналы приложения | Диагностика HTTP |
+| Startup | Receiver signals | Application signals | HTTP diagnostics |
 |---|---|---|---|
-| Контроль, прямой вызов | оба | оба | axum::serve, hyper_util::client::legacy, reqwest::connect, reqwest::retry |
-| Тот же контроль, LD_PRELOAD | оба | 0 из 2 | отсутствует |
-| Release, stripped, prefer-dynamic через LD_PRELOAD | оба в каждом | контрольные события в исходниках отсутствуют | отсутствует |
+| Control, direct call | both | both | axum::serve, hyper_util::client::legacy, reqwest::connect, reqwest::retry |
+| Same control, LD_PRELOAD | both | 0 out of 2 | missing |
+| Release, stripped, prefer-dynamic via LD_PRELOAD | both in each | control events in sources missing | missing |
 
-В контрольном запуске не наблюдалось готового дерева HTTP span. Вариант prefer-dynamic выносит libstd, но log и tracing-core остаются отдельными копиями. Регистрация глобальных обработчиков в cdylib обслуживает локальные копии этих библиотек. Для проверенных сборок гипотеза о доступе к диагностике приложения через публичные функции регистрации из LD_PRELOAD отклонена. Автоматическая передача W3C внутри A остаётся открытой.
+In the control run, no ready HTTP span tree was observed. The prefer-dynamic variant includes libstd, but log and tracing-core remain as separate copies. Registration of global handlers in cdylib serves local copies of these libraries. The hypothesis about accessing application diagnostics through public registration functions from LD_PRELOAD is rejected for verified builds. Automatic W3C propagation within A remains open.

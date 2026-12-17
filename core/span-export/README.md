@@ -1,77 +1,61 @@
-# span-export • универсальная библиотека непрерывной батчевой выгрузки span
+# span-export • universal library for continuous batch span export
 
-Общий слой экспорта для `rust-agent` без тяжёлых внешних SDK-зависимостей
-(только `serde`, `serde_json` и `std`). Отделяет сбор телеметрии (`LD_PRELOAD`,
-`tower-events`, `ring-uprobe`, `ebpf_openssl`) от конкретного бэкенда/SDK.
+Unified export layer for `rust-agent` without heavy external SDK dependencies (only `serde`, `serde_json`, and `std`). Separates telemetry collection (`LD_PRELOAD`, `tower-events`, `ring-uprobe`, `ebpf_openssl`) from the specific backend/SDK.
 
-## Архитектура
+## Architecture
 
 ```text
-[Сенсоры: eBPF / LD_PRELOAD / Tower]
+[Sensors: eBPF / LD_PRELOAD / Tower]
         │  SpanRecord (non-blocking enqueue)
         ▼
-[BatchProcessor]  ──► ограниченная очередь (drop при переполнении)
-        │             сброс порциями по max_batch_size ИЛИ flush_interval
+[BatchProcessor] ──► bounded queue (drop on overflow)
+        │             flush at max_batch_size or after flush_interval
         ▼
   trait SpanExporter
-   ├── JsonlExporter          (NDJSON файл / поток)
+   ├── JsonlExporter          (NDJSON file / stream)
    ├── OtlpHttpExporter       (OpenTelemetry OTLP/HTTP JSON /v1/traces + retry/backoff)
-   ├── OtlpMetricsExporter    (OpenTelemetry OTLP/HTTP JSON /v1/metrics для TCP/TLS-метрик)
-   ├── OneAgentExporter<S>    (адаптер Dynatrace OneAgent SDK: incoming/outgoing web request)
-   ├── MultiExporter          (параллельная отправка сразу в несколько SDK)
-   └── <любой новый SDK>      (реализует 1 метод: export_batch(&mut self, &[SpanRecord]))
+   ├── OtlpMetricsExporter    (OpenTelemetry OTLP/HTTP JSON /v1/metrics for TCP/TLS metrics)
+   ├── OneAgentExporter<S>    (adapter for Dynatrace OneAgent SDK: incoming/outgoing web requests)
+   ├── MultiExporter          (parallel export to multiple SDKs)
+   └── <any new SDK>          (implements 1 method: export_batch(&mut self, &[SpanRecord]))
 ```
 
-## Подключение нового SDK
+## Connecting a new SDK
 
-Чтобы подключить любой сторонний SDK (OpenTelemetry, Dynatrace OneAgent C-API,
-Datadog, Jaeger, внутренний коллектор), достаточно реализовать один трейт:
+To connect any external SDK (OpenTelemetry, Dynatrace OneAgent C-API, Datadog, Jaeger, internal collector), it's sufficient to implement one trait:
 
 ```rust
 use span_export::{SpanExporter, SpanRecord};
 
-struct MySdkExporter { /* клиент / handle SDK */ }
+struct MySdkExporter { /* client / handle SDK */ }
 
 impl SpanExporter for MySdkExporter {
     fn name(&self) -> &'static str { "my_sdk" }
     fn export_batch(&mut self, batch: &[SpanRecord]) -> Result<(), String> {
-        // передать порцию спанов в SDK
+        // pass a batch of spans to the SDK
         Ok(())
     }
 }
 ```
 
-Для **Dynatrace OneAgent SDK** достаточно реализовать `OneAgentSink`
-(`trace_incoming_web_request`, `trace_outgoing_web_request`) — маппинг
-`SERVER`/`CLIENT`, URL, статуса, длительности и W3C `traceparent` уже вынесен
-в `OneAgentExporter`.
+For the **Dynatrace OneAgent SDK**, it's enough to implement `OneAgentSink` (`trace_incoming_web_request`, `trace_outgoing_web_request`) — mapping `SERVER`/`CLIENT`, URL, status, duration, and W3C `traceparent` is already handled by `OneAgentExporter`.
 
-## Использование из `rust-agent-run`
+## Usage from `rust-agent-run`
 
 ```sh
-# Непрерывная батчевая отправка в OpenTelemetry OTLP/HTTP коллектор
+# Continuous batched sending to OpenTelemetry OTLP/HTTP collector
 rust-agent-run --role server --service orders \
     --exporter otlp --otlp-endpoint http://127.0.0.1:4318/v1/traces \
     --batch-size 32 --flush-ms 200 -- ./my-app
 
-# Подключение к УЖЕ ЗАПУЩЕННОМУ процессу без перезапуска (OneAgent SDK адаптер)
+# Attaching to a running process without restarting it (OneAgent SDK adapter)
 rust-agent-run --role server --service orders \
     --exporter oneagent --spans-out oneagent.jsonl \
     --batch-size 16 --flush-ms 200 --attach-pid <PID>
 ```
 
-### Буфер отправки OTLP
+### OTLP send buffer
 
-`BatchProcessor::start_otlp` с ненулевым лимитом разделяет сериализацию
-и отправку по двум потокам. Порядок пакетов сохраняется. Лимит учитывает
-выделенную ёмкость JSON-буферов, включая отправляемый пакет до завершения
-повторных попыток. Память выделяется по мере необходимости. После отправки
-сериализатор может повторно использовать её для следующего пакета.
+`BatchProcessor::start_otlp` with non-zero limit separates serialization and sending into two threads. Packet order is preserved. The limit takes into account the allocated capacity of JSON buffers, including the sent packet during retry attempts. Memory is allocated as needed. After sending, the serializer can reuse the buffer for the next packet.
 
-Лимит не ограничивает RSS процесса. Дополнительно расходуется память
-на входную очередь записей, формируемый пакет, HTTP-запрос и TLS.
-Пакет больше лимита отправляется отдельно после завершения предыдущих.
-Пока он отправляется, сериализация следующих пакетов приостановлена.
-При исчерпании бюджета ждёт поток сериализации. Вызов `enqueue` остаётся
-неблокирующим. Входная очередь может отбрасывать спаны при заполнении.
-Завершение по таймауту не гарантирует доставку оставшихся данных.
+The limit does not restrict the RSS of the process. Additional memory is consumed by the input record queue, the formed packet, HTTP request, and TLS. A packet larger than the limit is sent separately after finishing previous ones. While it is being sent, serialization of subsequent packets is paused. When the budget is exhausted, it waits for the serialization stream. The `enqueue` call remains non-blocking. The input queue may drop spans when full. Timeout termination does not guarantee delivery of remaining data.

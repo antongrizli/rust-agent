@@ -50,37 +50,11 @@ fn gen_id(rnd_seq: &mut u64, bytes: usize) -> String {
     format!("{:0w$x}", *rnd_seq, w = bytes * 2)
 }
 
-fn grpc_status_name(code: u16) -> &'static str {
-    match code {
-        0 => "OK",
-        1 => "CANCELLED",
-        2 => "UNKNOWN",
-        3 => "INVALID_ARGUMENT",
-        4 => "DEADLINE_EXCEEDED",
-        5 => "NOT_FOUND",
-        6 => "ALREADY_EXISTS",
-        7 => "PERMISSION_DENIED",
-        8 => "RESOURCE_EXHAUSTED",
-        9 => "FAILED_PRECONDITION",
-        10 => "ABORTED",
-        11 => "OUT_OF_RANGE",
-        12 => "UNIMPLEMENTED",
-        13 => "INTERNAL",
-        14 => "UNAVAILABLE",
-        15 => "DATA_LOSS",
-        16 => "UNAUTHENTICATED",
-        _ => "UNKNOWN",
-    }
-}
-
-fn parse_grpc_path(path: &str) -> Option<(&str, &str)> {
-    let trimmed = path.strip_prefix('/')?;
-    let (svc, method) = trimmed.split_once('/')?;
-    if svc.is_empty() || method.is_empty() {
-        return None;
-    }
-    Some((svc, method))
-}
+#[path = "../../correlation/mod.rs"]
+pub(crate) mod correlation;
+#[path = "../../../sensors/http/grpc/mod.rs"]
+mod grpc;
+use grpc::{grpc_status_name, parse_grpc_path};
 
 pub struct LiveDecoder {
     service: String,
@@ -316,33 +290,13 @@ impl LiveDecoder {
 
     fn build_span(
         &mut self,
-        p: Pending,
+        mut p: Pending,
         end_ts: u64,
         status_code: Option<u16>,
         grpc_status: Option<u16>,
         crash_sig: Option<&str>,
     ) -> SpanRecord {
-        let ctx = if self.traceparent_extract { &p.ctx } else { &None };
-        let resolved_parent = if p.is_server || p.parent_ctx.is_some() {
-            p.parent_ctx.clone()
-        } else if let (Some(corr), Some(fd)) = (&self.tokio_corr, p.conn_fd) {
-            corr.lock().ok().and_then(|mut c| c.resolve_client(fd, &p.path))
-        } else {
-            None
-        };
-        let (trace_id, span_id, parent_span_id, trace_flags) = if let Some(pre) = p.assigned_server_ctx {
-            pre
-        } else {
-            match (ctx, &resolved_parent, p.is_server) {
-                (Some((t, s, f)), _, true) => (t.clone(), self.next_id(8), Some(s.clone()), *f),
-                (Some((t, s, f)), Some((pt, ps, _)), false) if pt == t => {
-                    (t.clone(), s.clone(), Some(ps.clone()), *f)
-                }
-                (Some((t, s, f)), _, false) => (t.clone(), s.clone(), None, *f),
-                (None, Some((pt, ps, pf)), false) => (pt.clone(), self.next_id(8), Some(ps.clone()), *pf),
-                (None, _, _) => (self.next_id(16), self.next_id(8), None, 1),
-            }
-        };
+        let (trace_id, span_id, parent_span_id, trace_flags) = self.http_context(&mut p);
         let mut attributes = BTreeMap::new();
         attributes.insert("agent.https.source".into(), json!(self.source));
         attributes.insert("network.protocol.version".into(), json!(p.proto));
