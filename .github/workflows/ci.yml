@@ -7,9 +7,9 @@ on:
 
 jobs:
   fast-tests:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -40,9 +40,9 @@ jobs:
           cp core/agent-runner/target/release/rust-agent-run target/linux-amd64/rust-agent-run
 
   alpine-musl:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build & verify musl sensors + dual-ABI auto-selection on Alpine
         run: |
