@@ -560,6 +560,8 @@ fn command_execution_matches_parallel_calls_even_in_reverse_order() {
     for (name, code, ms, status) in [("tool.call exec", 7, 4, "ERROR"), ("tool.call exec_command", 0, 1, "UNSET")] {
         let tool = sc.spans.iter().find(|s| s.name == name).unwrap();
         let run = sc.spans.iter().find(|s| s.parent_span_id.as_ref() == Some(&tool.span_id)).unwrap();
+        assert_eq!(run.attributes["agent.command.timing"], "proc_start_to_pidfd_exit");
+        assert_eq!(run.attributes["process.pid"], if code == 0 { 12 } else { 11 });
         assert_eq!(run.attributes["process.exit.code"], code);
         assert_eq!(run.duration_ns, ms * 1_000_000);
         assert_eq!(run.status, status);

@@ -590,6 +590,7 @@ impl Session {
 
 #[derive(Default)]
 pub struct Responses {
+    pub(crate) command_host_missing: bool,
     calls: commands::Calls,
     pub(crate) executions: Option<(commands::Commands, SpanRecord, u64)>,
     sessions: HashMap<String, Session>,
@@ -714,6 +715,7 @@ impl Responses {
                 .feed(data, size.saturating_sub(l.payload.len() - data.len()))
             {
                 if l.dir == 'W' {
+                    self.command_host_missing |= commands::missing_host(&msg);
                     let (model, warm) = request_fields(&msg);
                     if model.is_none() && !msg.windows(15).any(|w| w == b"response.create") {
                         continue;

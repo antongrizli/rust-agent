@@ -179,26 +179,33 @@ Each decoder tracks up to 64 sessions and 128 calls per generation with a
 256 KiB event buffer limit. HTTP/2 DATA, HTTP content compression and
 overlapping generations on a single socket are outside this decoder's coverage.
 
-For `codex exec --json`, the launcher forwards stdout byte for byte and pairs
-`command_execution` events by CLI item ID. At shutdown it joins these records
-to Responses calls by a process-local keyed hash of the literal shell command.
+On Linux the launcher leaves CLI stdout inherited. Both plain `codex exec`
+and JSON mode use the same path. A decoded `exec` or `exec_command` tool call
+wakes a watcher for direct shell children of the supervised CLI. The watcher
+reads bounded argv from procfs and joins observations to Responses calls by
+a process-local keyed hash of the literal shell command.
 It recognizes `exec_command` JSON arguments and simple Code Mode calls such as
 `text(await tools.exec_command({cmd: "pwd"}))`. It never evaluates scripts.
 A unique match produces an INTERNAL `command.exec` under `tool.call` with
 `gen_ai.operation.name=execute_tool`. Repeated identical commands, dynamic
 scripts and missing request data can leave executions under `cli.run` with
 `agent.command.correlation=ambiguous` or `unmatched`. A tool request alone
-produces no execution. A missing Code Mode helper warning sets
-`agent.command.host_missing` on the root.
+produces no execution. A structured WebSocket result reporting a missing
+Code Mode helper sets `agent.command.host_missing` on the root.
 
-The execution duration runs to the observed completion event. Linux uses the
-kernel start tick of a unique matching direct child when available
-(`agent.command.timing=proc_start_to_cli_end`). Otherwise `cli_events` measures
-the interval between CLI notifications, which can undercount fast commands.
-A nonzero `process.exit.code` marks the execution as ERROR. An interrupted
-execution has no invented exit code. Observation is limited to 1 MiB per line
-and 256 commands per run. Exceeding either limit sets
-`agent.command.capture_partial` without truncating stdout.
+The execution duration runs from the kernel start tick to observed pidfd
+readiness (`agent.command.timing=proc_start_to_pidfd_exit`). Tick resolution
+and polling introduce a few milliseconds of uncertainty. The runner requests
+the raw status through Linux `PIDFD_GET_INFO` with `PIDFD_INFO_EXIT`. The CLI
+retains sole responsibility for reaping its children. Nonzero exit codes
+and signal termination mark the execution as ERROR. An unavailable status
+or interrupted execution has no invented exit code.
+
+Discovery stops when the requested shells are seen or two seconds after
+the last tool notification. Very short, delayed or indirect shell launches
+can be missed. The watcher needs readable procfs and `pidfd_open`. Older
+kernels may allow timing without exit status. Missing observations, unavailable
+status and the 256-command limit can set `agent.command.capture_partial`.
 
 The WebSocket decoder recognizes negotiated `permessage-deflate` (RFC 7692).
 It unmasks each fragment and inflates the reassembled message with separate

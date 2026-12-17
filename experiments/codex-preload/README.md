@@ -64,8 +64,9 @@ observed first-text latency and absence of prompt and argument markers in
 Jaeger. See [the runner guide](../../core/agent-runner/README.md#openai-responses-and-existing-genai-traces)
 for attribute definitions and the read-only trace reader.
 
-The `commands` fixture uses compressed WSS and the official 0.178.0 Code Mode
-helper. Static injection runs the CLI from a memfd. Its executable path
+The `commands` fixture runs plain `codex exec` without `--json` using
+compressed WSS and the official 0.178.0 Code Mode helper. It needs Linux
+procfs and pidfds with exit-status support. Static injection runs the CLI from a memfd. Its executable path
 resolves under `/`, so the fixture mounts the helper read-only at
 `/codex-code-mode-host`. The two scripted requests run real shell commands in
 the isolated container. Each sleeps 450 ms and prints a test marker. One

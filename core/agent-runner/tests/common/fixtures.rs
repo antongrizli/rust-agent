@@ -2538,16 +2538,10 @@ pub fn scenario_commands(base: u128, service: &str) -> SensorScenario {
         spans.extend(dec.push_parsed_line(line(dir, ts, base, "a", bytes.as_bytes().to_vec(), None)));
     }
     let mut events = agent_runner::decoders::responses::commands::Commands::default();
-    for (ts, event) in [
-        (4, r#"{"type":"item.started","item":{"type":"command_execution","id":"a","command":"bash -lc 'exit 7'"}}"#),
-        (5, r#"{"type":"item.started","item":{"type":"command_execution","id":"b","command":"bash -c 'echo TEST_SECRET'"}}"#),
-        (6, r#"{"type":"item.completed","item":{"type":"command_execution","id":"b","aggregated_output":"TEST_SECRET","exit_code":0}}"#),
-        (8, r#"{"type":"item.completed","item":{"type":"command_execution","id":"a","exit_code":7,"status":"failed"}}"#),
-    ] {
-        for chunk in format!("{event}\n").as_bytes().chunks(7) {
-            events.push(base as u64 + ts * 1_000_000, chunk);
-        }
-    }
+    events.started(11, base as u64 + 4_000_000, "exit 7");
+    events.started(12, base as u64 + 5_000_000, "echo TEST_SECRET");
+    events.exited(12, base as u64 + 6_000_000, Some(0));
+    events.exited(11, base as u64 + 8_000_000, Some(7 << 8));
     dec.set_commands(events, &root, base as u64 + 9_000_000);
     spans.extend(dec.finish());
     spans.push(SpanRecord { duration_ns: 10_000_000, ..root });

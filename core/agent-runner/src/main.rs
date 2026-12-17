@@ -1,4 +1,5 @@
 mod preload_start;
+mod command_watch;
 use agent_runner::{config, memfd_inject, sampler, strategy, stream};
 
 use config::{AgentConfig, ExporterKind};
@@ -10,7 +11,7 @@ use span_export::{
 use std::{
     env, fs,
     ffi::CString,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -488,6 +489,7 @@ fn main() -> ExitCode {
         && elf["hook_vaddrs"]["otel_tls"].as_u64().is_some_and(|offset| offset > 0 && offset % 8 == 0);
     let mut notes: Vec<String> = vec![];
 
+    let (command_tx, command_rx) = std::sync::mpsc::sync_channel(256);
     let mut tls_fifo: Option<(Option<fs::File>, thread::JoinHandle<(CaptureStats, LiveDecoder)>)> = None;
     let mut memfd_parent_fds: Vec<i32> = vec![];
 
@@ -619,6 +621,7 @@ fn main() -> ExitCode {
                 sensors.sqlite,
                 sensors.quic,
             );
+            let command_tx = command_tx.clone();
             let root = cli_root.clone();
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
@@ -687,6 +690,7 @@ fn main() -> ExitCode {
                     }
                     capture.decoded += spans.len();
                     for span in spans.drain(..) {
+                        command_watch::notify(&command_tx, &span);
                         if sampler.should_sample(&span) {
                             b_tls.enqueue_decoded(span, root.as_ref());
                         } else {
@@ -782,6 +786,7 @@ fn main() -> ExitCode {
                             sensors.kafka, sensors.rabbitmq, sensors.mongodb, sensors.mqtt, sensors.tds, sensors.cql,
                             sensors.websocket, sensors.sqlite, sensors.quic,
                         );
+                        let command_tx = command_tx.clone();
                         let root = cli_root.clone();
                         let handle = thread::spawn(move || {
                             let mut dec = LiveDecoder::new_auto(
@@ -809,6 +814,7 @@ fn main() -> ExitCode {
                                 if trimmed.is_empty() { continue; }
                                 capture.events += 1;
                                 for span in dec.push_line(now_ns(), trimmed) {
+                                    command_watch::notify(&command_tx, &span);
                                     capture.decoded += 1;
                                     if sampler.should_sample(&span) { b_tls.enqueue_decoded(span, root.as_ref()); }
                                     else { so_tls.fetch_add(1, Ordering::Relaxed); }
@@ -875,12 +881,6 @@ fn main() -> ExitCode {
             cmd.env_remove("LD_PRELOAD");
         } else {
             cmd.env("LD_PRELOAD", preload_libs.join(":"));
-        }
-        if cli && tls_fifo.is_some() && sensors.http_client && sensors.roles.enabled("openai")
-            && subcommand == Some("exec")
-            && o.cmd.iter().skip(2).take_while(|a| a.as_str() != "--").any(|a| a == "--json")
-        {
-            cmd.stdout(Stdio::piped());
         }
         cmd.stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
@@ -952,24 +952,9 @@ fn main() -> ExitCode {
             }
         });
 
-    let stdout_tee = child.stdout.take().map(|mut pipe| {
-        let pid = child.id();
-        thread::spawn(move || {
-            let mut events = agent_runner::decoders::responses::commands::Commands::new(pid);
-            let mut buf = [0; 16384];
-            let mut stdout = std::io::stdout().lock();
-            loop {
-                let n = match pipe.read(&mut buf) {
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                events.push(now_ns() as u64, &buf[..n]);
-                if stdout.write_all(&buf[..n]).and_then(|_| stdout.flush()).is_err() { break; }
-            }
-            events
-        })
-    });
+    let watcher = if cli && tls_fifo.is_some() && sensors.http_client && sensors.roles.enabled("openai") {
+        command_watch::start(child.id(), command_rx)
+    } else { None };
     let status = child.wait().ok();
     if o.original_argv.is_some() { preload_start::child(0); }
     let exit_sig = status.and_then(|s| s.signal());
@@ -979,7 +964,7 @@ fn main() -> ExitCode {
         _ => 1,
     };
     let command_end = now_ns() as u64;
-    let commands = stdout_tee.and_then(|h| h.join().ok());
+    drop(command_tx);
     let _ = tee.join();
     let mut crash_spans = 0usize;
     let mut capture_stats = Value::Null;
@@ -990,9 +975,15 @@ fn main() -> ExitCode {
             let _ = wake.flush();
         }
         if let Ok((capture, mut dec)) = h.join() {
-            if let (Some(events), Some(root)) = (commands, &mut cli_root) {
-                events.annotate(root);
-                dec.set_commands(events, root, command_end);
+            let commands = watcher.and_then(|h| h.join().ok());
+            if let Some(root) = &mut cli_root {
+                if dec.command_host_missing() {
+                    root.attributes.insert("agent.command.host_missing".into(), json!(true));
+                }
+                if let Some(events) = commands {
+                    events.annotate(root);
+                    dec.set_commands(events, root, command_end);
+                }
             }
             let fatal_sig = exit_sig.or_else(|| dec.crash_signal()).filter(|s| *s != 15 && *s != 2);
             let tail_spans = if let Some(sig) = fatal_sig {

@@ -1280,6 +1280,10 @@ impl LiveDecoder {
         self.pending_r = pending;
     }
 
+    pub fn command_host_missing(&self) -> bool {
+        self.responses.command_host_missing
+    }
+
     pub fn set_commands(&mut self, commands: crate::decoders::responses::commands::Commands, root: &SpanRecord, end: u64) {
         self.responses.executions = Some((commands, root.clone(), end));
     }

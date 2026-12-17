@@ -239,7 +239,7 @@ cmd = [
 ]
 if commands:
     cmd[cmd.index("-m"):cmd.index("-c")] = [
-        "--json", "-s", "danger-full-access", "-m", "gpt-6.3-astra",
+        "-s", "danger-full-access", "-m", "gpt-6.3-astra",
         "--enable", "code_mode", "--enable", "code_mode_only",
         "--enable", "code_mode_only_strict_3p_tools",
     ]
@@ -252,13 +252,7 @@ result = subprocess.run(
     timeout=60,
     check=True,
 )
-if commands:
-    events_seen = [json.loads(line) for line in result.stdout.splitlines()]
-    completed = [e["item"] for e in events_seen if e["type"] == "item.completed"]
-    assert completed[-1]["text"] == "LOCAL_OK"
-    assert [i["exit_code"] for i in completed if i["type"] == "command_execution"] == [0, 7], completed
-else:
-    assert result.stdout.strip() == b"LOCAL_OK"
+assert result.stdout.strip() == b"LOCAL_OK"
 if ws:
     assert sent and received
 (out / "frames.json").write_text(json.dumps({"sent": sent, "received": received}))
@@ -319,7 +313,7 @@ if commands:
         attrs = {a["key"]: next(iter(a["value"].values())) for a in run["attributes"]}
         ms = (int(run["endTimeUnixNano"]) - int(run["startTimeUnixNano"])) / 1e6
         print("Execution", ms, attrs, run.get("status"))
-        assert attrs["agent.command.timing"] == "proc_start_to_cli_end" and ms >= 440
+        assert attrs["agent.command.timing"] == "proc_start_to_pidfd_exit" and ms >= 440
         assert attrs["gen_ai.operation.name"] == "execute_tool"
         code = int(attrs["process.exit.code"])
         assert (run.get("status", {}).get("code") == 2) == (code != 0)
