@@ -1,5 +1,7 @@
 # Local Jaeger deployment for viewing OpenTelemetry traces
 
+[Docker and Kubernetes injection, sensor settings and OTLP export](injection.md)
+
 Start Jaeger container (OTLP/HTTP `:4318`, Web UI `:16686`):
 
 ```sh

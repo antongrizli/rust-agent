@@ -1,5 +1,7 @@
 # rust-agent
 
+[Docker and Kubernetes injection, sensor settings and OTLP export](deploy/injection.md)
+
 rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
 
 [Native OTel for stripped binaries, with or without a compact symbol file keyed by build ID](core/agent-runner/README.md#native-otel-after-stripping).
