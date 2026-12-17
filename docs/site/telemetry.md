@@ -9,14 +9,14 @@ docker compose -f deploy/beta-quickstart/docker-compose.yml up -d
 ```
 
 For a service running directly on the host, use the following environment.
-Set the executable and config paths to match your installation.
+Set the executable paths to match your installation.
 
 ```sh
 export OTEL_SERVICE_NAME=orders
 export OTEL_TRACES_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces
 export RUST_AGENT_METRICS=false
-/opt/rust-agent/rust-agent-run --config ./rust-agent.json -- /app/orders --port 8080
+/opt/rust-agent/rust-agent-run -- /app/orders --port 8080
 ```
 
 For another container on the same Compose network, replace `127.0.0.1` with

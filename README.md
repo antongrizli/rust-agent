@@ -3,13 +3,13 @@
 [Documentation](https://antongrizli.github.io/rust-agent/) ·
 [Docker and Kubernetes injection, sensor settings and OTLP export](deploy/injection.md)
 
-rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
+rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Optionally configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
 
 [Native OTel for stripped binaries, with or without a compact symbol file keyed by build ID](core/agent-runner/README.md#native-otel-after-stripping).
 
 **HTTP/3 support with AES-128-GCM on Linux ARM64 is partial.** When monitoring traffic passively through `LD_PRELOAD`, the agent can correlate CLIENT and SERVER requests via `traceparent` yet miss a short response. In that case, the HTTP status and duration are unknown. See [passive monitoring limitations and their effect on metrics](docs/http3-zero-code.md#passive-monitoring-limitations).
 
-Configure every sensor explicitly in the `sensors` section of `rust-agent.json`. The [complete configuration example](deploy/rust-agent.example.json) and [sensor settings](core/agent-runner/README.md#sensor-settings) cover native OpenTelemetry context and anomaly detectors.
+Set `RUST_AGENT_SENSORS='enable:http,grpc;disable:mqtt,dns'` for [file-free Docker and Kubernetes deployments](deploy/injection.md#run-without-a-configuration-file). The [complete configuration example](deploy/rust-agent.example.json) and [sensor settings](core/agent-runner/README.md#sensor-settings) cover native OpenTelemetry context and anomaly detectors.
 
 ## Where to find the code
 

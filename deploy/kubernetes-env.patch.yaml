@@ -1,0 +1,33 @@
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: install-rust-agent
+          image: ghcr.io/antongrizli/rust-agent:0.1.1
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cp -R /opt/rust-agent/. /agent/
+              cd /agent
+              sha256sum -c SHA256SUMS
+          volumeMounts:
+            - name: rust-agent
+              mountPath: /agent
+      containers:
+        - name: orders
+          command: ["/opt/rust-agent/rust-agent-run"]
+          args: ["--", "/app/orders", "--port", "8080"]
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: orders
+            - name: RUST_AGENT_SENSORS
+              value: "enable:http,grpc;disable:mqtt,dns"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://otel-collector:4318"
+          volumeMounts:
+            - name: rust-agent
+              mountPath: /opt/rust-agent
+              readOnly: true
+      volumes:
+        - name: rust-agent
+          emptyDir: {}

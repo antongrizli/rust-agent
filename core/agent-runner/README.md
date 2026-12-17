@@ -31,7 +31,9 @@ After building the release bundle, run `sh scripts/test-http1-pool.sh`. The test
 
 ## Sensor settings
 
-All sensors must be explicitly configured in the `sensors` section of the `rust-agent.json` file. Copy the [complete template](../../deploy/rust-agent.example.json) and set values for your application. For backward compatibility, the runner uses default values for omitted fields. Command-line arguments take precedence over environment variables, and environment variables override the file.
+Use `RUST_AGENT_SENSORS='enable:http,grpc;disable:mqtt,dns'` without a config file. The `http` alias controls both client and server. Later clauses override earlier ones, and individual environment variables override the list. See the [sensor reference](../../docs/site/sensors.md).
+
+For optional JSON configuration, use the `sensors` section of `rust-agent.json`. Copy the [complete template](../../deploy/rust-agent.example.json) and set values for your application. For backward compatibility, the runner uses default values for omitted fields. Command-line arguments take precedence over environment variables, and environment variables override the file.
 
 For each logical switch in JSON use `true` or `false` without quotes. The short name `native_otel` and full name `RUST_AGENT_NATIVE_OTEL` are equivalent. Specify one of them. The full name is formed from the prefix `RUST_AGENT_` and the field name in uppercase. This rule also applies to environment variables, for example `RUST_AGENT_NATIVE_OTEL=true` and `RUST_AGENT_NATIVE_OTEL=false`. For the environment, both `1` and `0` are supported.
 
