@@ -20,7 +20,7 @@ loopback interface without host ports. The client shares its network namespace.
 | --- | --- | --- |
 | rdkafka 0.38, bundled librdkafka 2.16 | Apache Kafka 3.9.1 or Redpanda 23.3.10 | Two readers explicitly assign the acknowledged partition and offset |
 | lapin 2.5.5 | RabbitMQ 4 | Nack with requeue, then ack the redelivered message |
-| async-nats 0.42 | NATS 2 JetStream | Push consumer with a 500 ms ack deadline and max_deliver=2 |
+| async-nats 0.47 | NATS 2 JetStream | Push consumer with a 500 ms ack deadline and max_deliver=2 |
 
 The default mode verifies that the application’s W3C IDs survive injection
 unchanged. BROKER_AUTO=1 sends no application trace headers. The two HTTP
@@ -66,7 +66,7 @@ delivery each. Use Apache Kafka for this matrix.
 
 The TLS fixture uses a certificate-verified loopback endpoint forwarding to
 each isolated broker. Kafka uses librdkafka with OpenSSL. RabbitMQ uses lapin
-with native-tls. NATS uses async-nats 0.42 with rustls in TLS-first mode.
+with native-tls. NATS uses async-nats 0.47 with rustls in TLS-first mode.
 Set `NATS_OPENSSL=1` for the separate native-tls wire test.
 
 ### Static rustls and NATS

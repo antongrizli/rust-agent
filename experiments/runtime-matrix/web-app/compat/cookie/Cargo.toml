@@ -1,0 +1,12 @@
+[package]
+name = "cookie"
+version = "0.14.4+compat"
+edition = "2024"
+publish = false
+
+[dependencies]
+upstream = { package = "cookie", version = "0.18.4" }
+
+[features]
+percent-encode = ["upstream/percent-encode"]
+secure = ["upstream/secure"]

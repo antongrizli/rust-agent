@@ -19,7 +19,7 @@ class LockedBuild(unittest.TestCase):
             root = Path(tmp) / "overrides"
             with self.assertRaisesRegex(SystemExit, "cargo fetch"):
                 build.prepare(root, "async-nats", Path(tmp))
-            (cache / "async-nats-0.42.0.crate").write_bytes(b"modified")
+            (cache / "async-nats-0.47.0.crate").write_bytes(b"modified")
             with self.assertRaisesRegex(ValueError, "Unexpected archive"):
                 build.prepare(root, "async-nats", Path(tmp))
             self.assertFalse(root.exists())

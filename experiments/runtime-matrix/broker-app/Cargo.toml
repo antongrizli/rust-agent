@@ -9,6 +9,6 @@ edition = "2024"
 tokio = { version = "1", features = ["full"] }
 rdkafka = {version="0.38", features=["ssl","zstd"]}
 lapin = {version="2.5", default-features=false, features=["native-tls"]}
-async-nats = "0.42"
+async-nats = "0.47"
 futures-util = "0.3"
 native-tls = "0.2"

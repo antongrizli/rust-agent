@@ -1,0 +1,8 @@
+[package]
+name = "rand"
+version = "0.7.3+compat"
+edition = "2024"
+publish = false
+
+[dependencies]
+upstream = { package = "rand", version = "0.8.8" }

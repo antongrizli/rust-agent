@@ -8,8 +8,15 @@ warp = { version = "0.4", features=["server"] }
 rocket = "0.5"
 salvo = { version="0.89", default-features=false, features=["server","http1"] }
 poem = "3"
-tide = "0.16"
+tide = { version = "0.16", default-features = false, features = ["h1-server", "logger", "cookies"] }
 isahc = "1.7"
 surf = "2.3"
 tokio = { version="1", features=["full"] }
 async-std = "1"
+
+# Tide and Surf require http-types 2.12, which pins old cookie and rand APIs.
+# Forward the APIs it uses to patched releases. Tide sessions are unused and
+# depend on the removed two-argument Cookie::build API.
+[patch.crates-io]
+cookie = { path = "compat/cookie" }
+rand = { path = "compat/rand" }

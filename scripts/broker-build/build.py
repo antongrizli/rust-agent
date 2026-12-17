@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 
 PINS = {
-    "async-nats": ("0.42.0", "08f6da6d49a956424ca4e28fe93656f790d748b469eaccbc7488fec545315180"),
+    "async-nats": ("0.47.0", "07d6f157065c3461096d51aacde0c326fa49f3f6e0199e204c566842cdaa5299"),
     "rdkafka": ("0.38.0", "5f1856d72dbbbea0d2a5b2eaf6af7fb3847ef2746e883b11781446a51dbc85c0"),
 }
 

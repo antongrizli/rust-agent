@@ -28,7 +28,7 @@ runner, TLS preload, Tokio correlation and copy sensor libraries.
 
 | Locked dependency | Calls covered |
 | --- | --- |
-| async-nats 0.42.0 | Client::publish and Client::publish_with_headers |
+| async-nats 0.47.0 | Client::publish and Client::publish_with_headers |
 | rdkafka 0.38.0 | FutureProducer::send |
 
 The callback only returns a header with injection enabled, a matching
