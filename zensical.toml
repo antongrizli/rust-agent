@@ -1,0 +1,43 @@
+[project]
+site_name = "rust-agent"
+site_description = "Zero-code OpenTelemetry tracing for Rust on Linux"
+site_url = "https://antongrizli.github.io/rust-agent/"
+repo_url = "https://github.com/antongrizli/rust-agent"
+repo_name = "antongrizli/rust-agent"
+docs_dir = "docs/site"
+site_dir = "target/zensical-site"
+nav = [
+  { "Getting started" = "index.md" },
+  { "Docker and Kubernetes" = "deployment.md" },
+  { "Sensor settings" = "sensors.md" },
+  { "OpenTelemetry and Jaeger" = "telemetry.md" },
+  { "Architecture" = "architecture.md" },
+  { "Troubleshooting" = "troubleshooting.md" },
+]
+
+[project.theme]
+variant = "modern"
+features = ["content.code.copy", "navigation.footer", "navigation.top", "search.highlight"]
+
+[project.theme.icon]
+logo = "fontawesome/brands/rust"
+repo = "fontawesome/brands/github"
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "blue grey"
+accent = "deep orange"
+toggle = { icon = "material/weather-night", name = "Use dark mode" }
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "blue grey"
+accent = "orange"
+toggle = { icon = "material/weather-sunny", name = "Use light mode" }
+
+[project.markdown_extensions.attr_list]
+[project.markdown_extensions.admonition]
+[project.markdown_extensions.pymdownx.highlight]
+[project.markdown_extensions.pymdownx.superfences]
+[project.markdown_extensions.pymdownx.snippets]
+check_paths = true
