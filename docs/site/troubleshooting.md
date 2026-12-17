@@ -37,4 +37,4 @@ the relevant TLS sensor is enabled.
 ## HTTP/3 status or duration is missing
 
 Passive capture on Linux ARM64 with AES-128-GCM can miss short HTTP/3 responses
-even when the request is correlated. See the [HTTP/3 limitations](https://github.com/antongrizli/rust-agent/blob/main/docs/http3-zero-code.md#passive-monitoring-limitations).
+even when the request is correlated.

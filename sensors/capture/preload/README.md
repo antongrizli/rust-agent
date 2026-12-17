@@ -131,8 +131,6 @@ HTTP/1.1 with origin-form and one Host. Up to 16 KiB and 96 header fields per bl
 
 The output is separated from request processing. Parsing, memory allocation, and section lock waiting remain in the application flow. Handlers are not async-signal-safe. Fork after startup of threads, library unload, prolonged memory consumption, and recovery after stderr write errors have not been verified. Real load testing is required before deployment to verify these limitations.
 
-Detailed results in [Stage 2 Report](../../../docs/http-stage2.md).
-
 [Re-run benchmark and thread analysis](results/README.md)
 
 ## Verification of stages 2.5–2.7

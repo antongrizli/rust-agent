@@ -60,7 +60,7 @@ Application and HTTP 504 timeout are different. Response 504 forms the test serv
 
 Regular run checks ChaCha20-Poly1305 and AES-128-GCM in both directions. To run only the AES variant, use `PAIR_AES_GCM=1 sh scripts/test-pair.sh`.
 
-On Linux, an example connects the [rustls adapter](../../sensors/http/rustls-quic/observer.rs) via `observer::observe_aes128(&mut provider)` before creating the QUIC configuration. The application with rustls 0.23 and ring must be rebuilt with the adapter. When using only `LD_PRELOAD` on Linux ARM64, the agent may miss short AES-GCM responses or fail to associate them with requests. [Passive mode limitation](../../docs/http3-zero-code.md#passive-monitoring-limitations). Without the symbol `rust_agent_quic_v1` in the process, the adapter leaves the provider unchanged. For HTTPS and ChaCha20-Poly1305, previous sensors are used.
+On Linux, an example connects the [rustls adapter](../../sensors/http/rustls-quic/observer.rs) via `observer::observe_aes128(&mut provider)` before creating the QUIC configuration. The application with rustls 0.23 and ring must be rebuilt with the adapter. When using only `LD_PRELOAD` on Linux ARM64, the agent may miss short AES-GCM responses or fail to associate them with requests. Without the symbol `rust_agent_quic_v1` in the process, the adapter leaves the provider unchanged. For HTTPS and ChaCha20-Poly1305, previous sensors are used.
 
 ## HTTP/3 verification via Jaeger v2
 
@@ -76,7 +76,7 @@ On Linux ARM64, HTTP/3 AES-128-GCM requests are fully captured (see below). Resp
 
 ## Only HTTP/3 AES-128-GCM requests without adapter
 
-After capturing the exact remainder (see docs/http3-zero-code.md), this check passes on the control secure in original form: eight associated pairs CLIENT → SERVER, `fallback_partial_headers` = 0. Test requirements remained unchanged.
+After capturing the exact remainder, this check passes on the control secure in original form: eight associated pairs CLIENT → SERVER, `fallback_partial_headers` = 0. Test requirements remained unchanged.
 
 For comparison, a variant with `traceparent` before `:authority` is available:
 
