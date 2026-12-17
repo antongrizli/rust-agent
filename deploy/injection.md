@@ -41,7 +41,7 @@ for switches, for example `http_server`, `http_client`, `grpc`, `kafka`,
 at `"auto"` for automatic selection. Set `tokio_corr` to `"off"` to disable
 Tokio correlation, which can affect parent links. Enable `native_otel` to capture
 supported spans created by the application's OpenTelemetry SDK.
-See the [sensor settings](../core/agent-runner/README.md#sensor-settings).
+See the [sensor settings](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/README.md#sensor-settings).
 
 The launcher searches `--config FILE`, `RUST_AGENT_CONFIG`, `./rust-agent.json`,
 then `/etc/rust-agent/config.json` in order. CLI options take precedence over

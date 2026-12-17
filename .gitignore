@@ -3,3 +3,4 @@ docs/*
 **/target/
 
 __pycache__/
+!docs/site/
