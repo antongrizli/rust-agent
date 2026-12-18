@@ -98,8 +98,9 @@ jobs:
             -v "$PWD/target/linux-amd64:/bin_agent:ro" \
             -v /tmp/axum-rest-api-sample/target/release/axum-web:/tmp/axum-web:ro \
             python:3.11-slim python3 -c '
-          import json, os, subprocess, time, urllib.request
-          env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent", SERVICE_HOST="127.0.0.1", SERVICE_PORT="8080",
+          import json, os, signal, subprocess, time, urllib.request
+          from pathlib import Path
+          env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent", RUST_AGENT_HTTP_STARTUP="1", SERVICE_HOST="127.0.0.1", SERVICE_PORT="8080",
             REDIS_HOST="real-e2e-redis", REDIS_PORT="6379", POSTGRES_USER="postgres", POSTGRES_PASSWORD="postgres",
             POSTGRES_HOST="real-e2e-pg", POSTGRES_PORT="5432", POSTGRES_DB="axum_web", POSTGRES_CONNECTION_POOL="5",
             JWT_SECRET="h3EX6ZaWGrR9uwd8MkzbxA2yQmBPvCfn", JWT_EXPIRE_ACCESS_TOKEN_SECONDS="3600",
@@ -117,12 +118,15 @@ jobs:
             toks = json.loads(urllib.request.urlopen(r, timeout=5).read().decode())
             for path in ("/v1/users", "/v1/accounts"):
               urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:8080{path}",
-                headers={"Authorization": f"Bearer {toks[\"access_token\"]}"}), timeout=5).read()
+                headers={"Authorization": "Bearer " + toks["access_token"]}), timeout=5).read()
             urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8080/v1/auth/logout",
-              headers={"Authorization": f"Bearer {toks[\"refresh_token\"]}"}, method="POST"), timeout=5).read()
+              headers={"Authorization": "Bearer " + toks["refresh_token"]}, method="POST"), timeout=5).read()
             time.sleep(1.5)
           finally:
-            subprocess.run(["pkill", "-TERM", "-f", "^/tmp/axum-web"])
+            # Signal the sample only so the agent can flush its spans.
+            for exe in Path("/proc").glob("[0-9]*/exe"):
+              if exe.resolve() == Path("/tmp/axum-web"):
+                os.kill(int(exe.parent.name), signal.SIGTERM)
             p.wait(timeout=10)
           '
           python3 scripts/e2e/verify_jaeger_v2.py \
@@ -142,14 +146,14 @@ jobs:
           docker exec real-e2e-redis redis-cli FLUSHALL
           docker run --rm --network rust-agent-real-e2e -v /tmp/rust-ecommerce-backend:/app -w /app \
             -e SQLX_OFFLINE=true -e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            rust:1-bookworm cargo build --release
-          strip /tmp/rust-ecommerce-backend/target/release/ecommerce_lab
+            rust:1-bookworm sh -ec 'cargo build --release && strip target/release/ecommerce_lab'
           docker run --rm --network rust-agent-real-e2e \
             -v "$PWD/target/linux-amd64:/bin_agent:ro" \
             -v /tmp/rust-ecommerce-backend/target/release/ecommerce_lab:/tmp/ecommerce_lab:ro \
             python:3.11-slim python3 -c '
-          import json, os, subprocess, time, urllib.request
-          env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent",
+          import json, os, signal, subprocess, time, urllib.request
+          from pathlib import Path
+          env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent", RUST_AGENT_HTTP_STARTUP="1",
             DATABASE_URL="postgres://postgres:postgres@real-e2e-pg:5432/ecommerce_lab",
             REDIS_URL="redis://real-e2e-redis:6379", KAFKA_BROKERS="redpanda:9092",
             APP_PORT="8080", APP_ENV="development", JWT_SECRET="supersecret_jwt_key_ecommerce_lab_2026")
@@ -172,7 +176,10 @@ jobs:
             req("POST", "/orders", {"items":[{"product_id":pid,"quantity":1}]}, tok)
             time.sleep(2.0)
           finally:
-            subprocess.run(["pkill", "-TERM", "-f", "^/tmp/ecommerce_lab"])
+            # Signal the sample only so the agent can flush its spans.
+            for exe in Path("/proc").glob("[0-9]*/exe"):
+              if exe.resolve() == Path("/tmp/ecommerce_lab"):
+                os.kill(int(exe.parent.name), signal.SIGTERM)
             p.wait(timeout=10)
           '
           python3 scripts/e2e/verify_jaeger_v2.py \
