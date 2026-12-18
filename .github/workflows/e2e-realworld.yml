@@ -93,8 +93,7 @@ jobs:
           git -C /tmp/axum-rest-api-sample checkout 344fe8dabfb0e51c41fae80f984a54dc582332e6
           docker exec real-e2e-pg psql -U postgres -c "CREATE DATABASE axum_web;"
           docker run --rm --network rust-agent-real-e2e -v /tmp/axum-rest-api-sample:/app -w /app \
-            rust:1-bookworm cargo build --release
-          strip /tmp/axum-rest-api-sample/target/release/axum-web
+            rust:1-bookworm sh -ec 'cargo build --release && strip target/release/axum-web'
           docker run --rm --network rust-agent-real-e2e \
             -v "$PWD/target/linux-amd64:/bin_agent:ro" \
             -v /tmp/axum-rest-api-sample/target/release/axum-web:/tmp/axum-web:ro \
