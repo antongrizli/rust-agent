@@ -3,6 +3,8 @@
 [Documentation](https://antongrizli.github.io/rust-agent/) ·
 [Docker and Kubernetes injection, sensor settings and OTLP export](deploy/injection.md)
 
+[Release 0.1.4](https://antongrizli.github.io/rust-agent/#whats-new-in-014) · `ghcr.io/antongrizli/rust-agent:0.1.4` · Linux AMD64 and ARM64
+
 rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Optionally configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
 
 For dynamic glibc or musl applications, [set LD_PRELOAD to /opt/rust-agent/libagent_auto.so](docs/site/docker.md#keep-the-existing-entrypoint) to select sensors and send OTLP traces without a config file or entrypoint change. This starts the same supervisor and sensor pipeline as the explicit launcher.

@@ -121,6 +121,35 @@ look for an INTERNAL `lock.contention` child and its `os.mutex.wait_ms`
 attribute. Set `RUST_AGENT_LOCK_WAIT_MS` to tune the minimum duration.
 A wait without an active context can appear in its own trace.
 
+## Startup and background tasks
+
+Version 0.1.4 adds two optional environment variables for the Linux preload
+sensors. Both default to off. Set them on the application container before
+launching the agent. Keep the corresponding protocol sensors enabled.
+
+```sh
+export RUST_AGENT_HTTP_STARTUP=1
+export RUST_AGENT_BACKGROUND_TASKS=1
+```
+
+**HTTP startup.** For an HTTP/1 service, `RUST_AGENT_HTTP_STARTUP=1` groups
+otherwise unparented database, DNS and runtime spans that start before the
+first inbound request under `process.startup`. This includes migrations and
+polls that finish after the request begins. The first request keeps its own
+trace. The startup interval includes any idle time before that request.
+
+**Background tasks.** For a bounded capture with Tokio correlation enabled,
+`RUST_AGENT_BACKGROUND_TASKS=1` groups otherwise unparented Redis, PostgreSQL,
+Kafka and DNS operations by the active Tokio task. With both options enabled,
+startup takes precedence until the first request. Existing request parents
+take precedence over either option.
+
+In Jaeger, look for a `tokio.background_task` span with children such as
+Redis `UNWATCH`, `PING` and `RPOPLPUSH`. The agent tracks up to 1,024 task
+IDs per decoder and emits the parent spans when capture ends. A running
+service can therefore show children before their parent appears. Allow the
+launcher to finish flushing before checking for orphans.
+
 ## Full configuration
 
 ```json

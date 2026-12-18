@@ -8,6 +8,18 @@ and ARM64 with glibc, musl and fully static binaries.
 [Deploy with Docker](deployment.md#docker-with-environment-variables){ .md-button .md-button--primary }
 [Deploy on Kubernetes](deployment.md#kubernetes-with-environment-variables){ .md-button }
 
+## What's new in 0.1.4
+
+- Link database migrations and background worker activity to their own traces with
+  [opt-in startup and task correlation](sensors.md#startup-and-background-tasks).
+- Follow SQLx and Diesel queries across more Tokio task layouts in stripped
+  x86-64 binaries. Capture rustls HTTPS calls that use the x86-64 VAES path.
+- Trace OpenAI Responses calls and correlate Codex tool calls with command
+  execution. See the [runner guide](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/README.md#openai-responses-and-existing-genai-traces).
+
+The [real-world test run](https://github.com/antongrizli/rust-agent/actions/runs/50318300911)
+covered Vaultwarden, two Axum services and the PostgreSQL and Redis example on Linux AMD64.
+
 ## Check library compatibility
 
 Find your crate and version in the [compatibility matrix](compatibility.md).
@@ -21,8 +33,8 @@ for the expected trace shape and limitations.
 With Docker running, pull the versioned image and run a short process.
 
 ```sh
-docker pull ghcr.io/antongrizli/rust-agent:0.1.3
-docker run --rm ghcr.io/antongrizli/rust-agent:0.1.3 -- /bin/true
+docker pull ghcr.io/antongrizli/rust-agent:0.1.4
+docker run --rm ghcr.io/antongrizli/rust-agent:0.1.4 -- /bin/true
 ```
 
 Look for `"agent_runner":true` and exit code 0. This verifies startup.
