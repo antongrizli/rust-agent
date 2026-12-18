@@ -387,6 +387,14 @@ int main(void) {
   assert(poll_shape(pc,pc,pc+74)==SHAPE_UNKNOWN);
   large[74]^=1;
   assert(poll_shape(pc,pc,pc+sizeof large)==SHAPE_UNKNOWN);
+  /* The stripped Axum login task has four stack probes before dispatch. */
+  uint8_t axum[105] = {0xe9,0,0,0,0};
+  memcpy(axum+5+81, dispatch, sizeof dispatch);
+  pc = (word)axum;
+  assert(poll_shape(pc,pc,pc+sizeof axum-1)==SHAPE_UNKNOWN);
+  assert(poll_shape(pc,pc,pc+sizeof axum)==SHAPE_OUTLINED);
+  axum[104]^=1;
+  assert(poll_shape(pc,pc,pc+sizeof axum)==SHAPE_UNKNOWN);
 #endif
   test_task_bucket_hole();
   test_pool_parent();
