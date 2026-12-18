@@ -213,6 +213,7 @@ typedef int (*tokio_bind_fn)(const char *, const char *, uint8_t);
 typedef int (*tokio_resolve_fn)(char *, char *, uint8_t *);
 
 static tokio_active_fn tokio_active;
+static uint64_t (*background_task)(uint64_t);
 static tokio_bind_fn tokio_bind;
 static tokio_resolve_fn tokio_resolve;
 typedef int (*http1_parent_fn)(char *, char *, uint8_t *, int);
@@ -221,6 +222,9 @@ static pthread_once_t tokio_bridge_once = PTHREAD_ONCE_INIT;
 
 static void resolve_tokio_bridge(void)
 {
+    const char *background = getenv("RUST_AGENT_BACKGROUND_TASKS");
+    if (background && !strcmp(background, "1"))
+        background_task = dlsym(RTLD_DEFAULT, "rust_agent_background_task");
     tokio_active = (tokio_active_fn)dlsym(RTLD_DEFAULT, "rust_agent_tokio_corr_active");
     tokio_bind = (tokio_bind_fn)dlsym(RTLD_DEFAULT, "rust_agent_bind_task_context");
     http1_parent = (http1_parent_fn)dlsym(RTLD_DEFAULT, "rust_agent_http1_parent");
@@ -437,8 +441,22 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
         const char *ctid = use_tls ? tls_ctx.trace_id : one_tid;
         const char *csid = use_tls ? tls_ctx.span_id : one_sid;
         uint8_t cfl = use_tls ? tls_ctx.flags : one_flags;
-        if (tls_enqueue_owned(tls_ctx.active ? tls_ctx.span_id : NULL,
-                              parent == 2 ? 'N' : dir, now_mono_ns(), key, buf, len, has_ctx, ctid, csid, cfl))
+        char marker = parent == 2 ? 'N' : dir;
+        const char *owner = tls_ctx.active ? tls_ctx.span_id : NULL;
+        char task_id[17];
+        if (background_task && !has_ctx && dir == 'W' && parent < 0) {
+            uint32_t fd = (uint32_t)(uintptr_t)key;
+            if (key == (const void *)0x3 || (((uintptr_t)key >> 32) == 1 && fd < 4096 &&
+                (redis_fds[fd] || pg_fds[fd] || kafka_fds[fd]))) {
+                uint64_t id = background_task(fast_rand64());
+                if (id) {
+                    snprintf(task_id, sizeof task_id, "%016llx", (unsigned long long)id);
+                    owner = task_id;
+                    marker = 'T';
+                }
+            }
+        }
+        if (tls_enqueue_owned(owner, marker, now_mono_ns(), key, buf, len, has_ctx, ctid, csid, cfl))
             return;
     }
     size_t cap = len > CAP ? CAP : len;

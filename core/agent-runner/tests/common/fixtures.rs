@@ -1066,6 +1066,38 @@ pub fn scenario_libpq_startup(base_wall_ns: u128, service: &str) -> SensorScenar
     }
 }
 
+pub fn scenario_background_tasks(base_wall_ns: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut spans = Vec::new();
+    // Two workers interleave writes. Replies carry no current task and must
+    // resolve via the pending command, including a split empty dequeue.
+    for (dir, ts, conn, bytes) in [
+        ('T', 100, "fd:90", &b"*1\r\n$7\r\nUNWATCH\r\n*2\r\n$4\r\nPING\r\n$1\r\n7\r\naaaaaaaaaaaaaaaa"[..]),
+        ('T', 120, "fd:91", b"*1\r\n$4\r\nPING\r\nbbbbbbbbbbbbbbbb"),
+        ('R', 130, "fd:91", b"+PONG\r\n"),
+        ('R', 140, "fd:90", b"+OK\r\n$1\r\n7\r\n"),
+        ('T', 150, "fd:90", b"*3\r\n$9\r\nRPOPLPUSH\r\n$4\r\njobs\r\n$4\r\nbusy\r\naaaaaaaaaaaaaaaa"),
+        ('R', 160, "fd:90", b"$"),
+        ('R', 170, "fd:90", b"-1\r\n"),
+    ] {
+        spans.extend(dec.push_parsed_line(line(dir, ts, base_wall_ns, conn, bytes.to_vec(), None)));
+    }
+    spans.extend(dec.finish());
+    SensorScenario {
+        name: "background_tasks",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![
+            node("CLIENT", "tokio.background_task", vec![
+                node("CLIENT", "UNWATCH", vec![]),
+                node("CLIENT", "PING", vec![]),
+                node("CLIENT", "RPOPLPUSH", vec![]),
+            ]),
+            node("CLIENT", "tokio.background_task", vec![node("CLIENT", "PING", vec![])]),
+        ],
+        spans,
+    }
+}
+
 pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> SensorScenario {
     let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
     let mut spans = Vec::new();
@@ -1566,6 +1598,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_kafka(base_wall_ns, service),
         scenario_nats_amqp(base_wall_ns, service),
         scenario_databases_and_caches(base_wall_ns, service),
+        scenario_background_tasks(base_wall_ns, service),
         scenario_libpq_startup(base_wall_ns, service),
         scenario_multiplexed(base_wall_ns, service),
         scenario_compressed_tls(base_wall_ns, service),

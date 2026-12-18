@@ -218,6 +218,12 @@ int main(void)
     memset(payload, 0xab, sizeof(payload));
     const char *tid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const char *sid = "1111111111111111";
+    assert(tls_enqueue_owned(sid, 'T', 1, NULL, payload, CAP, 0, NULL, NULL, 0));
+    assert(lane->items[4] == 'W' && lane->items[5] == 0 && lane->items[7] == 4);
+    assert(!memcmp(lane->items + 32, payload, CAP));
+    assert(!memcmp(lane->items + 32 + CAP, sid, 16));
+    assert(atomic_load(&lane->head) == 32 + CAP + 16);
+    atomic_store(&lane->head, 0);
     for (unsigned i = 0; i < 256; i++)
         assert(tls_enqueue_owned(i == 1 ? "2222222222222222" : NULL,
                                  i > 1 ? 'W' : 'N', i, NULL, payload, sizeof(payload), 1, tid, sid, 1));

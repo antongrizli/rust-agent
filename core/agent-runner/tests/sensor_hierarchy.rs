@@ -181,6 +181,14 @@ fn libpq_startup_has_a_real_connection_parent() {
 }
 
 #[test]
+fn background_tasks_keep_redis_workers_separate() {
+    let sc = fixtures::scenario_background_tasks(BASE_WALL_NS, "jobs");
+    let worker = sc.spans.iter().find(|s| s.span_id == "aaaaaaaaaaaaaaaa").unwrap();
+    assert_eq!(worker.duration_ns, 70);
+    assert_scenario(sc);
+}
+
+#[test]
 fn databases_and_caches_hierarchy() {
     let sc = fixtures::scenario_databases_and_caches(BASE_WALL_NS, "db-svc");
     let ch = sc.spans.iter().find(|s| s.name == "SELECT default").unwrap();

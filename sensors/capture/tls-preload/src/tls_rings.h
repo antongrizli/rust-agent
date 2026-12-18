@@ -105,8 +105,9 @@ static int tls_enqueue_owned(const char *request_sid, char dir, uint64_t ts, con
     uint16_t cap = total_len > CAP ? CAP : (uint16_t)total_len;
     /* An SDK write can also carry the request ID restored by Tokio.
      * Keep the two identities atomic even if another ring overflows. */
-    unsigned extra = dir == 'N' && has_ctx && request_sid ? 16 : 0;
-    if (cap > CAP - extra) cap = CAP - extra;
+    unsigned extra = ((dir == 'N' && has_ctx) || (dir == 'T' && !has_ctx)) && request_sid ? 16 : 0;
+    // A task token uses space otherwise reserved for the 48-byte W3C context.
+    if (has_ctx && cap > CAP - extra) cap = CAP - extra;
     unsigned off = has_ctx ? 80u : 32u;
     unsigned need = off + cap + extra;
     unsigned available = (tail > pos ? tail : tail + TLS_RING_BYTES) - pos;
@@ -120,11 +121,11 @@ static int tls_enqueue_owned(const char *request_sid, char dir, uint64_t ts, con
     uint32_t len = (uint32_t)total_len;
     memcpy(dst, "\036TL1", 4);
     /* Byte 7 marks a broker read (1), SDK write (2), or SDK write
-     * with a 16-byte request SID at the end of the captured data (3). */
-    dst[4] = (uint8_t)(dir == 'B' ? 'R' : dir == 'N' ? 'W' : dir);
+     * with a 16-byte request SID at the end of the captured data (3),\n     * or an unbound background write with a local task ID suffix (4). */
+    dst[4] = (uint8_t)(dir == 'B' ? 'R' : (dir == 'N' || dir == 'T') ? 'W' : dir);
     dst[5] = has_ctx != 0;
     dst[6] = flags;
-    dst[7] = extra ? 3 : dir == 'N' ? 2 : dir == 'B';
+    dst[7] = extra ? (dir == 'T' ? 4 : 3) : dir == 'N' ? 2 : dir == 'B';
     memcpy(dst + 8, &ts, 8);
     memcpy(dst + 16, &id, 8);
     memcpy(dst + 24, &len, 4);

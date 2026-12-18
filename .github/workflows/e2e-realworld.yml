@@ -154,6 +154,7 @@ jobs:
           import json, os, signal, subprocess, time, urllib.request
           from pathlib import Path
           env = dict(os.environ, RUST_AGENT_BIN_DIR="/bin_agent", RUST_AGENT_HTTP_STARTUP="1",
+            RUST_AGENT_BACKGROUND_TASKS="1",
             DATABASE_URL="postgres://postgres:postgres@real-e2e-pg:5432/ecommerce_lab",
             REDIS_URL="redis://real-e2e-redis:6379", KAFKA_BROKERS="redpanda:9092",
             APP_PORT="8080", APP_ENV="development", JWT_SECRET="supersecret_jwt_key_ecommerce_lab_2026")

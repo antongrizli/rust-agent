@@ -69,6 +69,7 @@ static struct entry {
   struct task_ctx source;
   int notified;
   int driver;
+  uint64_t background_id;
   const void *poll_owner;
 } tasks[16384][4];
 
@@ -975,6 +976,25 @@ rust_agent_rayon_exit_job(void) {
     rayon_ctx.valid = 0;
     apply_tls_ctx(NULL);
   }
+}
+
+/* Only the actively polled task owns this local ID. Never propagate it as
+ * W3C context or reuse it after deallocation, even at the same address. */
+__attribute__((visibility("default"))) uint64_t
+rust_agent_background_task(uint64_t candidate) {
+  word p = current.task;
+  if (!p || current.ctx.valid || current.driver)
+    return 0;
+  uint64_t id = 0;
+  pthread_mutex_lock(stripe(p));
+  struct entry *e = slot(p);
+  if (e->key == p && e->poll_owner && !e->ctx.valid) {
+    if (!e->background_id)
+      e->background_id = candidate;
+    id = e->background_id;
+  }
+  pthread_mutex_unlock(stripe(p));
+  return id;
 }
 
 __attribute__((visibility("default"))) int

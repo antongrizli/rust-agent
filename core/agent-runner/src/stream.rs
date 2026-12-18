@@ -96,6 +96,7 @@ pub struct LiveDecoder {
     response_parts: HashMap<(char, [u8; 16]), Vec<u8>>,
     tls_records: HashMap<(char, [u8; 16]), http1::Line>,
     startup: Option<HttpStartup>,
+    background: HashMap<String, BackgroundTask>,
     cli_parent: Option<(String, String, u8)>,
     service: String,
     source: String,
@@ -154,6 +155,13 @@ pub struct LiveDecoder {
     crash_signal: Option<i32>,
     rnd_seq: u64,
     tokio_corr: Option<Arc<Mutex<TokioCorrelator>>>,
+}
+
+// Only emit a task root when the capture includes at least one completed
+// child. The map is bounded and drained at normal or fatal process exit.
+struct BackgroundTask {
+    root: SpanRecord,
+    observed: bool,
 }
 
 /// Opt-in launch interval for HTTP/1 services. Keep only the root after the
@@ -257,6 +265,7 @@ impl LiveDecoder {
             response_parts: HashMap::new(),
             tls_records: HashMap::new(),
             startup: None,
+            background: HashMap::new(),
             cli_parent: None,
             service,
             source,
@@ -1011,7 +1020,28 @@ impl LiveDecoder {
         self.dispatch_record(line, size, out);
     }
 
-    fn dispatch_record(&mut self, mut line: http1::Line, size: usize, out: &mut Vec<SpanRecord>) {
+    fn dispatch_record(&mut self, mut line: http1::Line, mut size: usize, out: &mut Vec<SpanRecord>) {
+        // A task token is local to the capture, never a remote traceparent.
+        // Leave initialization to process.startup until the first request.
+        if line.dir == 'T' {
+            let Some(n) = line.payload.len().checked_sub(16) else { return };
+            let Ok(id) = std::str::from_utf8(&line.payload[n..]) else { return };
+            if !id.bytes().all(|b| b.is_ascii_hexdigit()) || id == "0000000000000000" { return; }
+            if line.parent_ctx.is_none() && self.startup.as_ref().is_none_or(|s| s.end.is_some())
+                && (self.background.len() < MAX_CONNS || self.background.contains_key(id))
+            {
+                let task = self.background.entry(id.to_owned()).or_insert_with(|| {
+                    let mut span = launch_root(&self.service, line.wall_ns as u64, "tokio.background_task");
+                    span.span_id = id.to_owned();
+                    BackgroundTask { root: span, observed: false }
+                });
+                let root = &task.root;
+                line.parent_ctx = Some((root.trace_id.clone(), root.span_id.clone(), root.trace_flags));
+            }
+            line.payload.truncate(n);
+            size = n;
+            line.dir = 'W';
+        }
         // TL1 marker 3 appends the provisional inbound span ID to the
         // captured bytes. Remove it before any protocol decoder runs.
         let request_owner = if line.dir == 'P' {
@@ -1151,6 +1181,7 @@ impl LiveDecoder {
                 }
             }
         }
+        self.observe_background(&out[start_out..]);
         if let Some(startup) = &mut self.startup {
             if startup.end.is_none() {
                 startup.root.duration_ns = startup.root.duration_ns.max(
@@ -1354,8 +1385,36 @@ impl LiveDecoder {
         self.responses.executions = Some((commands, root.clone(), end));
     }
 
+    // Replies can complete on another poll. Use the context saved at write
+    // time and cover exactly the observed work, including overlapping calls.
+    fn observe_background(&mut self, spans: &[SpanRecord]) {
+        if self.background.is_empty() { return; }
+        for span in spans {
+            if let Some(parent) = &span.parent_span_id
+                && let Some(task) = self.background.get_mut(parent)
+                && task.root.trace_id == span.trace_id
+            {
+                let root = &mut task.root;
+                let mut end = span.start_unix_ns.saturating_add(span.duration_ns);
+                if task.observed {
+                    end = end.max(root.start_unix_ns.saturating_add(root.duration_ns));
+                }
+                task.observed = true;
+                root.start_unix_ns = root.start_unix_ns.min(span.start_unix_ns);
+                root.duration_ns = end - root.start_unix_ns;
+            }
+        }
+    }
+
+    fn drain_background(&mut self, out: &mut Vec<SpanRecord>) {
+        self.observe_background(out);
+        out.extend(self.background.drain().filter_map(|(_, task)| task.observed.then_some(task.root)));
+    }
+
     pub fn finish(&mut self) -> Vec<SpanRecord> {
-        self.finish_capture(None)
+        let mut out = self.finish_capture(None);
+        self.drain_background(&mut out);
+        out
     }
 
     fn finish_capture(&mut self, signal: Option<&str>) -> Vec<SpanRecord> {
@@ -1414,6 +1473,7 @@ impl LiveDecoder {
             }
             self.rnd_seq = rnd_seq;
         }
+        self.drain_background(&mut out);
         out
     }
 }
@@ -1431,13 +1491,15 @@ pub fn read_tls1_frame(r: &mut impl std::io::Read, wall_ns: u128) -> std::io::Re
     let ts = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
     let key = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
     let cap_len = u16::from_le_bytes(hdr[28..30].try_into().unwrap()) as usize;
-    if (dir != 'R' && dir != 'W') || cap_len > 4096 {
+    let max_len = if (dir, has_ctx, hdr[7]) == ('W', false, 4) { 4096 + 16 } else { 4096 };
+    if (dir != 'R' && dir != 'W') || cap_len > max_len {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TLS1 header"));
     }
     let dir = match (dir, has_ctx, hdr[7]) {
         ('R', true, 1) => 'B',
         ('W', true, 2) => 'N',
         ('W', true, 3) => 'P',
+        ('W', false, 4) => 'T',
         _ => dir,
     };
     let parent_ctx = if has_ctx {
@@ -2048,6 +2110,28 @@ mod tests {
     }
 
     #[test]
+    fn background_tasks_drain_on_crash_without_claiming_unmarked_commands() {
+        let mut dec = LiveDecoder::new_auto("jobs".into(), "test".into(), false);
+        let token = "aaaaaaaaaaaaaaaa";
+        let ping = "*1\r\n$4\r\nPING\r\n";
+        dec.push_parsed_line(event('T', "fd:1", "short", None));
+        dec.push_parsed_line(event('T', "fd:2", "ignored1111111111111111", None));
+        dec.push_parsed_line(event('W', "fd:3", ping, None));
+        dec.push_parsed_line(event('R', "fd:3", "+PONG\r\n", None));
+        let out = dec.push_parsed_line(event('T', "fd:4", &format!("{ping}{token}"), None));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].parent_span_id.is_none());
+        let spans = dec.drain_in_flight_on_crash("SIGABRT");
+        assert_eq!(spans.len(), 2);
+        let child = spans.iter().find(|s| s.name == "PING").unwrap();
+        assert_eq!(child.status, "ERROR");
+        assert_eq!(child.parent_span_id.as_deref(), Some(token));
+        let root = spans.iter().find(|s| s.span_id == token).unwrap();
+        assert_eq!(root.trace_id, child.trace_id);
+        assert!(dec.finish().is_empty());
+    }
+
+    #[test]
     fn decodes_binary_tls1_frames_directly_into_live_decoder() {
         fn enc_tls1(dir: u8, ts: u64, key: u64, ctx: Option<(&str, &str, u8)>, payload: &[u8]) -> Vec<u8> {
             let mut f = vec![0u8; 32];
@@ -2068,6 +2152,14 @@ mod tests {
         }
         let tid = "cccccccccccccccccccccccccccccccc";
         let sid = "4444444444444444";
+        let mut task = enc_tls1(b'W', 80, 4, None, &[b'a'; 4096 + 16]);
+        task[7] = 4;
+        let marked = read_tls1_frame(&mut task.as_slice(), 0).unwrap().unwrap();
+        assert_eq!(marked.dir, 'T');
+        assert!(marked.parent_ctx.is_none());
+        assert!(read_tls1_frame(&mut &task[..task.len() - 1], 0).is_err());
+        task[7] = 0;
+        assert!(read_tls1_frame(&mut task.as_slice(), 0).is_err());
         let mut broker = enc_tls1(b'R', 90, 4, Some((tid, sid, 1)), b"MSG a 1 0\r\n\r\n");
         broker[7] = 1;
         let bound = read_tls1_frame(&mut broker.as_slice(), 0).unwrap().unwrap();

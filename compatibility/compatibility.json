@@ -813,6 +813,7 @@
     ]
   },
   "hierarchy": [
+    "background_tasks",
     "cli",
     "commands",
     "compressed_tls",
@@ -846,8 +847,9 @@
     "tonic_loopback",
     "vaes_https"
   ],
-  "hierarchy_tests": 36,
+  "hierarchy_tests": 37,
   "jaeger": [
+    "background_tasks",
     "cli",
     "commands",
     "compressed_tls",

@@ -174,6 +174,24 @@ static void test_hint_collision(void) {
   assert(pthread_barrier_destroy(&hint_barrier) == 0);
 }
 
+static void test_background_task(void) {
+  word p = 128;
+  struct frame saved = current;
+  current = poll_frame(p, &saved);
+  assert(rust_agent_background_task(11) == 11);
+  finish_poll(p, &saved);
+  assert(!rust_agent_background_task(12));
+  current = poll_frame(p, &saved);
+  assert(rust_agent_background_task(13) == 11);
+  current.ctx.valid = 1;
+  assert(!rust_agent_background_task(14));
+  drop_task(p);
+  current = poll_frame(p, &saved);
+  assert(rust_agent_background_task(15) == 15);
+  drop_task(p);
+  current = saved;
+}
+
 static void test_task_bucket_hole(void) {
   word a = 128, b = 256;
   while (slot(a) != slot(b))
@@ -396,6 +414,7 @@ int main(void) {
   axum[104]^=1;
   assert(poll_shape(pc,pc,pc+sizeof axum)==SHAPE_UNKNOWN);
 #endif
+  test_background_task();
   test_task_bucket_hole();
   test_pool_parent();
   test_hint_collision();

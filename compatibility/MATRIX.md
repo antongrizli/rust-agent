@@ -126,7 +126,7 @@ These targets lack primary suite coverage. The separate worker table records par
 
 ## Sensor and test inventory
 
-22 registered decoders and 10 supporting components. 32 directly referenced scenarios in [36 hierarchy tests](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/sensor_hierarchy.rs). [Jaeger export](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/common/fixtures.rs) selects 28 scenarios.
+22 registered decoders and 10 supporting components. 33 directly referenced scenarios in [37 hierarchy tests](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/sensor_hierarchy.rs). [Jaeger export](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/common/fixtures.rs) selects 29 scenarios.
 
 Rust counts are literal `#[test]` declarations in the source subtree. C counts are test files. A scenario name links a decoder to one hierarchy fixture. Components are listed separately from registered decoders.
 
