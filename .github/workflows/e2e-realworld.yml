@@ -182,11 +182,12 @@ jobs:
                 os.kill(int(exe.parent.name), signal.SIGTERM)
             p.wait(timeout=10)
           '
+          # The pinned login handler runs bcrypt::verify synchronously on a Tokio worker.
           python3 scripts/e2e/verify_jaeger_v2.py \
             --service ecommerce-ci \
             --forbid-orphans --allow-root-kind SERVER,CLIENT,CONSUMER \
             --expect-op "GET /health/db=2" \
-            --expect-op "POST /auth/login=2" \
+            --expect-op "POST /auth/login=2" --expect-long-poll "POST /auth/login" \
             --expect-op "POST /products=5" \
             --expect-op "POST /orders=13" \
             --expect-any-op "ecom-order-events publish" \

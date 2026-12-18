@@ -41,6 +41,30 @@ def mk_span(trace_id: str, span_id: str, parent_id: str | None, kind: int, name:
 
 
 class TestVerifyJaegerV2(unittest.TestCase):
+    def test_expected_long_poll_is_additional_and_strictly_scoped(self) -> None:
+        op = "POST /auth/login"
+        server = mk_span("t", "s", None, 2, op)
+        query = mk_span("t", "q", "s", 3, "SELECT users")
+        poll = mk_span("t", "p", "s", 1, "tokio.long_poll")
+        poll["status"] = {"code": 2}
+        poll["attributes"] = [{"key": "error.type", "value": {"stringValue": "blocking_async_executor"}}]
+        trace = [server, query, poll]
+        self.assertEqual(vj.verify_operation(trace, op, 2, False, True), 1)
+        self.assertEqual(vj.verify_operation(trace[:2], op, 2, False, False), 0)
+        with self.assertRaises(AssertionError):
+            vj.verify_operation(trace, op, 2, False, False)
+        for invalid in (
+            [server, poll], [server, query], trace + [dict(poll, spanId="extra")],
+            [server, dict(query, status={"code": 2}), poll],
+            [server, query, dict(poll, parentSpanId="q")],
+            [server, query, dict(poll, endTimeUnixNano="2001")],
+            [server, query, dict(poll, kind=3)],
+            [server, query, dict(poll, attributes=[])],
+            [server, query, dict(poll, name="lock.contention")],
+        ):
+            with self.subTest(trace=invalid), self.assertRaises(AssertionError):
+                vj.verify_operation(invalid, op, 2, False, True)
+
     def test_valid_multi_span_trace_builds_expected_tree(self) -> None:
         raw = mk_otlp_ndjson([
             mk_span("t1", "s1", None, 2, "POST"),

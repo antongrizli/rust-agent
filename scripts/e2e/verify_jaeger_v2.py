@@ -151,11 +151,44 @@ def diff_trees(expected: list[dict], actual: list[dict]) -> list[str]:
     ]
 
 
+def verify_operation(spans: list[dict], op_name: str, min_spans: int,
+                     allow_outside: bool, expect_long_poll: bool) -> int:
+    srv = next(s for s in spans if normalize_kind(s.get("kind")) == "SERVER" and s["name"] == op_name)
+    s0, s1 = int(srv["startTimeUnixNano"]), int(srv["endTimeUnixNano"])
+    polls = 0
+    for ch in spans:
+        if ch["spanId"] == srv["spanId"]:
+            continue
+        c0, c1 = int(ch["startTimeUnixNano"]), int(ch["endTimeUnixNano"])
+        if not allow_outside:
+            assert s0 <= c0 and c1 <= s1, (
+                f"{op_name}: child {ch['name']} [{c0}..{c1}] outside parent [{s0}..{s1}]"
+            )
+        if ch.get("status", {}).get("code", 0) != 2:
+            continue
+        if (expect_long_poll and ch["name"] == "tokio.long_poll"
+                and normalize_kind(ch.get("kind")) == "INTERNAL"
+                and ch.get("parentSpanId") == srv["spanId"]
+                and any(a["key"] == "error.type" and a["value"].get("stringValue") == "blocking_async_executor"
+                        for a in ch.get("attributes", []))):
+            polls += 1
+        else:
+            raise AssertionError(f"unexpected ERROR child {ch['name']} in {op_name}")
+    assert polls == int(expect_long_poll), f"{op_name}: expected {int(expect_long_poll)} long polls, got {polls}"
+    # A runtime diagnostic must never substitute for a missing application span.
+    assert len(spans) - polls >= min_spans, (
+        f"{op_name}: expected >={min_spans} application spans, got {len(spans) - polls}"
+    )
+    return polls
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--jaeger", default="http://127.0.0.1:16686")
     p.add_argument("--service", required=True)
     p.add_argument("--expect-op", action="append", default=[], help="op_name=min_spans")
+    p.add_argument("--expect-long-poll", action="append", default=[], metavar="OP",
+                   help="Require one additional blocking_async_executor error under this --expect-op")
     p.add_argument("--expect-any-op", action="append", default=[], help="operation that must exist (e.g. Kafka)")
     p.add_argument("--forbid-secret", action="append", default=[])
     p.add_argument("--allow-outside-op", action="append", default=[])
@@ -165,6 +198,9 @@ def main() -> None:
     p.add_argument("--dump-json", default="", help="Write normalized actual traces & trees JSON to this file")
     p.add_argument("--expect-tree", default="", help="Path to expected trees JSON file for exact expected vs actual hierarchy diff")
     args = p.parse_args()
+    for op in args.expect_long_poll:
+        if op not in {spec.rsplit("=", 1)[0] for spec in args.expect_op}:
+            p.error(f"--expect-long-poll requires a matching --expect-op for {op!r}")
 
     now = datetime.datetime.now(datetime.timezone.utc)
     t0 = (now - datetime.timedelta(minutes=args.lookback_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -200,20 +236,9 @@ def main() -> None:
         assert matched, f"no SERVER trace found for {op_name!r} (ops={sorted(all_ops)})"
 
         best = max(matched, key=len)
-        assert len(best) >= min_spans, f"{op_name}: expected >={min_spans} spans, got {len(best)}"
-
-        srv = next(s for s in best if normalize_kind(s.get("kind")) == "SERVER" and s["name"] == op_name)
-        s0, s1 = int(srv["startTimeUnixNano"]), int(srv["endTimeUnixNano"])
-        for ch in best:
-            if ch["spanId"] == srv["spanId"]:
-                continue
-            c0, c1 = int(ch["startTimeUnixNano"]), int(ch["endTimeUnixNano"])
-            assert ch.get("status", {}).get("code", 0) != 2, f"unexpected ERROR child {ch['name']} in {op_name}"
-            if op_name not in args.allow_outside_op:
-                assert s0 <= c0 and c1 <= s1, (
-                    f"{op_name}: child {ch['name']} [{c0}..{c1}] outside parent [{s0}..{s1}]"
-                )
-        print(f"OK {args.service} | {op_name} ({len(best)} spans, all inside=True, err=0)")
+        polls = verify_operation(best, op_name, min_spans, op_name in args.allow_outside_op,
+                                 op_name in args.expect_long_poll)
+        print(f"OK {args.service} | {op_name} ({len(best)} spans, expected long polls={polls}, unexpected errors=0)")
 
     if args.forbid_orphans or args.dump_json or args.expect_tree:
         qs_all = urllib.parse.urlencode({
