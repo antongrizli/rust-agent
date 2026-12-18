@@ -13,6 +13,7 @@ nav = [
   { "Docker and Kubernetes" = "deployment.md" },
   { "Sensor settings" = "sensors.md" },
   { "OpenTelemetry and Jaeger" = "telemetry.md" },
+  { "Trace Codex in Jaeger" = "codex.md" },
   { "Architecture" = "architecture.md" },
   { "Troubleshooting" = "troubleshooting.md" },
 ]
