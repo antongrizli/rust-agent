@@ -252,13 +252,13 @@ token counts or model names from transport spans.
 
 ### Codex turn capture on Linux
 
-Run the native Codex binary under the supervisor with session recording enabled.
+The `codex` sensor is enabled by default for `codex` and `codex-native`. Start the CLI through the standard launcher with session recording enabled.
 
 ```sh
-rust-agent-run --codex-turns --service codex-genai --exporter otlp \
-  --otlp-endpoint http://jaeger:4318/v1/traces -- /path/to/native/codex
+OTEL_SERVICE_NAME=codex-genai OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+  rust-agent-run -- codex
 ```
 
-This mode follows the supervised process’s open rollout files under `CODEX_HOME/sessions` (default `~/.codex/sessions`). Use the native executable directly because the npm launcher creates a separate child process. Set Codex’s own `otel.trace_exporter` to `"none"` for a turn-only feed. The sensor targets the Codex 0.179.0 JSONL format. Ephemeral sessions and files open for less than a polling interval (100 ms) can escape capture.
+The runner reads new rollout events under `$CODEX_HOME/sessions` (default `~/.codex/sessions`) and emits one trace per recorded turn. It follows the native CLI directly or through the npm shim. Ephemeral runs and files open for less than 100 ms can escape capture.
 
-Each recorded user turn produces an `invoke_agent Codex` root with timed request, tool and response items. Search by `gen_ai.conversation.id` across turns. Set `RUST_AGENT_CODEX_CAPTURE_MESSAGES=true` to include user text and the final reply on the root span as `gen_ai.input.messages` and `gen_ai.output.messages`. The default is off. Set `RUST_AGENT_CODEX_CAPTURE_TOOLS=true` to capture tool arguments and results on named `execute_tool` spans. This is enabled in the local Codex Compose setup. Select a tool span and open **GenAI** to inspect the recorded input and output. Tool data may contain sensitive text even after credential filtering. The filter masks some common credential patterns, but other sensitive text can appear in the trace. The agent flushes on completion, cancellation or error and drains unfinished requests when the child exits.
+Use `RUST_AGENT_SENSORS='disable:codex'` or `RUST_AGENT_CODEX=false` to disable the sensor. The separate `codex_capture_messages` and `codex_capture_tools` switches default to off. Enable them through JSON, the sensor list or `RUST_AGENT_CODEX_CAPTURE_MESSAGES=true` and `RUST_AGENT_CODEX_CAPTURE_TOOLS=true`. Captured content may expose sensitive data to trace readers.

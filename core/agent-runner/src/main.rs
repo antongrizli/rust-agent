@@ -42,7 +42,6 @@ impl Role {
 }
 
 struct Opts {
-    codex_turns: bool,
     role: Role,
     #[cfg(feature = "quinn-probe")]
     probe_dir: Option<PathBuf>,
@@ -59,7 +58,7 @@ fn usage() -> ExitCode {
     eprintln!("active test: rust-agent-run --probe-secure-h3 DIR [--service NAME] [export options]");
     eprintln!(
         "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
-         \x20      [--codex-turns] [--mode auto|preload|tower] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
+         \x20      [--mode auto|preload|tower] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
          \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS]\n\
          \x20      [--sampler KIND] [--sampler-arg RATIO] [--inject-w3c] [--tokio-corr auto|on|off] -- <binary> [args...]"
     );
@@ -86,7 +85,6 @@ fn parse() -> Result<Opts, String> {
     let mut cli_tokio_corr: Option<String> = None;
     let mut cmd = vec![];
     let mut original_argv = None;
-    let mut codex_turns = false;
 
     let mut a = env::args().skip(1);
     while let Some(x) = a.next() {
@@ -97,7 +95,6 @@ fn parse() -> Result<Opts, String> {
                 }
                 probe_dir = Some(PathBuf::from(a.next().ok_or("missing probe directory")?));
             }
-            "--codex-turns" => codex_turns = true,
             "--config" => config_path = Some(PathBuf::from(a.next().ok_or("missing --config value")?)),
             "--role" => role = match a.next().ok_or("missing --role value")?.as_str() {
                 "auto" => Role::Auto, "server" => Role::Server, "client" => Role::Client,
@@ -185,7 +182,6 @@ fn parse() -> Result<Opts, String> {
     }
 
     Ok(Opts {
-        codex_turns,
         role, config_path, meta_out, cfg, cmd, original_argv,
         #[cfg(feature = "quinn-probe")]
         probe_dir,
@@ -395,12 +391,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    if o.codex_turns {
-        return codex_watch::run(&o).unwrap_or_else(|e| {
-            eprintln!("rust-agent-run: {e}");
-            ExitCode::FAILURE
-        });
-    }
     let _ = &o.config_path;
     if o.original_argv.is_some() { preload_start::install(); }
     let svc_name = o.cfg.resolved_service_name();
@@ -414,6 +404,17 @@ fn main() -> ExitCode {
     let tool = |n: &str| bin_dir.join(n);
 
     let target = o.cmd[0].clone();
+
+    // A standalone Codex installation can ship only the runner. With the full
+    // bundle, disabling Codex leaves the other sensors available as usual.
+    if codex_watch::is_codex(Path::new(&target))
+        && (sensors.codex || !tool("sensor-probe").exists())
+    {
+        return codex_watch::run(&o).unwrap_or_else(|e| {
+            eprintln!("rust-agent-run: {e}");
+            ExitCode::FAILURE
+        });
+    }
 
     let mut probe_cmd = Command::new(tool("sensor-probe"));
     probe_cmd.env("RUST_AGENT_NATIVE_OTEL", if sensors.native_otel { "1" } else { "0" });
