@@ -1007,24 +1007,61 @@ pub fn scenario_nats_amqp(base_wall_ns: u128, service: &str) -> SensorScenario {
 }
 
 pub fn scenario_libpq_startup(base_wall_ns: u128, service: &str) -> SensorScenario {
-    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false);
+    let mut dec = LiveDecoder::new_auto(service.into(), "preload_plain".into(), false)
+        .with_http_startup(base_wall_ns as u64);
     let mut spans = Vec::new();
+    spans.extend(dec.push_parsed_line(line(
+        'W', 500, base_wall_ns, "0x3", b"DNSR 100 0 db.local".to_vec(), None,
+    )));
     for (ts, dir, payload) in [
         (1000, 'W', b"PGOPEN 900".to_vec()),
         (1100, 'W', pg_msg(b'Q', b"SET TIME ZONE 'UTC'\0")),
         (1200, 'R', pg_msg(b'C', b"SET\0")),
         (1300, 'W', pg_msg(b'Q', b"SET CLIENT_ENCODING TO 'UTF8'\0")),
         (1400, 'R', pg_msg(b'C', b"SET\0")),
+        (1500, 'W', pg_msg(b'Q', b"BEGIN\0")),
+        (1600, 'R', pg_msg(b'C', b"BEGIN\0")),
+        (1700, 'W', pg_msg(b'Q', b"CREATE TABLE __diesel_schema_migrations (version TEXT)\0")),
+        (1800, 'R', pg_msg(b'C', b"CREATE TABLE\0")),
+        (1900, 'W', pg_msg(b'Q', b"COMMIT\0")),
+        (2000, 'R', pg_msg(b'C', b"COMMIT\0")),
     ] {
         spans.extend(dec.push_parsed_line(line(dir, ts, base_wall_ns, "fd:99", payload, None)));
     }
+    let request = Some(("ac".repeat(16), "bc".repeat(8), 1));
+    // A poll that started during launch can finish after the first request.
+    spans.extend(dec.push_parsed_line(line(
+        'R', 100_000_000, base_wall_ns, "fd:80", b"GET /alive HTTP/1.1\r\nHost: local\r\n\r\n".to_vec(), request.clone(),
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'W', 102_000_000, base_wall_ns, "fd:99", pg_msg(b'Q', b"SELECT 1\0"), request,
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'R', 103_000_000, base_wall_ns, "fd:99", pg_msg(b'C', b"SELECT 1\0"), None,
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'W', 110_000_000, base_wall_ns, "fd:80", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(), None,
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'W', 120_000_000, base_wall_ns, "0x2", b"TPOL 75000000 0x7f001234".to_vec(), None,
+    )));
     spans.extend(dec.finish());
     SensorScenario {
         name: "libpq_startup",
-        allowed_roots: vec!["CLIENT"],
-        expected_trees: vec![node("CLIENT", "postgresql.connect", vec![
-            node("CLIENT", "SET", vec![]), node("CLIENT", "SET", vec![]),
-        ])],
+        allowed_roots: vec!["CLIENT", "SERVER"],
+        expected_trees: vec![
+            node("CLIENT", "postgresql.connect", vec![
+                node("CLIENT", "SET", vec![]), node("CLIENT", "SET", vec![]),
+            ]),
+            node("CLIENT", "process.startup", vec![
+                node("CLIENT", "DNS db.local", vec![]),
+                node("CLIENT", "BEGIN", vec![]),
+                node("CLIENT", "CREATE", vec![]),
+                node("CLIENT", "COMMIT", vec![]),
+                node("INTERNAL", "tokio.long_poll", vec![]),
+            ]),
+            node("SERVER", "GET", vec![node("CLIENT", "SELECT", vec![])]),
+        ],
         spans,
     }
 }

@@ -61,7 +61,7 @@ jobs:
           docker run -d --name vw-test --network rust-agent-real-e2e \
             -v "$PWD/target/linux-amd64:/bin_agent:ro" \
             -e RUST_AGENT_BIN_DIR=/bin_agent \
-            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            -e RUST_AGENT_HTTP_STARTUP=1 -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             -e DATABASE_URL=postgresql://postgres:postgres@real-e2e-pg/vaultwarden \
             -e DOMAIN=http://vw-test:80 -e ROCKET_PORT=80 \
             --entrypoint /bin_agent/rust-agent-run \

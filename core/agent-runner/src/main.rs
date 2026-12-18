@@ -629,6 +629,8 @@ fn main() -> ExitCode {
                 sensors.quic,
             );
             let command_tx = command_tx.clone();
+            let startup = (!cli && s_srv && env::var("RUST_AGENT_HTTP_STARTUP").as_deref() == Ok("1"))
+                .then(|| now_ns() as u64);
             let root = cli_root.clone();
             let handle = thread::spawn(move || {
                 let mut dec = LiveDecoder::new_auto(
@@ -651,6 +653,9 @@ fn main() -> ExitCode {
                 .with_sqlite(s_sq)
                 .with_http3(s_q)
                 .with_http3_fallback_wait_ms(h3_wait);
+                if let Some(start) = startup {
+                    dec = dec.with_http_startup(start);
+                }
                 let mut capture = CaptureStats::default();
                 let mut r = BufReader::with_capacity(65536, rw_read);
                 let mut line = String::new();

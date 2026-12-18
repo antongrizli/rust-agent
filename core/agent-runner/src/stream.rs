@@ -95,6 +95,7 @@ pub struct LiveDecoder {
     responses: crate::decoders::responses::Responses,
     response_parts: HashMap<(char, [u8; 16]), Vec<u8>>,
     tls_records: HashMap<(char, [u8; 16]), http1::Line>,
+    startup: Option<HttpStartup>,
     cli_parent: Option<(String, String, u8)>,
     service: String,
     source: String,
@@ -155,8 +156,51 @@ pub struct LiveDecoder {
     tokio_corr: Option<Arc<Mutex<TokioCorrelator>>>,
 }
 
+/// Opt-in launch interval for HTTP/1 services. Keep only the root after the
+/// first request, since a poll or query may finish after serving has begun.
+struct HttpStartup {
+    root: SpanRecord,
+    end: Option<u64>,
+    has_children: bool,
+    exported: bool,
+}
+
+impl HttpStartup {
+    fn correlate(&mut self, spans: &mut [SpanRecord]) {
+        for span in spans {
+            if span.parent_span_id.is_some()
+                || span.start_unix_ns < self.root.start_unix_ns
+                || self.end.is_some_and(|end| span.start_unix_ns >= end)
+            {
+                continue;
+            }
+            let attrs = &span.attributes;
+            if (span.kind == "CLIENT" && (attrs.contains_key("db.system")
+                || attrs.contains_key("db.system.name") || attrs.contains_key("dns.question.name")))
+                || (span.kind == "INTERNAL" && attrs.contains_key("agent.runtime.source"))
+            {
+                span.trace_id.clone_from(&self.root.trace_id);
+                span.parent_span_id = Some(self.root.span_id.clone());
+                self.has_children = true;
+            }
+        }
+    }
+
+    fn emit_if_ready(&mut self, out: &mut Vec<SpanRecord>) {
+        if let Some(end) = self.end && self.has_children && !self.exported {
+            self.root.duration_ns = end.saturating_sub(self.root.start_unix_ns);
+            out.push(self.root.clone());
+            self.exported = true;
+        }
+    }
+}
+
 /// One launch of a single-command client. Never record argv or prompt text.
 pub fn cli_root(service: &str, start_unix_ns: u64) -> SpanRecord {
+    launch_root(service, start_unix_ns, "cli.run")
+}
+
+fn launch_root(service: &str, start_unix_ns: u64, name: &str) -> SpanRecord {
     let mut seq = start_unix_ns;
     SpanRecord {
         service_name: service.into(),
@@ -165,7 +209,7 @@ pub fn cli_root(service: &str, start_unix_ns: u64) -> SpanRecord {
         parent_span_id: None,
         trace_flags: 1,
         kind: "CLIENT".into(),
-        name: "cli.run".into(),
+        name: name.into(),
         start_unix_ns,
         duration_ns: 0,
         status: "UNSET".into(),
@@ -175,6 +219,16 @@ pub fn cli_root(service: &str, start_unix_ns: u64) -> SpanRecord {
 }
 
 impl LiveDecoder {
+    pub fn with_http_startup(mut self, start: u64) -> Self {
+        self.startup = Some(HttpStartup {
+            root: launch_root(&self.service, start, "process.startup"),
+            end: None,
+            has_children: false,
+            exported: false,
+        });
+        self
+    }
+
     pub fn with_cli_root(mut self, root: Option<&SpanRecord>) -> Self {
         self.cli_parent = root.map(|r| (r.trace_id.clone(), r.span_id.clone(), r.trace_flags));
         self
@@ -202,6 +256,7 @@ impl LiveDecoder {
             responses: Default::default(),
             response_parts: HashMap::new(),
             tls_records: HashMap::new(),
+            startup: None,
             cli_parent: None,
             service,
             source,
@@ -537,6 +592,9 @@ impl LiveDecoder {
             let is_server = l.dir == 'R';
             if (is_server && !self.http_server) || (!is_server && !self.http_client) {
                 return;
+            }
+            if is_server && let Some(startup) = &mut self.startup {
+                startup.end.get_or_insert(l.wall_ns as u64);
             }
             let conn_fd = tokio_events::parse_conn_fd(&l.conn);
             let ctx = http1::traceparent(&l.payload);
@@ -1093,6 +1151,14 @@ impl LiveDecoder {
                 }
             }
         }
+        if let Some(startup) = &mut self.startup {
+            if startup.end.is_none() {
+                startup.root.duration_ns = startup.root.duration_ns.max(
+                    (line.wall_ns as u64).saturating_sub(startup.root.start_unix_ns));
+            }
+            startup.correlate(&mut out[start_out..]);
+            startup.emit_if_ready(out);
+        }
     }
 
     /// Feed a single raw line; returns any newly completed spans immediately.
@@ -1297,6 +1363,13 @@ impl LiveDecoder {
         self.tls_records.clear();
         self.response_parts.clear();
         self.flush_pending_reads(&mut out);
+        if let Some(mut startup) = self.startup.take() && startup.end.is_none() {
+            startup.end = Some(startup.root.start_unix_ns + startup.root.duration_ns);
+            if signal.is_some() {
+                startup.root.status = "ERROR".into();
+            }
+            startup.emit_if_ready(&mut out);
+        }
         self.responses.drain(self.last_ts, if signal.is_some() { "process_crash" } else { "truncated" },
             &mut out, &mut || gen_id(&mut self.rnd_seq, 8));
         self.h3.drain(signal, self.last_ts, &mut out, &mut |n| gen_id(&mut self.rnd_seq, n));
@@ -1397,6 +1470,32 @@ mod tests {
             dir, ts: 1, wall_ns: 1, conn: conn.into(),
             payload: data.as_bytes().to_vec(), parent_ctx: parent,
         }
+    }
+
+    #[test]
+    fn http_startup_drains_on_crash_and_leaves_later_lookups_unbound() {
+        let decoder = || LiveDecoder::new_auto("api".into(), "preload".into(), false)
+            .with_http_startup(10);
+        let lookup = |wall_ns| http1::Line {
+            wall_ns, ..event('W', "0x3", "DNSR 2 0 db.local", None)
+        };
+        let mut dec = decoder();
+        let child = dec.push_parsed_line(lookup(20)).pop().unwrap();
+        let root = dec.drain_in_flight_on_crash("SIGABRT").pop().unwrap();
+        assert_eq!(root.name, "process.startup");
+        assert_eq!(root.status, "ERROR");
+        assert_eq!(root.duration_ns, 10);
+        assert_eq!(child.parent_span_id.as_ref(), Some(&root.span_id));
+        assert!(dec.finish().is_empty());
+
+        let mut dec = decoder();
+        let mut request = event('R', "fd:9", "GET / HTTP/1.1\r\nHost: local\r\n\r\n", None);
+        request.wall_ns = 30;
+        dec.push_parsed_line(request);
+        let spans = dec.push_parsed_line(lookup(32));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].parent_span_id, None);
+        assert!(dec.finish().is_empty());
     }
 
     #[test]

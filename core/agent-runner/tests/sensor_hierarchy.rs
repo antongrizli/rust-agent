@@ -173,7 +173,10 @@ fn shared_cql_out_of_order_hierarchy() {
 fn libpq_startup_has_a_real_connection_parent() {
     let sc = fixtures::scenario_libpq_startup(BASE_WALL_NS, "startup");
     let root = sc.spans.iter().find(|s| s.parent_span_id.is_none()).unwrap();
+    assert_eq!(root.name, "postgresql.connect");
     assert_eq!(root.duration_ns, 900);
+    let launch = sc.spans.iter().find(|s| s.name == "process.startup").unwrap();
+    assert_eq!(launch.duration_ns, 100_000_000);
     assert_scenario(sc);
 }
 
