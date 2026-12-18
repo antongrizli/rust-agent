@@ -197,4 +197,9 @@ jobs:
 
       - name: "[4/4] E2E: Built-in real-db-e2e (tokio-postgres + Redis + Jaeger v2)"
         run: |
-          RUST_AGENT_ARCH=amd64 sh experiments/real-db-e2e/run.sh
+          export RUST_AGENT_ARCH=amd64
+          . ./docker-platform.sh
+          docker run --rm --platform "$platform" -v "$PWD:/src:ro" \
+            -v rust-agent-registry:/usr/local/cargo/registry "$image" \
+            cargo fetch --locked --target "$triple" --manifest-path /src/experiments/real-db-e2e/Cargo.toml
+          sh experiments/real-db-e2e/run.sh
