@@ -3,9 +3,39 @@
 [Documentation](https://antongrizli.github.io/rust-agent/) ·
 [Docker and Kubernetes injection, sensor settings and OTLP export](deploy/injection.md)
 
-[Release 0.1.4](https://antongrizli.github.io/rust-agent/#whats-new-in-014) · `ghcr.io/antongrizli/rust-agent:0.1.4` · Linux AMD64 and ARM64
+[Release 0.1.4](https://github.com/antongrizli/rust-agent/releases/tag/v0.1.4) · `ghcr.io/antongrizli/rust-agent:0.1.4` · Linux AMD64 and ARM64
 
 rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Optionally configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
+
+[![CI](https://github.com/antongrizli/rust-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/antongrizli/rust-agent/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+**Early stage (0.1.x).** APIs and configuration may change. Async parent selection uses heuristics and can misattribute concurrent work.
+
+## Five-minute quickstart
+
+Use Git, Docker with Compose v2 or newer, and curl 7.71 or newer. Allow time for the first image downloads.
+The example compiles a small Rust HTTP server inside Alpine and sends traces through an OpenTelemetry Collector to Jaeger v2. Both host ports bind to loopback.
+
+```sh
+git clone --depth 1 https://github.com/antongrizli/rust-agent.git
+cd rust-agent/deploy/quickstart
+docker pull ghcr.io/antongrizli/rust-agent:0.1.4
+docker compose up -d
+curl -fsS --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:18080/orders
+```
+
+After `ok`, open [Jaeger](http://127.0.0.1:16687/search?service=orders), select **orders** and click **Find Traces**. Open **GET /orders** to inspect the server span. Allow a few seconds for export. To check from the terminal, run the following command.
+
+```sh
+curl -fsS 'http://127.0.0.1:16687/api/v3/operations?service=orders'
+# {"operations":[{"name":"GET /orders","spanKind":"server"}]}
+```
+
+If the list is empty, check `docker compose logs orders collector` and repeat the request.
+Run `docker compose down -v` in the same directory to remove the demo and its local data.
+
+## Instrument your application
 
 For dynamic glibc or musl applications, [set LD_PRELOAD to /opt/rust-agent/libagent_auto.so](docs/site/docker.md#keep-the-existing-entrypoint) to select sensors and send OTLP traces without a config file or entrypoint change. This starts the same supervisor and sensor pipeline as the explicit launcher.
 
@@ -22,6 +52,35 @@ were verified for each locked crate version. The [platform checks](compatibility
 separate glibc, dynamic musl and static musl. The [worker checks](compatibility/MATRIX.md#worker-and-storage-checks)
 show whether Redis and lock spans retain their HTTP parent on ARM64 and AMD64.
 See [how to reproduce the measurements](compatibility/README.md).
+
+Two results need context.
+
+- The x86-64 static musl fixture failed to launch with `EINVAL` on an ARM64 Docker engine. [Native AMD64 CI for 0.1.4](https://github.com/antongrizli/rust-agent/actions/runs/50321848805) passed the Alpine static PIE client/server test using `static_memfd`. The fixtures differ, so the cause of the cross-architecture failure remains open.
+- With heed 0.22.1 on both targets, the HTTP client and server spans linked successfully. The [check](compatibility/profiles.py) found no LMDB child span. Treat LMDB operations as uncovered.
+
+## HTTP overhead
+
+Median of three runs on Apple M2 Pro, Linux ARM64 Docker, musl, agent 0.1.4.
+Each run measured 10,000 sequential loopback HTTP/1.1 requests with a fresh connection per request. The agent wrote local JSONL. TLS and OTLP delivery were excluded.
+
+| Linkage | Sensor | Requests/s | p50 (µs) | p99 (µs) |
+|---|---|---:|---:|---:|
+| Dynamic | Off | 23,107 | 42.00 | 63.46 |
+| Dynamic | LD_PRELOAD | 18,652 | 51.50 | 83.92 |
+| Static | Off | 21,281 | 45.04 | 83.75 |
+| Static | static_memfd | 16,419 | 56.96 | 102.79 |
+
+Throughput fell 19% for dynamic and 23% for static in this microbenchmark.
+[Method, raw samples and reproduction](benchmarks/README.md).
+
+## Choosing an instrumentation approach
+
+| Question | rust-agent | [Beyla](https://grafana.com/docs/beyla/latest/beyla-and-obi/compare/) / [OBI](https://opentelemetry.io/docs/zero-code/obi/) |
+|---|---|---|
+| Deployment | Launch each process or set LD_PRELOAD. No elevated privileges for these paths. | Linux eBPF probes require kernel support and permissions for the selected features. |
+| Static binaries | Launcher uses memfd and seccomp. Check the platform matrix. | No dynamic loader dependency for kernel probes. User-space visibility depends on the binary and runtime. |
+| Protocol detail | Rust fixtures check operations and parent links for specific crate versions. | Cross-language HTTP, gRPC, messaging and database instrumentation. Check protocol-specific attributes. |
+| Maturity | Early 0.1.x series | OBI has a stable 1.0 release. Beyla is Grafana’s distribution of OBI. |
 
 ## Where to find the code
 

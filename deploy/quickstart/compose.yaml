@@ -1,0 +1,28 @@
+services:
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
+    ports: ["127.0.0.1:16687:16686"]
+  collector:
+    image: otel/opentelemetry-collector:0.120.0
+    volumes: ["./collector.yaml:/etc/otelcol/config.yaml:ro"]
+    depends_on: [jaeger]
+  bundle:
+    image: ghcr.io/antongrizli/rust-agent:0.1.4
+    entrypoint: ["cp", "-R", "/opt/rust-agent/.", "/bundle/"]
+    volumes: ["agent:/bundle"]
+  orders:
+    image: rust:1-alpine
+    volumes: ["agent:/opt/rust-agent:ro", "./main.rs:/main.rs:ro"]
+    ports: ["127.0.0.1:18080:8080"]
+    depends_on:
+      bundle:
+        condition: service_completed_successfully
+      collector:
+        condition: service_started
+    environment:
+      OTEL_SERVICE_NAME: orders
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
+    command: ["sh", "-ec", "rustc -O -C target-feature=-crt-static /main.rs -o /tmp/orders && exec /opt/rust-agent/rust-agent-run -- /tmp/orders"]
+volumes:
+  agent:

@@ -10,17 +10,7 @@ Use the actual binary path inside the application container. Preserve any requir
 startup script by wrapping the final application invocation in that script.
 
 Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.4`.
-If the package requires authentication, use a GitHub account with package read
-access and a classic token with `read:packages`. Pass the token through stdin.
-
-```sh
-printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_USER" --password-stdin
-```
-
-For authenticated Kubernetes pulls, add the existing registry Secret to
-`spec.template.spec.imagePullSecrets` in the same namespace as the Deployment.
-For example, use `imagePullSecrets: [{name: ghcr-pull}]`. Preserve any existing
-pull secrets.
+The public image can be pulled anonymously on both platforms.
 
 ## Run without a configuration file
 
