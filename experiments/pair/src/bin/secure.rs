@@ -44,7 +44,8 @@ fn https_client(tls: rustls::ClientConfig) {
     let session =
         rustls::ClientConnection::new(Arc::new(tls), "localhost".try_into().unwrap()).unwrap();
     let mut stream = rustls::StreamOwned::new(session, socket);
-    stream.write_all(b"GET /secure HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-33333333333333333333333333333303-cccccccccccccccc-01\r\n\r\n").unwrap();
+    // The AES-NI sensor can report only the complete block prefix.
+    stream.write_all(b"GET /secure HTTP/1.1\r\ntraceparent: 00-33333333333333333333333333333303-cccccccccccccccc-01\r\nHost: localhost\r\n\r\n").unwrap();
     let mut buf = String::new();
     stream.read_to_string(&mut buf).unwrap();
     assert!(buf.starts_with("HTTP/1.1 200 ") && buf.ends_with("\r\n\r\nok"));

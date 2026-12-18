@@ -188,7 +188,7 @@ def verify_retry(spans):
 
 def verify_matrix(spans, origin):
     verify_ids(spans)
-    assert len(spans) == 69
+    assert len(spans) == 72
     local = [s for s in spans if s["service.name"] == "AB"[origin]]
     remote = [s for s in spans if s["service.name"] == "BA"[origin]]
     root, = [s for s in local if s["kind"] == "SERVER"]
@@ -215,17 +215,25 @@ def verify_matrix(spans, origin):
     expected = Counter([
         "DNS peer.test", "qdrant.Points/Search", "orders.events publish", "alerts.new publish", "jobs.ex publish",
         "SELECT products", "SELECT orders", "GET", "SET", "SELECT accounts", "find reviews",
-        "SELECT metrics", "MEMCACHED GET", "chat gpt-4o", "GET", "ws send /ws/stream",
+        "SELECT metrics", "SELECT system.local", "MEMCACHED GET", "chat gpt-4o", "GET", "ws send /ws/stream",
         "ws receive /ws/stream", "S3.PutObject", "PubSub.publish", "AzureBlob.PUT",
         "graphql mutation CreateOrder",
     ])
     assert Counter(s["name"] for s in local) == expected
-    assert len(remote) == 15
-    for topic, n in [("orders.events", 4), ("alerts.new", 1), ("jobs.ex", 1)]:
+    assert len(remote) == 17
+    # The uncompressed Kafka fetch uses a topic ID without a local metadata mapping.
+    for topic, expected_deliveries in [
+        ("orders.events", Counter({
+            "orders.events receive": 3,
+            "topic-42424242424242424242424242424242 receive": 1,
+        })),
+        ("alerts.new", Counter({"alerts.new receive": 2})),
+        ("jobs.ex", Counter({"jobs.ex receive": 2})),
+    ]:
         producer, = [s for s in local if s["name"] == topic + " publish"]
         assert producer["kind"] == "PRODUCER"
-        deliveries = [s for s in remote if s["name"] == topic + " receive"]
-        assert len(deliveries) == n
+        deliveries = [s for s in remote if s["name"] in expected_deliveries]
+        assert Counter(s["name"] for s in deliveries) == expected_deliveries
         for delivery in deliveries:
             assert delivery["kind"] == "CONSUMER"
             link(delivery, producer)

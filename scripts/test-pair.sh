@@ -80,4 +80,5 @@ docker run --rm -e PAIR_PEER_CHECK -e PAIR_REQUEST_ONLY -e PAIR_PRELOAD_ONLY -e 
     cp "$CARGO_TARGET_DIR/release/examples/quinn_peer" /tmp/
     export PAIR_CERT_DIR=/tmp
   fi
-  RUST_AGENT_LOCK_WAIT_MS=500 RUST_AGENT_LONG_POLL_MS=500 timeout 90 python3 -u /src/scripts/e2e/check_pair.py'
+  # Exact protocol span counts should be independent of scheduler latency.
+  RUST_AGENT_LOCK_WAIT_MS=500 RUST_AGENT_LONG_POLL_MS=0 timeout 90 python3 -u /src/scripts/e2e/check_pair.py'
