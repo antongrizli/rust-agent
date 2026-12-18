@@ -160,20 +160,21 @@ def verify_operation(spans: list[dict], op_name: str, min_spans: int,
         if ch["spanId"] == srv["spanId"]:
             continue
         c0, c1 = int(ch["startTimeUnixNano"]), int(ch["endTimeUnixNano"])
-        if not allow_outside:
-            assert s0 <= c0 and c1 <= s1, (
-                f"{op_name}: child {ch['name']} [{c0}..{c1}] outside parent [{s0}..{s1}]"
-            )
-        if ch.get("status", {}).get("code", 0) != 2:
-            continue
-        if (expect_long_poll and ch["name"] == "tokio.long_poll"
+        error = ch.get("status", {}).get("code", 0) == 2
+        if (error and expect_long_poll and ch["name"] == "tokio.long_poll"
                 and normalize_kind(ch.get("kind")) == "INTERNAL"
                 and ch.get("parentSpanId") == srv["spanId"]
                 and any(a["key"] == "error.type" and a["value"].get("stringValue") == "blocking_async_executor"
                         for a in ch.get("attributes", []))):
+            # Tokio reports the entire poll, which can return after the response write.
+            assert s0 <= c0 < s1 and c0 < c1, f"{op_name}: invalid long poll interval [{c0}..{c1}]"
             polls += 1
-        else:
-            raise AssertionError(f"unexpected ERROR child {ch['name']} in {op_name}")
+            continue
+        assert not error, f"unexpected ERROR child {ch['name']} in {op_name}"
+        if not allow_outside:
+            assert s0 <= c0 and c1 <= s1, (
+                f"{op_name}: child {ch['name']} [{c0}..{c1}] outside parent [{s0}..{s1}]"
+            )
     assert polls == int(expect_long_poll), f"{op_name}: expected {int(expect_long_poll)} long polls, got {polls}"
     # A runtime diagnostic must never substitute for a missing application span.
     assert len(spans) - polls >= min_spans, (

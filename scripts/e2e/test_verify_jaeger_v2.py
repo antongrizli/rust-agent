@@ -50,6 +50,8 @@ class TestVerifyJaegerV2(unittest.TestCase):
         poll["attributes"] = [{"key": "error.type", "value": {"stringValue": "blocking_async_executor"}}]
         trace = [server, query, poll]
         self.assertEqual(vj.verify_operation(trace, op, 2, False, True), 1)
+        overrun = [server, query, dict(poll, endTimeUnixNano="2001")]
+        self.assertEqual(vj.verify_operation(overrun, op, 2, False, True), 1)
         self.assertEqual(vj.verify_operation(trace[:2], op, 2, False, False), 0)
         with self.assertRaises(AssertionError):
             vj.verify_operation(trace, op, 2, False, False)
@@ -57,7 +59,9 @@ class TestVerifyJaegerV2(unittest.TestCase):
             [server, poll], [server, query], trace + [dict(poll, spanId="extra")],
             [server, dict(query, status={"code": 2}), poll],
             [server, query, dict(poll, parentSpanId="q")],
-            [server, query, dict(poll, endTimeUnixNano="2001")],
+            [server, dict(query, endTimeUnixNano="2001"), poll],
+            [server, query, dict(poll, startTimeUnixNano="999")],
+            [server, query, dict(poll, startTimeUnixNano="2000", endTimeUnixNano="2100")],
             [server, query, dict(poll, kind=3)],
             [server, query, dict(poll, attributes=[])],
             [server, query, dict(poll, name="lock.contention")],
