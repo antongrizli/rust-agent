@@ -529,6 +529,18 @@ fn cli_dns_lock_and_outbound_request_share_a_command() {
 }
 
 #[test]
+fn vaes_https_prefixes_link_client_and_server() {
+    let scenario = fixtures::scenario_vaes_https(BASE_WALL_NS, "vaes-https");
+    assert_eq!(scenario.spans.len(), 2);
+    for span in &scenario.spans {
+        assert_eq!(span.attributes["url.path"], "/secure");
+        assert_eq!(span.attributes["http.response.status_code"], 503);
+        assert_eq!(span.status, "ERROR");
+    }
+    assert_scenario(scenario);
+}
+
+#[test]
 fn tls_records_pair_reverse_order_responses_and_wss_frames() {
     let scenario = fixtures::scenario_tls_records(BASE_WALL_NS, "tls");
     let post = scenario.spans.iter().find(|s| s.name == "POST").unwrap();

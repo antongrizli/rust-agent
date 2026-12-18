@@ -224,6 +224,37 @@ static void test_request_lifetime(void) {
     fclose(events);
 }
 
+#if defined(__x86_64__)
+static void test_vaes_trampoline(void) {
+    if (!__builtin_cpu_supports("avx2"))
+        return;
+
+    static const uint8_t kernel[] = {
+        0x41,0x54,0x4c,0x8b,0x64,0x24,0x10,0xc4,0xe2,0x7d,0x5a,0x05,48,0,0,0,
+        0xc5,0xfa,0x7f,0x06,      // vmovdqu xmm0, (rsi)
+        0x41,0xc6,0x04,0x24,0x5a, // movb 0x5a, (r12)
+        0x41,0x5c,0xc5,0xf8,0x77,0xc3,
+    };
+    uint8_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *trampoline = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED && trampoline != MAP_FAILED);
+    memcpy(page, kernel, sizeof kernel);
+    memset(page + 64, 0x37, 16);
+
+    assert(!install_x86_vaes(page + 16, hook_x86_vaes_dec, trampoline));
+    orig_x86_vaes_dec = install_x86_vaes(page, hook_x86_vaes_dec, trampoline);
+    assert(orig_x86_vaes_dec);
+    uint8_t output[16] = {0}, xi = 0;
+    ((x86_vaes_fn)page)(NULL, output, sizeof output, NULL, NULL, NULL, &xi);
+    assert(memcmp(output, page + 64, sizeof output) == 0 && xi == 0x5a);
+    orig_x86_vaes_dec = NULL;
+    munmap(trampoline, 4096);
+    munmap(page, 4096);
+}
+#endif
+
 int main(void) {
     test_request_lifetime();
     test_owned_lock_context();
@@ -232,6 +263,7 @@ int main(void) {
 #endif
     test_portable_delivery();
 #if defined(__x86_64__)
+    test_vaes_trampoline();
     test_complete_delivery();
 #endif
     test_native_brokers();

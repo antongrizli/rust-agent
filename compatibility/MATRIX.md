@@ -126,7 +126,7 @@ These targets lack primary suite coverage. The separate worker table records par
 
 ## Sensor and test inventory
 
-22 registered decoders and 10 supporting components. 31 directly referenced scenarios in [35 hierarchy tests](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/sensor_hierarchy.rs). [Jaeger export](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/common/fixtures.rs) selects 27 scenarios.
+22 registered decoders and 10 supporting components. 32 directly referenced scenarios in [36 hierarchy tests](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/sensor_hierarchy.rs). [Jaeger export](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/common/fixtures.rs) selects 28 scenarios.
 
 Rust counts are literal `#[test]` declarations in the source subtree. C counts are test files. A scenario name links a decoder to one hierarchy fixture. Components are listed separately from registered decoders.
 
@@ -163,6 +163,6 @@ Rust counts are literal `#[test]` declarations in the source subtree. C counts a
 | [rustls-quic](https://github.com/antongrizli/rust-agent/tree/main/sensors/http/rustls-quic) | component | 1 | 0 | — |
 | [tower-events](https://github.com/antongrizli/rust-agent/tree/main/sensors/http/tower-events/src) | component | 3 | 0 | — |
 | [correlation](https://github.com/antongrizli/rust-agent/tree/main/core/correlation) | component | 1 | 0 | — |
-| [probe](https://github.com/antongrizli/rust-agent/tree/main/tools/sensor-probe/src) | component | 34 | 0 | — |
+| [probe](https://github.com/antongrizli/rust-agent/tree/main/tools/sensor-probe/src) | component | 35 | 0 | — |
 
 Scenarios referenced directly in tests outside the Jaeger export list — `env_sensors`, `http2_mux`, `mqtt_role`, `preload_otlp`.

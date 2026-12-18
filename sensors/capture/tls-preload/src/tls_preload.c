@@ -2457,6 +2457,9 @@ typedef void (*x86_chacha_fn)(uint8_t *out, const uint8_t *in, size_t len,
 
 static x86_aesni_fn orig_x86_enc;
 static x86_aesni_fn orig_x86_dec;
+typedef void (*x86_vaes_fn)(const uint8_t *in, uint8_t *out, size_t len,
+                            const void *key, void *ivec, const void *htable, void *xi);
+static x86_vaes_fn orig_x86_vaes_enc, orig_x86_vaes_dec;
 static x86_ctr32_fn orig_x86_ctr32_1;
 static x86_ctr32_fn orig_x86_ctr32_n;
 static x86_chacha_fn orig_x86_cc_seal_sse;
@@ -2500,6 +2503,25 @@ static size_t hook_x86_dec(const uint8_t *in, uint8_t *out, size_t len,
     if (r > 0 && !(original_plaintext && nats_delivery(out, r)))
         emit_event('R', out, r, key);
     return r;
+}
+
+static void hook_x86_vaes_enc(const uint8_t *in, uint8_t *out, size_t len,
+                             const void *key, void *ivec, const void *htable, void *xi)
+{
+    if (len > 0) {
+        if (inject_w3c && in == out)
+            maybe_patch_rustls_traceparent((uint8_t *)in, len);
+        emit_crypto('W', in, len, key);
+    }
+    orig_x86_vaes_enc(in, out, len, key, ivec, htable, xi);
+}
+
+static void hook_x86_vaes_dec(const uint8_t *in, uint8_t *out, size_t len,
+                             const void *key, void *ivec, const void *htable, void *xi)
+{
+    orig_x86_vaes_dec(in, out, len, key, ivec, htable, xi);
+    if (len > 0)
+        emit_crypto('R', out, len, key);
 }
 
 static void hook_x86_cc_seal_sse(uint8_t *out, const uint8_t *in, size_t len,
@@ -2550,24 +2572,53 @@ static void write_jump14_x86(uint8_t *at, void *target)
     memcpy(at + 6, &addr, 8);
 }
 
+static int redirect_x86_entry(uint8_t *target_fn, void *hook_fn)
+{
+    long ps = sysconf(_SC_PAGESIZE);
+    uintptr_t page = (uintptr_t)target_fn & ~((uintptr_t)ps - 1);
+    size_t span = ((uintptr_t)(target_fn + 16) - page + (size_t)ps - 1) & ~((size_t)ps - 1);
+    if (mprotect((void *)page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        return 0;
+    write_jump14_x86(target_fn, hook_fn);
+    mprotect((void *)page, span, PROT_READ | PROT_EXEC);
+    return 1;
+}
+
 static void *install_x86_trampoline(uint8_t *target_fn, size_t copy_off, size_t copy_len,
                                     void *hook_fn, uint8_t *tramp_slot)
 {
     if (copy_len > 0)
         memcpy(tramp_slot, target_fn + copy_off, copy_len);
     write_jump14_x86(tramp_slot + copy_len, target_fn + copy_off + copy_len);
-    long ps = sysconf(_SC_PAGESIZE);
-    uintptr_t page = (uintptr_t)target_fn & ~((uintptr_t)ps - 1);
-    size_t span = ((uintptr_t)(target_fn + 16) - page + (size_t)ps - 1) & ~((size_t)ps - 1);
-    if (mprotect((void *)page, span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+    return redirect_x86_entry(target_fn, hook_fn) ? tramp_slot : NULL;
+}
+
+static x86_vaes_fn install_x86_vaes(uint8_t *target_fn, x86_vaes_fn hook, uint8_t *slot)
+{
+    // push r12; mov 16(rsp), r12; vbroadcasti128 disp32(rip), ymm0
+    static const uint8_t prefix[] = {0x41,0x54,0x4c,0x8b,0x64,0x24,0x10,0xc4,0xe2,0x7d,0x5a,0x05};
+    if (memcmp(target_fn, prefix, sizeof prefix) != 0)
         return NULL;
-    write_jump14_x86(target_fn, hook_fn);
-    mprotect((void *)page, span, PROT_READ | PROT_EXEC);
-    return tramp_slot;
+
+    int32_t displacement;
+    memcpy(&displacement, target_fn + 12, sizeof displacement);
+    uint64_t table = (uintptr_t)(target_fn + 16) + displacement;
+
+    // Replay the first two instructions, then load the original table via
+    // r11 because the trampoline may be outside the 32-bit RIP-relative range.
+    static const uint8_t movabs_r11[] = {0x49,0xbb};
+    static const uint8_t broadcast_r11[] = {0xc4,0xc2,0x7d,0x5a,0x03};
+    memcpy(slot, target_fn, 7);
+    memcpy(slot + 7, movabs_r11, sizeof movabs_r11);
+    memcpy(slot + 9, &table, sizeof table);
+    memcpy(slot + 17, broadcast_r11, sizeof broadcast_r11);
+    write_jump14_x86(slot + 22, target_fn + 16);
+    return redirect_x86_entry(target_fn, (void *)hook) ? (x86_vaes_fn)slot : NULL;
 }
 
 struct x86_ctx {
     uint8_t *enc, *dec, *ctr32, *cc_seal_sse, *cc_seal_avx2, *cc_open_sse, *cc_open_avx2;
+    uint8_t *vaes_enc, *vaes_dec;
 };
 
 static int scan_main_exe_x86(struct dl_phdr_info *info, size_t size, void *data)
@@ -2699,6 +2750,8 @@ static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *dat
     struct x86_ctx *ctx = (struct x86_ctx *)data;
     ctx->enc          = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aesni_gcm_encrypt"));
     ctx->dec          = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aesni_gcm_decrypt"));
+    ctx->vaes_enc     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_enc_update_vaes_avx2"));
+    ctx->vaes_dec     = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_gcm_dec_update_vaes_avx2"));
     ctx->ctr32        = resolve_exec_vaddr(info, parse_hook_vaddr(env, "aes_hw_ctr32_encrypt_blocks"));
     ctx->cc_seal_sse  = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal_sse41"));
     ctx->cc_seal_avx2 = resolve_exec_vaddr(info, parse_hook_vaddr(env, "chacha20_poly1305_seal_avx2"));
@@ -2856,12 +2909,13 @@ static void agent_tls_preload_init(void)
         }
     }
 #elif defined(__x86_64__)
-    struct x86_ctx ctx = { 0, 0, 0, 0, 0, 0, 0 };
+    struct x86_ctx ctx = {0};
     if (hook_env && hook_env[0])
         dl_iterate_phdr(resolve_from_env_cb, &ctx);
     else
         dl_iterate_phdr(scan_main_exe_x86, &ctx);
-    if (ctx.enc || ctx.dec || ctx.ctr32 || ctx.cc_seal_sse || ctx.cc_seal_avx2 || ctx.cc_open_sse || ctx.cc_open_avx2) {
+    if (ctx.enc || ctx.dec || ctx.ctr32 || ctx.vaes_enc || ctx.vaes_dec ||
+        ctx.cc_seal_sse || ctx.cc_seal_avx2 || ctx.cc_open_sse || ctx.cc_open_avx2) {
         uint8_t *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (tramp != MAP_FAILED) {
@@ -2869,6 +2923,10 @@ static void agent_tls_preload_init(void)
                 orig_x86_enc = (x86_aesni_fn)install_x86_trampoline(ctx.enc, 16, 0, (void *)hook_x86_enc, tramp);
             if (ctx.dec)
                 orig_x86_dec = (x86_aesni_fn)install_x86_trampoline(ctx.dec, 13, 4, (void *)hook_x86_dec, tramp + 64);
+            if (ctx.vaes_enc)
+                orig_x86_vaes_enc = install_x86_vaes(ctx.vaes_enc, hook_x86_vaes_enc, tramp + 448);
+            if (ctx.vaes_dec)
+                orig_x86_vaes_dec = install_x86_vaes(ctx.vaes_dec, hook_x86_vaes_dec, tramp + 512);
             if (ctx.ctr32) {
                 orig_x86_ctr32_n = (x86_ctr32_fn)(ctx.ctr32 + 0x50);
                 orig_x86_ctr32_1 = (x86_ctr32_fn)install_x86_trampoline(ctx.ctr32, 6, 13, (void *)hook_x86_ctr32, tramp + 384);

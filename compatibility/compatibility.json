@@ -843,9 +843,10 @@
     "shared_cql",
     "shared_producers",
     "tls_records",
-    "tonic_loopback"
+    "tonic_loopback",
+    "vaes_https"
   ],
-  "hierarchy_tests": 35,
+  "hierarchy_tests": 36,
   "jaeger": [
     "cli",
     "commands",
@@ -873,7 +874,8 @@
     "shared_cql",
     "shared_producers",
     "tls_records",
-    "tonic_loopback"
+    "tonic_loopback",
+    "vaes_https"
   ],
   "libraries": {
     "actix-web": [
@@ -1743,7 +1745,7 @@
     },
     "probe": {
       "c_tests": [],
-      "rust_tests": 34,
+      "rust_tests": 35,
       "source": "tools/sensor-probe/src"
     },
     "redis": {

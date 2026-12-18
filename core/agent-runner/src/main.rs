@@ -429,6 +429,8 @@ fn main() -> ExitCode {
             && ring_offs["aes_gcm_dec_kernel"].as_u64().is_some())
         || (ring_offs["chacha20_poly1305_seal"].as_u64().is_some()
             && ring_offs["chacha20_poly1305_open"].as_u64().is_some())
+        || (ring_offs["aes_gcm_enc_update_vaes_avx2"].as_u64().is_some()
+            && ring_offs["aes_gcm_dec_update_vaes_avx2"].as_u64().is_some())
         || (ring_offs["aesni_gcm_encrypt"].as_u64().is_some()
             && ring_offs["aesni_gcm_decrypt"].as_u64().is_some())
         || (ring_offs["chacha20_poly1305_seal_sse41"].as_u64().is_some()

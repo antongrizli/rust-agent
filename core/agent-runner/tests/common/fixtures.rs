@@ -1512,6 +1512,7 @@ pub fn scenario_crash_draining(base_wall_ns: u128, service: &str) -> SensorScena
 pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<SensorScenario> {
     vec![
         scenario_cli(base_wall_ns, service),
+        scenario_vaes_https(base_wall_ns, service),
         scenario_tls_records(base_wall_ns, service),
         scenario_responses(base_wall_ns, service),
         scenario_commands(base_wall_ns, service),
@@ -2436,6 +2437,30 @@ pub fn scenario_cli(base: u128, service: &str) -> SensorScenario {
             node("INTERNAL", "lock.contention", vec![]),
             node("CLIENT", "POST", vec![]),
         ])],
+        spans,
+    }
+}
+
+pub fn scenario_vaes_https(base: u128, service: &str) -> SensorScenario {
+    let request = b"GET /secure HTTP/1.1\r\ntraceparent: 00-6ee3414110314519ac0b39b233e22974-7f618fd6cd9f4257-01\r\nAuthorization: TEST_SECRET\r\n\r\n";
+    let response = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+    let mut spans = Vec::new();
+    for (request_dir, response_dir) in [('W', 'R'), ('R', 'W')] {
+        let mut decoder = LiveDecoder::new_auto(service.into(), "preload_rustls_trampoline".into(), true);
+        // VAES observes the complete blocks. The record tail may finish in a separate AES call.
+        for (dir, ts, key, payload) in [
+            (request_dir, 1000, "0xa1", request.as_slice()),
+            (response_dir, 2000, "0xa2", response.as_slice()),
+        ] {
+            let prefix = &payload[..payload.len() / 16 * 16];
+            spans.extend(decoder.push_parsed_line(line(dir, ts, base, key, prefix.to_vec(), None)));
+        }
+        spans.extend(decoder.finish());
+    }
+    SensorScenario {
+        name: "vaes_https",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "GET", vec![node("SERVER", "GET", vec![])])],
         spans,
     }
 }

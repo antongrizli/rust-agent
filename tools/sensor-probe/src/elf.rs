@@ -115,7 +115,7 @@ const RING_AARCH64_SIGS: [SigPattern; 7] = [
     },
 ];
 
-const RING_X86_64_SIGS: [SigPattern; 9] = [
+const RING_X86_64_SIGS: [SigPattern; 11] = [
     SigPattern {
         name: "aesni_gcm_encrypt",
         bytes: &[
@@ -197,6 +197,34 @@ const RING_X86_64_SIGS: [SigPattern; 9] = [
         ],
         skip: None,
     },
+    SigPattern {
+        name: "aes_gcm_enc_update_vaes_avx2",
+        bytes: &[
+            0x41, 0x54, 0x4c, 0x8b, 0x64, 0x24, 0x10, 0xc4, 0xe2, 0x7d, 0x5a, 0x05, 0x30, 0xbf, 0xde, 0xff,
+            0xc4, 0xc1, 0x7a, 0x6f, 0x0c, 0x24, 0xc4, 0xe2, 0x71, 0x00, 0xc8, 0xc4, 0x42, 0x7d, 0x5a, 0x18,
+            0xc4, 0x62, 0x25, 0x00, 0xd8, 0x44, 0x8b, 0x91, 0xf0, 0x00, 0x00, 0x00, 0x46, 0x8d, 0x14, 0x95,
+            0xec, 0xff, 0xff, 0xff, 0x4e, 0x8d, 0x5c, 0x91, 0x60, 0xc4, 0x62, 0x7d, 0x5a, 0x09, 0xc4, 0x42,
+            0x7d, 0x5a, 0x13, 0xc5, 0x25, 0xfe, 0x1d, 0x35, 0xbf, 0xde, 0xff, 0x48, 0x83, 0xfa, 0x7f, 0x0f,
+            0x86, 0xf4, 0x04, 0x00, 0x00, 0xc4, 0xc1, 0x7e, 0x6f, 0xb9, 0x80, 0x00, 0x00, 0x00, 0xc4, 0x41,
+            0x7e, 0x6f, 0x81, 0xa0, 0x00, 0x00, 0x00,
+        ],
+        // Ignore the RIP-relative constant loads. The short-input branch distinguishes seal from open.
+        skip: Some((12, 75)),
+    },
+    SigPattern {
+        name: "aes_gcm_dec_update_vaes_avx2",
+        bytes: &[
+            0x41, 0x54, 0x4c, 0x8b, 0x64, 0x24, 0x10, 0xc4, 0xe2, 0x7d, 0x5a, 0x05, 0x30, 0xbf, 0xde, 0xff,
+            0xc4, 0xc1, 0x7a, 0x6f, 0x0c, 0x24, 0xc4, 0xe2, 0x71, 0x00, 0xc8, 0xc4, 0x42, 0x7d, 0x5a, 0x18,
+            0xc4, 0x62, 0x25, 0x00, 0xd8, 0x44, 0x8b, 0x91, 0xf0, 0x00, 0x00, 0x00, 0x46, 0x8d, 0x14, 0x95,
+            0xec, 0xff, 0xff, 0xff, 0x4e, 0x8d, 0x5c, 0x91, 0x60, 0xc4, 0x62, 0x7d, 0x5a, 0x09, 0xc4, 0x42,
+            0x7d, 0x5a, 0x13, 0xc5, 0x25, 0xfe, 0x1d, 0x35, 0xbf, 0xde, 0xff, 0x48, 0x83, 0xfa, 0x7f, 0x0f,
+            0x86, 0x31, 0x03, 0x00, 0x00, 0xc4, 0xc1, 0x7e, 0x6f, 0xb9, 0x80, 0x00, 0x00, 0x00, 0xc4, 0x41,
+            0x7e, 0x6f, 0x81, 0xa0, 0x00, 0x00, 0x00,
+        ],
+        // Ignore the RIP-relative constant loads. The short-input branch distinguishes seal from open.
+        skip: Some((12, 75)),
+    },
 ];
 
 #[derive(Debug, Default, Serialize)]
@@ -228,7 +256,7 @@ pub struct ExternalSig {
     pub mask: Vec<u8>,
 }
 
-const CANONICAL_SUFFIXES: [(&str, &str); 19] = [
+const CANONICAL_SUFFIXES: [(&str, &str); 21] = [
     ("_aes_gcm_enc_kernel", "aes_gcm_enc_kernel"),
     ("_aes_gcm_dec_kernel", "aes_gcm_dec_kernel"),
     ("_gcm_gmult_clmul", "gcm_gmult_clmul"),
@@ -236,6 +264,8 @@ const CANONICAL_SUFFIXES: [(&str, &str); 19] = [
     ("_chacha20_poly1305_seal", "chacha20_poly1305_seal"),
     ("_chacha20_poly1305_open", "chacha20_poly1305_open"),
     ("_aesni_gcm_encrypt", "aesni_gcm_encrypt"),
+    ("_aes_gcm_enc_update_vaes_avx2", "aes_gcm_enc_update_vaes_avx2"),
+    ("_aes_gcm_dec_update_vaes_avx2", "aes_gcm_dec_update_vaes_avx2"),
     ("_aesni_gcm_decrypt", "aesni_gcm_decrypt"),
     ("_aes_hw_ctr32_encrypt_blocks", "aes_hw_ctr32_encrypt_blocks"),
     ("_chacha20_poly1305_seal_sse41", "chacha20_poly1305_seal_sse41"),
@@ -929,6 +959,25 @@ pub mod tests {
         let info = parse(&img).unwrap();
         assert_eq!(info.rustls_ring_offsets.get("chacha20_poly1305_open_avx2"), Some(&open_offset));
         assert_eq!(info.rustls_ring_offsets.get("aes_hw_ctr32_encrypt_blocks"), Some(&ctr32_offset));
+    }
+
+    #[test]
+    fn distinguishes_stripped_vaes_seal_and_open() {
+        let mut img = image(false, &[]);
+        img[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let mut expected = Vec::new();
+        for sig in RING_X86_64_SIGS.iter().filter(|sig| sig.name.ends_with("_vaes_avx2")) {
+            expected.push((sig.name, img.len() as u64));
+            let mut bytes = sig.bytes.to_vec();
+            bytes[12..16].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+            bytes[71..75].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+            img.extend_from_slice(&bytes);
+        }
+        let info = parse(&img).unwrap();
+        assert_eq!(expected.len(), 2);
+        for (name, offset) in expected {
+            assert_eq!(info.rustls_ring_offsets.get(name), Some(&offset));
+        }
     }
 
     #[cfg(target_os = "linux")]
