@@ -13,6 +13,8 @@ fn field(key: &str, v: &Value) -> Option<(&'static str, Value)> {
         "operation.name" => "gen_ai.operation.name",
         "request.model" => "gen_ai.request.model",
         "response.model" => "gen_ai.response.model",
+        "agent.name" => "gen_ai.agent.name",
+        "conversation.id" => "gen_ai.conversation.id",
         "tool.name" => "gen_ai.tool.name",
         "usage.input_tokens" | "usage.prompt_tokens" => "gen_ai.usage.input_tokens",
         "usage.output_tokens" | "usage.completion_tokens" => "gen_ai.usage.output_tokens",

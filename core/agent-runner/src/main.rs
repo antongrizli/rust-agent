@@ -1,5 +1,6 @@
 mod preload_start;
 mod command_watch;
+mod codex_watch;
 use agent_runner::{config, memfd_inject, sampler, strategy, stream};
 
 use config::{AgentConfig, ExporterKind};
@@ -41,6 +42,7 @@ impl Role {
 }
 
 struct Opts {
+    codex_turns: bool,
     role: Role,
     #[cfg(feature = "quinn-probe")]
     probe_dir: Option<PathBuf>,
@@ -57,7 +59,7 @@ fn usage() -> ExitCode {
     eprintln!("active test: rust-agent-run --probe-secure-h3 DIR [--service NAME] [export options]");
     eprintln!(
         "usage: rust-agent-run [--config FILE] [--role auto|server|client] [--service NAME] [--spans-out FILE] [--meta-out FILE]\n\
-         \x20      [--mode auto|preload|tower] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
+         \x20      [--codex-turns] [--mode auto|preload|tower] [--exporter jsonl|otlp|oneagent] [--otlp-endpoint URL]\n\
          \x20      [--otlp-metrics-endpoint URL] [--batch-size N] [--flush-ms MS] [--shutdown-ms MS]\n\
          \x20      [--sampler KIND] [--sampler-arg RATIO] [--inject-w3c] [--tokio-corr auto|on|off] -- <binary> [args...]"
     );
@@ -84,6 +86,7 @@ fn parse() -> Result<Opts, String> {
     let mut cli_tokio_corr: Option<String> = None;
     let mut cmd = vec![];
     let mut original_argv = None;
+    let mut codex_turns = false;
 
     let mut a = env::args().skip(1);
     while let Some(x) = a.next() {
@@ -94,6 +97,7 @@ fn parse() -> Result<Opts, String> {
                 }
                 probe_dir = Some(PathBuf::from(a.next().ok_or("missing probe directory")?));
             }
+            "--codex-turns" => codex_turns = true,
             "--config" => config_path = Some(PathBuf::from(a.next().ok_or("missing --config value")?)),
             "--role" => role = match a.next().ok_or("missing --role value")?.as_str() {
                 "auto" => Role::Auto, "server" => Role::Server, "client" => Role::Client,
@@ -181,6 +185,7 @@ fn parse() -> Result<Opts, String> {
     }
 
     Ok(Opts {
+        codex_turns,
         role, config_path, meta_out, cfg, cmd, original_argv,
         #[cfg(feature = "quinn-probe")]
         probe_dir,
@@ -228,6 +233,10 @@ impl SensorBatcher {
 
     fn enqueue(&self, mut span: SpanRecord) {
         agent_runner::genai::normalize(&mut span.attributes);
+        self.enqueue_normalized(span);
+    }
+
+    fn enqueue_normalized(&self, span: SpanRecord) {
         if self.sensors.allows_span(&span) {
             self.processor.enqueue(span);
         }
@@ -385,6 +394,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if o.codex_turns {
+        return codex_watch::run(&o).unwrap_or_else(|e| {
+            eprintln!("rust-agent-run: {e}");
+            ExitCode::FAILURE
+        });
     }
     let _ = &o.config_path;
     if o.original_argv.is_some() { preload_start::install(); }

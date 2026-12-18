@@ -1584,6 +1584,7 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_vaes_https(base_wall_ns, service),
         scenario_tls_records(base_wall_ns, service),
         scenario_responses(base_wall_ns, service),
+        scenario_codex(base_wall_ns, service),
         scenario_commands(base_wall_ns, service),
         scenario_http1(base_wall_ns, service),
         scenario_native_otel(base_wall_ns, service),
@@ -2666,6 +2667,46 @@ pub fn scenario_commands(base: u128, service: &str) -> SensorScenario {
                 node("INTERNAL", "tool.call exec_command", vec![node("INTERNAL", "command.exec", vec![])]),
                 node("INTERNAL", "tool.call exec", vec![node("INTERNAL", "command.exec", vec![])]),
             ])]),
+        ])],
+        spans,
+    }
+}
+
+pub fn scenario_codex(base: u128, service: &str) -> SensorScenario {
+    let mut decoder = agent_runner::codex::Rollout::new(true).with_tools(true);
+    let mut spans = Vec::new();
+    for (ms, event, item) in [
+        (0, "task_started", ""),
+        (10, "item_completed", "UserMessage"),
+        (20, "item_completed", "Extension"),
+        (30, "item_completed", "AgentMessage"),
+        (40, "task_complete", ""),
+    ] {
+        let row = serde_json::json!({
+            "timestamp": format!("2026-12-18T19:26:17.{ms:03}Z"),
+            "type": "event_msg",
+            "payload": {"type": event, "turn_id": "turn", "thread_id": "thread",
+                "item": {"type": item, "kind": "web.search", "phase": "final_answer",
+                    "action": {"type":"search","query":"weather London","token":"TEST_SECRET"},
+                    "results": [{"snippet":"Cloudy"}],
+                    "content": [{"type":"text", "text": match item {
+                        "UserMessage" => "Weather?",
+                        "AgentMessage" => "Cloudy",
+                        _ => "TEST_SECRET",
+                    }}]}}
+        });
+        decoder.push(format!("{row}\n").as_bytes(), service, 0, |batch| spans.extend(batch));
+    }
+    for span in &mut spans {
+        span.start_unix_ns = base as u64 + (span.start_unix_ns - 1_797_621_977_000_000_000);
+    }
+    SensorScenario {
+        name: "codex_turn",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "invoke_agent Codex", vec![
+            node("INTERNAL", "chat.request", vec![]),
+            node("INTERNAL", "execute_tool web.search", vec![]),
+            node("INTERNAL", "chat.response", vec![]),
         ])],
         spans,
     }

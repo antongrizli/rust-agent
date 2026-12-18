@@ -1,5 +1,6 @@
 //! Reusable library surface for `agent-runner` integration tests and matrix runners.
 
+pub mod codex;
 pub mod config;
 pub mod genai;
 pub mod decoders;

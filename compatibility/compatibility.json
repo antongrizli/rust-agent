@@ -815,6 +815,7 @@
   "hierarchy": [
     "background_tasks",
     "cli",
+    "codex",
     "commands",
     "compressed_tls",
     "concurrent_kafka",
@@ -847,10 +848,11 @@
     "tonic_loopback",
     "vaes_https"
   ],
-  "hierarchy_tests": 37,
+  "hierarchy_tests": 38,
   "jaeger": [
     "background_tasks",
     "cli",
+    "codex",
     "commands",
     "compressed_tls",
     "concurrent_kafka",

@@ -596,3 +596,17 @@ fn command_execution_matches_parallel_calls_even_in_reverse_order() {
     }
     assert_scenario(sc);
 }
+
+#[test]
+fn codex_turn_links_request_tool_and_response() {
+    let sc = fixtures::scenario_codex(BASE_WALL_NS, "codex");
+    for (key, content) in [("gen_ai.input.messages", "Weather?"), ("gen_ai.output.messages", "Cloudy")] {
+        assert!(sc.spans[0].attributes[key].as_str().unwrap().contains(content));
+    }
+    assert_eq!(sc.spans[0].attributes["gen_ai.conversation.id"], "thread");
+    let tool = &sc.spans[2].attributes;
+    assert_eq!(tool["gen_ai.tool.name"], "web.search");
+    assert!(tool["gen_ai.tool.call.arguments"].as_str().unwrap().contains("weather London"));
+    assert!(tool["gen_ai.tool.call.result"].as_str().unwrap().contains("Cloudy"));
+    assert_scenario(sc);
+}
