@@ -1,0 +1,1 @@
+--8<-- "compatibility/MATRIX.md"

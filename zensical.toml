@@ -8,6 +8,7 @@ docs_dir = "docs/site"
 site_dir = "target/zensical-site"
 nav = [
   { "Getting started" = "index.md" },
+  { "Compatibility matrix" = "compatibility.md" },
   { "Docker examples" = "docker.md" },
   { "Docker and Kubernetes" = "deployment.md" },
   { "Sensor settings" = "sensors.md" },

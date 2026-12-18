@@ -208,6 +208,14 @@ def profile_tables(groups):
     return lines
 
 
+def repository_link(match):
+    # GitHub and the Zensical snippet resolve relative paths from different roots.
+    path, sep, anchor = match[1].partition("#")
+    target = (HERE / path).resolve(strict=True)
+    view = "tree" if target.is_dir() else "blob"
+    return f"](https://github.com/antongrizli/rust-agent/{view}/main/{target.relative_to(ROOT)}{sep}{anchor})"
+
+
 def markdown(data):
     rows = data["fixtures"]
     counts = {s: sum(r["status"] == s for r in rows.values())
@@ -279,7 +287,7 @@ def markdown(data):
     if local:
         lines += ["", "Scenarios referenced directly in tests outside the Jaeger export list — "
                   + ", ".join(f"`{s}`" for s in local) + "."]
-    return "\n".join(lines) + "\n"
+    return re.sub(r"\]\((?!#|https?://)([^)]+)\)", repository_link, "\n".join(lines) + "\n")
 
 
 def main():

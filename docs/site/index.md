@@ -10,7 +10,7 @@ and ARM64 with glibc, musl and fully static binaries.
 
 ## Check library compatibility
 
-Find your crate and version in the [compatibility matrix](https://github.com/antongrizli/rust-agent/blob/main/compatibility/MATRIX.md).
+Find your crate and version in the [compatibility matrix](compatibility.md).
 Check the operation, CPU and linkage against your deployment. The primary
 suite and the platform diagnostics can use different agent builds.
 See [worker correlation and lock waits](sensors.md#worker-correlation-and-lock-waits)

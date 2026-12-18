@@ -15,7 +15,7 @@ Set `RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:h
 
 ## Library compatibility
 
-Use the [version matrix](compatibility/MATRIX.md) to check which operations
+Use the [version matrix](https://antongrizli.github.io/rust-agent/compatibility/) to check which operations
 were verified for each locked crate version. The [platform checks](compatibility/MATRIX.md#platform-checks)
 separate glibc, dynamic musl and static musl. The [worker checks](compatibility/MATRIX.md#worker-and-storage-checks)
 show whether Redis and lock spans retain their HTTP parent on ARM64 and AMD64.

@@ -110,7 +110,7 @@ see [native OpenTelemetry support](https://github.com/antongrizli/rust-agent/blo
 
 For a blocking HTTP/1 server, enable plain HTTP and server capture and keep
 `tokio_corr` in `auto`. The agent can follow a private futex wake to a single
-parked worker. In the [worker checks](https://github.com/antongrizli/rust-agent/blob/main/compatibility/MATRIX.md#worker-and-storage-checks),
+parked worker. In the [worker checks](compatibility.md#worker-and-storage-checks),
 the Redis GET on Rayon or Crossbeam shares the server trace ID and names the
 HTTP SERVER span as its parent. A busy worker, work stealing or several
 waiters on the same address can prevent correlation.

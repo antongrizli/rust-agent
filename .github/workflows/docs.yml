@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - docs/site/**
+      - compatibility/MATRIX.md
       - deploy/injection.md
       - deploy/kubernetes.patch.yaml
       - deploy/kubernetes-env.patch.yaml
