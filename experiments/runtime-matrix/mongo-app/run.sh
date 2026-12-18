@@ -17,6 +17,7 @@ mongo=$(docker run -d --rm --network none --platform "$platform" mongo:7.0 --bin
 trap 'docker rm -fv "$mongo" >/dev/null' EXIT
 docker run --rm --platform "$platform" --network "container:$mongo" -e MONGO_SINGLE="${MONGO_SINGLE:-0}" \
     -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/mongo-app \
+    -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
     "$image" sh -ec '
     cp /target/runtime-matrix/release/mongo-app /tmp/mongo-app
@@ -27,5 +28,6 @@ docker run --rm --platform "$platform" --network "container:$mongo" -e MONGO_SIN
         --spans-out /tmp/mongo-app.spans.jsonl --meta-out /tmp/mongo-app.meta.json \
         -- /tmp/mongo-app
     sha256sum -c /tmp/sha
+    if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py mongo-app; fi
     python3 -B check.py
 '

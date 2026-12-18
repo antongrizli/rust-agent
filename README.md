@@ -13,6 +13,14 @@ For dynamic glibc or musl applications, [set LD_PRELOAD to /opt/rust-agent/libag
 
 Set `RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns'` for [file-free Docker and Kubernetes deployments](deploy/injection.md#run-without-a-configuration-file). The [complete configuration example](deploy/rust-agent.example.json) and [sensor settings](core/agent-runner/README.md#sensor-settings) cover native OpenTelemetry context and anomaly detectors.
 
+## Library compatibility
+
+Use the [version matrix](compatibility/MATRIX.md) to check which operations
+were verified for each locked crate version. The [platform checks](compatibility/MATRIX.md#platform-checks)
+separate glibc, dynamic musl and static musl. The [worker checks](compatibility/MATRIX.md#worker-and-storage-checks)
+show whether Redis and lock spans retain their HTTP parent on ARM64 and AMD64.
+See [how to reproduce the measurements](compatibility/README.md).
+
 ## Where to find the code
 
 | Directory | Purpose |
@@ -29,6 +37,7 @@ Set `RUST_AGENT_SENSORS='enable:http_server,grpc_client,kafka_producer;disable:h
 | [tools/sensor-probe](tools/sensor-probe/README.md) | Analyzes ELF and environment to select sensors |
 | [tools/scripts](tools/scripts/) | Extracts signatures from ELF |
 | [tests](tests/) | Integration tests for the tracing core |
+| [Library compatibility](compatibility/MATRIX.md) | Tested crate versions, fixture results, sensor inventory and coverage gaps |
 | [experiments](experiments/) | Experimental sensors, test setups, and compatibility checks |
 | [deploy](deploy/README.md) | Configuration and launch scripts for the demo environment |
 

@@ -20,7 +20,8 @@ for i in $(seq 1 30); do
     sleep 1
 done
 if [ "$#" = 0 ]; then set -- sqlx sea-orm diesel diesel-eager; fi
-docker run --rm --platform "$platform" --network "container:$pg" -e PG_SINGLE="${PG_SINGLE:-0}" \
+docker run --rm --platform "$platform" -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
+    --network "container:$pg" -e PG_SINGLE="${PG_SINGLE:-0}" \
     -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/pg-app \
     -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
     "$image" sh -ec '
@@ -37,6 +38,7 @@ docker run --rm --platform "$platform" --network "container:$pg" -e PG_SINGLE="$
             --spans-out /tmp/pg-app.spans.jsonl --meta-out /tmp/pg-app.meta.json \
             -- /tmp/pg-app "$driver"
         sha256sum -c /tmp/sha
+        if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py pg-app "$driver"; fi
         python3 -B check.py "$driver" || result=1
     done
     exit "$result"

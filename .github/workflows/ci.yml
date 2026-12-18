@@ -14,6 +14,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Check library registry and generated compatibility reports
+        run: |
+          python3 -m unittest discover -s compatibility
+          python3 compatibility/generate.py --check
+
       - name: Run C unit tests (tokio-corr & tls_rings)
         run: |
           gcc -O2 -Wall -Wextra -Werror -rdynamic sensors/capture/tokio-corr/src/test.c -ldl -pthread -o /tmp/test_tokio_corr

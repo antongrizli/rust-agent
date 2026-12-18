@@ -24,6 +24,7 @@ docker run --rm --platform "$platform" $NET_FLAG \
     -e UREQ_SPLIT_STATUS="${UREQ_SPLIT_STATUS:-0}" \
     -e SQLITE_REUSE="${SQLITE_REUSE:-0}" -e SQLITE_BLOCKING="${SQLITE_BLOCKING:-0}" -e TONIC_AUTO_CONTEXT="${TONIC_AUTO_CONTEXT:-1}" \
     -e CARGO_TARGET_DIR=/target/runtime-matrix \
+    -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -e OFFLINE="${OFFLINE:-0}" \
     "$image" sh -ec '
 CARGO_FLAGS="--release --locked"
@@ -50,6 +51,9 @@ for app do
             --meta-out "/tmp/$app.meta.json" \
             -- "/tmp/$app"
     sha256sum -c "/tmp/$app.sha256"
+    if [ "$MATRIX_EVIDENCE" = 1 ]; then
+        python3 /src/compatibility/record.py "$app"
+    fi
     case "$app" in
         sqlite-app|tonic-app|ws-app) (cd "$app" && python3 check.py) ;;
         *) python3 verify.py "$app" ;;

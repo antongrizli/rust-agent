@@ -1396,6 +1396,23 @@ pub fn scenario_runtime_anomalies(base_wall_ns: u128, service: &str) -> SensorSc
         b"LOCK 8000000 0x7f002222".to_vec(),
         srv_ctx.clone(),
     )));
+    // A worker carries the server context on its first outbound operation only.
+    spans.extend(dec.push_parsed_line(line(
+        'W',
+        145_000_000,
+        base_wall_ns,
+        "fd:81",
+        b"*2\r\n$3\r\nGET\r\n$5\r\nprobe\r\n".to_vec(),
+        srv_ctx.clone(),
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'R',
+        148_000_000,
+        base_wall_ns,
+        "fd:81",
+        b"$-1\r\n".to_vec(),
+        None,
+    )));
     spans.extend(dec.push_parsed_line(line(
         'W',
         160_000_000,
@@ -1439,6 +1456,7 @@ pub fn scenario_runtime_anomalies(base_wall_ns: u128, service: &str) -> SensorSc
             vec![
                 node("INTERNAL", "tokio.long_poll", vec![]),
                 node("INTERNAL", "lock.contention", vec![]),
+                node("CLIENT", "GET", vec![]),
                 node("INTERNAL", "tokio.blocking_fsync", vec![]),
                 node("INTERNAL", "memory.large_alloc", vec![]),
                 node("INTERNAL", "rust.panic", vec![]),

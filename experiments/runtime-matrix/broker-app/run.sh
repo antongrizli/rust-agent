@@ -68,6 +68,7 @@ for mode in "$@"; do
         -e RUST_AGENT_BROKER_PORTABLE="${RUST_AGENT_BROKER_PORTABLE:-0}" \
         -e RUST_AGENT_BROKER_SYMBOLS_ONLY="${RUST_AGENT_BROKER_SYMBOLS_ONLY:-0}" \
         -v "${binary:-$PWD/experiments/runtime-matrix/broker-app}":/fixture:ro -e MODE="$mode" -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/broker-app \
+        -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
         -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
         "$image" sh -ec '
         if [ -f /fixture ]; then
@@ -91,6 +92,7 @@ for mode in "$@"; do
             --spans-out /tmp/broker-app.spans.jsonl --meta-out /tmp/broker-app.meta.json \
             -- /tmp/broker-app "$MODE"
         sha256sum -c /tmp/sha
+        if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py broker-app "$MODE"; fi
         python3 -B check.py "$MODE"
     '
     docker rm -f "$db" >/dev/null

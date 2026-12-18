@@ -100,6 +100,18 @@ static __thread int blocking_fd = -1;
 static __thread uint64_t blocking_cookie;
 static __thread int blocking_has_traceparent;
 
+/* An outstanding wake is valid only for this request, including on keep-alive. */
+static uint64_t request_generation, request_ticket[4096];
+extern int rust_agent_take_worker_context(char *, char *, uint8_t *) __attribute__((weak));
+
+static void expire_request(int fd)
+{
+    if ((unsigned)fd < 4096)
+        __atomic_store_n(&request_ticket[fd], 0, __ATOMIC_RELEASE);
+    if (blocking_fd == fd)
+        blocking_fd = -1;
+}
+
 static int blocking_active(void)
 {
     if (blocking_fd < 0)
@@ -108,6 +120,16 @@ static int blocking_active(void)
         return 1;
     blocking_fd = -1;
     return 0;
+}
+
+__attribute__((visibility("default")))
+uint64_t rust_agent_blocking_ticket(uint64_t check)
+{
+    if (check)
+        return __atomic_load_n(&request_ticket[check & 4095], __ATOMIC_ACQUIRE) == check;
+    if (tls_ctx.active || (unsigned)blocking_fd >= 4096 || !blocking_active())
+        return 0;
+    return __atomic_load_n(&request_ticket[blocking_fd], __ATOMIC_ACQUIRE);
 }
 
 static inline ssize_t raw_write(int fd, const void *buf, size_t len)
@@ -407,6 +429,9 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
         one_flags = blocking_ctx.flags;
         use_one = 1;
     }
+    if (!use_tls && !use_one && parent < 0 && dir == 'W' && ((uintptr_t)key >> 32) == 1 &&
+        !(len >= 5 && !memcmp(buf, "PEER ", 5)) && rust_agent_take_worker_context)
+        use_one = rust_agent_take_worker_context(one_tid, one_sid, &one_flags);
     if (enable_binary_events) {
         int has_ctx = use_tls ? 1 : (use_one ? 1 : 0);
         const char *ctid = use_tls ? tls_ctx.trace_id : one_tid;
@@ -1232,6 +1257,9 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     }
     if (is_http && dir == 'R' && is_http1_request(buf, len) && cookie &&
         !tls_ctx.active && !(fcntl(fd, F_GETFL) & O_NONBLOCK)) {
+        uint64_t ticket = (__atomic_add_fetch(&request_generation, 1, __ATOMIC_RELAXED) << 12) | (unsigned)fd;
+        if ((unsigned)fd < 4096)
+            __atomic_store_n(&request_ticket[fd], ticket, __ATOMIC_RELEASE);
         blocking_fd = fd;
         blocking_cookie = cookie;
         blocking_ctx.flags = 1;
@@ -1245,7 +1273,7 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     emit_event(dir, buf, len, plain_fd_key(fd));
     if (dir == 'W' && fd == blocking_fd && len >= 12 && !memcmp(buf, "HTTP/1.", 7)
         && (buf[9] != '1' || !memcmp(buf + 9, "101", 3)))
-        blocking_fd = -1;
+        expire_request(fd);
 }
 
 /* ---------- 1c. In-process SQLite C ABI interposition (rusqlite / sqlx / libsql) ---------- */
@@ -1785,8 +1813,7 @@ static close_fn real_close;
 
 int close(int fd)
 {
-    if (fd == blocking_fd)
-        blocking_fd = -1;
+    expire_request(fd);
     if (!real_close)
         real_close = (close_fn)dlsym(RTLD_NEXT, "close");
     if (fd >= 0 && fd < 4096) {

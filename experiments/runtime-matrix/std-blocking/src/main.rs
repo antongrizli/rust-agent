@@ -48,6 +48,9 @@ fn kafka_batch(key: &[u8], val: &[u8], tp: &str) -> Vec<u8> {
     batch[16] = 2;
     batch[57..61].copy_from_slice(&1i32.to_be_bytes());
     batch.extend_from_slice(&rec_framed);
+    // RecordBatch v2 excludes baseOffset (8) and batchLength (4) from its length.
+    let length = i32::try_from(batch.len() - 12).unwrap();
+    batch[8..12].copy_from_slice(&length.to_be_bytes());
     batch
 }
 
@@ -161,4 +164,20 @@ fn main() {
     http_t.join().unwrap();
     kafka_t.join().unwrap();
     println!("std-blocking ok");
+}
+
+#[test]
+fn kafka_batch_length_locates_next_batch() {
+    // Kafka readers advance past the base offset and length before applying batchLength.
+    let mut partition = kafka_batch(b"k", b"v", "short");
+    let mut second = kafka_batch(b"key", &[0; 256], "longer");
+    second[..8].copy_from_slice(&42i64.to_be_bytes());
+    partition.extend_from_slice(&second);
+    for offset in [0, 42] {
+        assert_eq!(i64::from_be_bytes(partition[..8].try_into().unwrap()), offset);
+        let len = u32::from_be_bytes(partition[8..12].try_into().unwrap()) as usize;
+        assert!(len >= 49, "truncated RecordBatch v2 header: {len}");
+        partition.drain(..12 + len);
+    }
+    assert!(partition.is_empty());
 }

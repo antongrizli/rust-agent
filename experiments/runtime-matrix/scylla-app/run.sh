@@ -24,6 +24,7 @@ for i in $(seq 1 60); do
 done
 docker run --rm --platform "$platform" --network "container:$db" -e SCYLLA_SHARED="${SCYLLA_SHARED:-0}" \
     -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/scylla-app \
+    -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
     "$image" sh -ec '
     cp /target/runtime-matrix/release/scylla-app /tmp/scylla-app
@@ -34,5 +35,6 @@ docker run --rm --platform "$platform" --network "container:$db" -e SCYLLA_SHARE
         --spans-out /tmp/scylla-app.spans.jsonl --meta-out /tmp/scylla-app.meta.json \
         -- /tmp/scylla-app
     sha256sum -c /tmp/sha
+    if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py scylla-app; fi
     python3 -B check.py
 '

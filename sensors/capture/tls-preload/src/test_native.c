@@ -201,7 +201,31 @@ static void test_owned_lock_context(void) {
     fclose(events);
 }
 
+static void test_request_lifetime(void) {
+    FILE *events = tmpfile();
+    assert(events);
+    out_fd = fileno(events);
+    capture_plain_http = 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 3);
+    const uint8_t req[] = "GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+    const uint8_t done[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    maybe_emit_plain('R', fd, req, sizeof req - 1);
+    uint64_t first = rust_agent_blocking_ticket(0);
+    assert(first && rust_agent_blocking_ticket(first));
+    maybe_emit_plain('W', fd, done, sizeof done - 1);
+    assert(!rust_agent_blocking_ticket(first));
+    maybe_emit_plain('R', fd, req, sizeof req - 1);
+    uint64_t next = rust_agent_blocking_ticket(0);
+    assert(next && next != first && !rust_agent_blocking_ticket(first));
+    close(fd);
+    assert(!rust_agent_blocking_ticket(next));
+    out_fd = -1;
+    fclose(events);
+}
+
 int main(void) {
+    test_request_lifetime();
     test_owned_lock_context();
 #ifdef BROKER_CODEC
     test_fragment_fallback();

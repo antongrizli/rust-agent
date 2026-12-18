@@ -643,6 +643,8 @@ static int is_condvar_frame(word return_pc) {
          (channel_park_return && return_pc == channel_park_return);
 }
 
+#include "worker_dispatch.h"
+
 #ifndef TOKIO_CORR_UNIT_TEST
 #ifndef __GLIBC__
 #include <unwind.h>
@@ -681,6 +683,7 @@ static pthread_mutex_lock_fn real_pthread_mutex_trylock;
 static syscall_fn real_syscall;
 static pthread_once_t pthread_once_resolve = PTHREAD_ONCE_INIT;
 static __thread int in_lock_hook;
+static int worker_dispatch;
 
 static void resolve_pthread(void) {
   real_pthread_create = (pthread_create_fn)dlsym(RTLD_NEXT, "pthread_create");
@@ -741,10 +744,35 @@ long syscall(long number, ...) {
       sqlite_deliver((word)a1, &sender);
     }
   }
+  if (worker_dispatch && number == SYS_futex && a1 && rust_agent_blocking_ticket) {
+    if (a2 == (FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG) && !a4 &&
+        (uint32_t)a3 != 2 && !current.task) {
+      wait_begin((word)a1);
+      long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
+      int saved = errno;
+      wait_end((word)a1, rc);
+      in_lock_hook = 0;
+      errno = saved;
+      return rc;
+    }
+    if (a2 == (FUTEX_WAKE | FUTEX_PRIVATE_FLAG) && a3 == 1) {
+      struct delivery d = {.ticket = rust_agent_blocking_ticket(0)};
+      if (d.ticket && capture_active_ctx(&d.ctx)) {
+        pthread_mutex_lock(&dispatch_mu);
+        long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
+        int saved = errno;
+        if (rc == 1) deliver((word)a1, d);
+        pthread_mutex_unlock(&dispatch_mu);
+        in_lock_hook = 0;
+        errno = saved;
+        return rc;
+      }
+    }
+  }
   int is_futex_lock_wait = 0;
   if (number == SYS_futex && lock_wait_threshold_ns && a4 == 0 /* timeout == NULL */) {
     int op = (int)(a2 & 0x7f);
-    if (op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET)
+    if (lock_wait(op, (uint32_t)a3))
       is_futex_lock_wait = 1;
   }
   if (!is_futex_lock_wait) {
@@ -753,12 +781,13 @@ long syscall(long number, ...) {
     return rc;
   }
   struct task_ctx owner = {0};
-  native_context(&owner);
+  capture_lock_owner(&owner);
   uint64_t t0 = tc_now_mono_ns();
   long rc = real_syscall(number, a1, a2, a3, a4, a5, a6);
   uint64_t dur = tc_now_mono_ns() - t0;
   int saved_errno = errno;
-  if (dur >= lock_wait_threshold_ns && !scheduler_park())
+  if (rc == 0 && dur >= lock_wait_threshold_ns && !scheduler_park() &&
+      possible_mutex((int)(a2 & 0x7f), (word)a1))
     record_lock_contention((void *)(uintptr_t)a1, dur, &owner);
   errno = saved_errno;
   in_lock_hook = 0;
@@ -789,7 +818,7 @@ int pthread_mutex_lock(pthread_mutex_t *mutex) {
   }
   /* Slow path: contended mutex — measure wait time and emit LOCK anomaly if above threshold. */
   struct task_ctx owner = {0};
-  native_context(&owner);
+  capture_lock_owner(&owner);
   uint64_t t0 = tc_now_mono_ns();
   int rc = real_pthread_mutex_lock(mutex);
   uint64_t dur = tc_now_mono_ns() - t0;
@@ -1232,6 +1261,8 @@ __attribute__((constructor)) static void tokio_corr_init(void) {
   const char *broker = getenv("RUST_AGENT_BROKER_W3C");
   short_messages = broker && !strcmp(broker, "1");
 #endif
+  const char *dispatch = getenv("RUST_AGENT_WORKER_DISPATCH");
+  worker_dispatch = dispatch && !strcmp(dispatch, "1");
   const char *lp = getenv("RUST_AGENT_LONG_POLL_MS");
   if (lp && lp[0]) {
     unsigned long long ms = strtoull(lp, NULL, 10);

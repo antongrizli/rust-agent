@@ -6,6 +6,10 @@
 #include "sqlite_dispatch.h"
 
 /* Stub libtls_preload.so C ABI symbols in the same process for unit testing. */
+static uint64_t active_ticket = 17;
+uint64_t rust_agent_blocking_ticket(uint64_t check) {
+  return !check || check == active_ticket ? active_ticket : 0;
+}
 static int stub_active;
 static uint8_t stub_flags;
 static char stub_tid[33];
@@ -559,9 +563,23 @@ int main(void) {
     struct task_ctx owner = {.valid = 1, .native = 1, .flags = 1,
                              .trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                              .span_id = "bbbbbbbbbbbbbbbb"};
+    uint32_t state = 0;
+    assert(possible_mutex(FUTEX_WAIT_BITSET, (word)&state));
+    state = 3;
+    errno = 0;
+    assert(!possible_mutex(FUTEX_WAIT_BITSET, (word)&state) || errno);
+    assert(possible_mutex(FUTEX_WAIT_BITSET, 0));
+    assert(lock_wait(FUTEX_WAIT, 1) && lock_wait(FUTEX_WAIT_BITSET, 2));
+    assert(!lock_wait(FUTEX_WAIT_BITSET, UINT32_MAX));
+    assert(!lock_wait(FUTEX_WAIT_BITSET, 1));
+    rust_agent_set_context(owner.trace_id, owner.span_id, 1);
+    struct task_ctx saved = {0};
+    capture_lock_owner(&saved);
+    rust_agent_clear_context();
+    assert(saved.valid && !strcmp(saved.span_id, owner.span_id));
     record_lock_contention(&dummy_mutex, 1, &owner);
     assert(stub_rt_events == before_ev);
-    record_lock_contention(&dummy_mutex, 15000000, &owner);
+    record_lock_contention(&dummy_mutex, 15000000, &saved);
     assert(!strcmp(captured_owner.trace_id, owner.trace_id));
     assert(!strcmp(captured_owner.span_id, owner.span_id) && captured_owner.flags == 1);
     assert(stub_rt_events == before_ev + 1);
@@ -588,6 +606,20 @@ int main(void) {
     assert(strncmp(stub_last_rt, "ALOC 33554432", 13) == 0);
   }
 
+  struct delivery d = {.ticket = 17, .ctx = {.valid = 1, .span_id = "1234567890abcdef"}};
+  struct task_ctx result;
+  for (int mode = 0; mode < 5; ++mode) {
+    active_ticket = 17;
+    wait_begin(88);
+    if (mode == 1) wait_begin(88);
+    deliver(mode == 2 ? 89 : 88, d);
+    wait_end(88, mode == 3 ? -1 : 0);
+    if (mode == 1) wait_end(88, 0);
+    if (mode == 4) active_ticket++;
+    assert(take_worker(&result) == (mode == 0));
+    if (!mode) assert(!strcmp(result.span_id, d.ctx.span_id));
+    assert(!take_worker(&result));
+  }
   printf("tokio_corr unit tests: ok\n");
   return 0;
 }

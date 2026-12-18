@@ -480,6 +480,11 @@ fn main() -> ExitCode {
     let use_tokio_corr = has(Strategy::PreloadTls)
         && tokio_corr_lib.exists()
         && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio));
+    // The same library provides OS waits and worker dispatch without Tokio hooks.
+    let use_workers = has(Strategy::PreloadTls) && tokio_corr_lib.is_file()
+        && sensors.http_server && sensors.http_plain && sensors.tokio_corr != "off";
+    let use_runtime = use_tokio_corr || use_workers
+        || (has(Strategy::PreloadTls) && tokio_corr_lib.is_file() && sensors.lock_contention);
     let static_native = has(Strategy::StaticMemfd) && sensors.native_otel
         && (sensors.tokio_corr == "on" || (sensors.tokio_corr == "auto" && has_tokio))
         && ["otel_tp", "otel_alloc_shim", "otel_alloc", "otel_dealloc"].iter()
@@ -844,8 +849,15 @@ fn main() -> ExitCode {
     } else {
         cmd.env_remove("RUST_AGENT_CAPTURE_PLAIN_HTTP");
     }
-    if use_tokio_corr {
+    if use_runtime {
         preload_libs.push(tokio_corr_lib.display().to_string());
+        cmd.env("RUST_AGENT_WORKER_DISPATCH", if use_workers { "1" } else { "0" });
+        if !use_tokio_corr {
+            cmd.env("RUST_AGENT_DISABLE_TOKIO_CORR", "1");
+            cmd.env("RUST_AGENT_LARGE_ALLOC_MB", "0");
+        }
+    }
+    if use_tokio_corr {
         let broker_copy = sensors.traceparent_inject && env::var("RUST_AGENT_BROKER_W3C").as_deref() == Ok("1");
         if !is_musl && (broker_copy || (sensors.cql && env::var("RUST_AGENT_CQL_COPY").as_deref() == Ok("1"))) {
             let copy = bin_dir.join("libcql_copy.so");
@@ -1074,6 +1086,8 @@ fn main() -> ExitCode {
     for (name, enabled) in sensors.roles.settings() {
         meta["sensors"][name] = json!(enabled);
     }
+    meta["sensors"]["runtime_preload"] = json!(use_runtime);
+    meta["sensors"]["worker_dispatch"] = json!(use_workers);
     meta["sensors"]["grpc_server"] = json!(grpc_server);
     meta["sensors"]["grpc_client"] = json!(grpc_client);
     match &o.meta_out {

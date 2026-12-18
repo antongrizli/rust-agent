@@ -23,6 +23,7 @@ docker exec "$db" sh -ec '
 '
 docker run --rm --platform "$platform" --network "container:$db" \
     -v "$PWD":/src:ro -w "$app" -v "$target_volume":/target:ro \
+    -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -v "$PWD/target/linux-$arch":/bin_agent:ro "$image" sh -ec '
     cp /target/runtime-matrix/release/clickhouse-app /tmp/clickhouse-app
     strip /tmp/clickhouse-app
@@ -31,5 +32,6 @@ docker run --rm --platform "$platform" --network "container:$db" \
         /bin_agent/rust-agent-run --service clickhouse-app --exporter jsonl \
         --spans-out /tmp/clickhouse-app.spans.jsonl --meta-out /tmp/clickhouse-app.meta.json -- /tmp/clickhouse-app
     sha256sum -c /tmp/checksum
+    if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py clickhouse-app; fi
     python3 check.py
 '

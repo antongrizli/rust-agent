@@ -35,6 +35,7 @@ elif [ "${ACCEPT_EULA:-}" = Y ]; then
 fi
 docker run --rm --platform "$platform" --network "$network" -e MARS="${MARS:-0}" -e MATRIX_PASSWORD -e DATA_TLS="${DATA_TLS:-0}" -e APP="$app" \
     -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix \
+    -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
     "$image" sh -ec '
     if [ "$DATA_TLS" = 1 ] && [ "$APP" = mqtt-app ]; then set -- 1883; . /matrix/tls_listener.sh; fi
@@ -51,5 +52,6 @@ docker run --rm --platform "$platform" --network "$network" -e MARS="${MARS:-0}"
         --spans-out "/tmp/$APP.spans.jsonl" --meta-out "/tmp/$APP.meta.json" -- /tmp/client
     if [ -n "${pid:-}" ]; then wait "$pid"; fi
     sha256sum -c /tmp/sha
+    if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py "$APP" default /tmp/client; fi
     python3 -B verify_data.py "$APP"
 '

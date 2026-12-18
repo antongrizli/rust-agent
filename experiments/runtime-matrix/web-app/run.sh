@@ -14,6 +14,7 @@ docker run --rm --platform "$platform" $network \
 ' sh "$offline"
 docker run --rm --platform "$platform" -e WEB_TLS="${WEB_TLS:-0}" --network none \
     -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/web-app \
+    -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
     "$image" sh -ec '
 cp /target/runtime-matrix/release/web-app /tmp/web-app
@@ -36,7 +37,10 @@ for server do
     timeout 15 env RUST_AGENT_LOCK_WAIT_MS=0 RUST_AGENT_LONG_POLL_MS=0 RUST_AGENT_BIN_DIR=/bin_agent RUST_AGENT_CAPTURE_PLAIN_HTTP=1 \
         /bin_agent/rust-agent-run --service web-app --inject-w3c --exporter jsonl \
         --spans-out /tmp/web-app.spans.jsonl --meta-out /tmp/web-app.meta.json \
-        -- /tmp/web-app "$server" "$client" && python3 -B check.py "$server" "$client" || rc=1
+        -- /tmp/web-app "$server" "$client" && {
+            if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py web-app "$server-$client"; fi
+            python3 -B check.py "$server" "$client"
+        } || rc=1
     wait "$proxy" || rc=1
  done
 done

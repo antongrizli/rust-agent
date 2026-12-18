@@ -22,6 +22,7 @@ done
 if [ "$#" = 0 ]; then set -- mysql mysql_async; fi
 docker run --rm --platform "$platform" --network "container:$db" -e MYSQL_SINGLE="${MYSQL_SINGLE:-0}" \
     -v "$PWD/experiments/runtime-matrix":/matrix:ro -w /matrix/mysql-app \
+    -v "$PWD/compatibility:/evidence:ro" -e MATRIX_EVIDENCE="${MATRIX_EVIDENCE:-0}" \
     -v "$PWD/target/linux-$arch":/bin_agent:ro -v "$target_volume":/target:ro \
     "$image" sh -ec '
     cp /target/runtime-matrix/release/mysql-app /tmp/mysql-app
@@ -36,6 +37,7 @@ docker run --rm --platform "$platform" --network "container:$db" -e MYSQL_SINGLE
             --spans-out /tmp/mysql-app.spans.jsonl --meta-out /tmp/mysql-app.meta.json \
             -- /tmp/mysql-app "$driver"
         sha256sum -c /tmp/sha
+        if [ "$MATRIX_EVIDENCE" = 1 ]; then python3 /evidence/record.py mysql-app "$driver"; fi
         python3 -B check.py "$driver" || result=1
     done
     exit "$result"

@@ -1,0 +1,1828 @@
+{
+  "fixtures": {
+    "actix-app": {
+      "checker": "experiments/runtime-matrix/verify.py",
+      "evidence": {
+        "binary_sha256": "c78b5e155645a97996232cba1d66f23a965ca645cc798a37fa40acacda076428",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "actix-app",
+        "inputs_sha256": "81af5888284b4cc8667951a1c12a58eab953b636098e829e4e88d02a73f2f001",
+        "lock_sha256": "2044a43f0cb501a9a9919ab23f925fbf90ed1e11d7a6fed24dd9b7926ba9a27c",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 4,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 4
+        }
+      },
+      "loopback": true,
+      "scope": "HTTP pair and AMQP producer to consumer link (wire fixture)",
+      "sensors": [
+        "http1",
+        "amqp"
+      ],
+      "status": "passed",
+      "versions": {
+        "actix-web": "4.23.1"
+      }
+    },
+    "broker-app": {
+      "checker": "experiments/runtime-matrix/broker-app/check.py",
+      "evidence": {
+        "binary_sha256": "f381acc1c5f7fa30b371007ea2557eec25028a169a2cf54c1f8cf310ece58282",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "broker-app",
+        "inputs_sha256": "416fb043a5559cb7244419401c8ff6e59c7a55ea29e6b28f72ebdcbe73ffef3d",
+        "lock_sha256": "cd95f02c0823291d43604399a928a2725fea32b567ab6edf634f594b0e1543fe",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 3,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 15,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "kafka": 5,
+          "nats": 5,
+          "rabbitmq": 5
+        }
+      },
+      "loopback": false,
+      "scope": "Kafka, AMQP and NATS drivers",
+      "sensors": [
+        "kafka",
+        "amqp",
+        "nats"
+      ],
+      "status": "passed",
+      "versions": {
+        "async-nats": "0.47.0",
+        "lapin": "2.5.5",
+        "rdkafka": "0.38.0"
+      }
+    },
+    "clickhouse-app": {
+      "checker": "experiments/runtime-matrix/clickhouse-app/check.py",
+      "evidence": {
+        "binary_sha256": "5f027e1df17ec155efd9da57e23d7d2ed04188e090d48cec628340b74d9e765b",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "clickhouse-app",
+        "inputs_sha256": "a5d29c05eb27fa8b3dd3baba141bb49e06c18244599216362d5ddefbb89a4522",
+        "lock_sha256": "34ca61869493d27782933e5497bdeac6e7b77896f6464d60096fb7a659c539d6",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 4,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 4
+        }
+      },
+      "loopback": false,
+      "scope": "ClickHouse over HTTP",
+      "sensors": [
+        "http1",
+        "semantic"
+      ],
+      "status": "passed",
+      "versions": {
+        "clickhouse": "0.13.3"
+      }
+    },
+    "mongo-app": {
+      "checker": "experiments/runtime-matrix/mongo-app/check.py",
+      "evidence": {
+        "binary_sha256": "910814aa9791ef1925b4e9f265ffaf9f41d91052f113c9da5c672432aa10b3dc",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "mongo-app",
+        "inputs_sha256": "5db46e4b9edb3913f75099b1644bffa71ddc754f190a8b9f1b2e529d25875593",
+        "lock_sha256": "1ea7bff4e606e6ff445e4f9201c7cac40af7b7651544e9e28ee64c0f84110441",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 10,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 10
+        }
+      },
+      "loopback": false,
+      "scope": "Concurrent MongoDB insert, find and BadValue error",
+      "sensors": [
+        "mongodb"
+      ],
+      "status": "passed",
+      "versions": {
+        "mongodb": "3.11.0"
+      }
+    },
+    "mqtt-app": {
+      "checker": "experiments/runtime-matrix/verify_data.py",
+      "evidence": {
+        "binary_sha256": "eff1618b1e39558d01f0070a71a8047f06eaf6e09c212cca3c52da0b59752178",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "mqtt-app",
+        "inputs_sha256": "9a4ff3f72fdea0704d970d5b78621f248c1233a562aa38949d2e434e9562d5b0",
+        "lock_sha256": "b4ca5ed344750643a5d6530466003bbf3ef56386a6008f8e6bf5f23984da195e",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 14,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 14
+        }
+      },
+      "loopback": false,
+      "scope": "Mosquitto, MQTT 3.1.1 and 5, publish and receive at QoS 0\u20132",
+      "sensors": [
+        "mqtt"
+      ],
+      "status": "passed",
+      "versions": {
+        "rumqttc": "0.25.1"
+      }
+    },
+    "mysql-app": {
+      "checker": "experiments/runtime-matrix/mysql-app/check.py",
+      "evidence": {
+        "binary_sha256": "3257403907bf816215072ef36e338313b3e386c5ec327b4832b662877d8f4123",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "mysql-app",
+        "inputs_sha256": "6cb75c5be031e5dcb323f9445176534abbd44a9be2c1553eca0543579dd2568e",
+        "lock_sha256": "b30c083ed303bb361baa8aabaa8c6aaca9e5709907f094b4eacd118e0bb307c0",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 2,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 28,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "mysql": 14,
+          "mysql_async": 14
+        }
+      },
+      "loopback": false,
+      "scope": "MySQL blocking and async clients",
+      "sensors": [
+        "mysql"
+      ],
+      "status": "passed",
+      "versions": {
+        "mysql": "27.0.0",
+        "mysql_async": "0.36.2"
+      }
+    },
+    "pg-app": {
+      "checker": "experiments/runtime-matrix/pg-app/check.py",
+      "evidence": {
+        "binary_sha256": "4ed20b8dd22571262390465a9a79bf9b9683e2a711e0678475ff8f65b75113bf",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "pg-app",
+        "inputs_sha256": "b4fad803f61f3c1c7683729f0d99873ddaec44e8fb1ce77655903a04dcd9fa1e",
+        "lock_sha256": "c0fadc3e2c445d88803a533c3a19e94dbd619dbfa26c71a0099eeadfed775f6b",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 4,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 60,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "diesel": 18,
+          "diesel-eager": 18,
+          "sea-orm": 12,
+          "sqlx": 12
+        }
+      },
+      "loopback": false,
+      "scope": "PostgreSQL 16, concurrent BEGIN, SELECT, error and rollback, Diesel setup",
+      "sensors": [
+        "postgres"
+      ],
+      "status": "passed",
+      "versions": {
+        "diesel": "2.4.1",
+        "sea-orm": "1.1.20",
+        "sqlx": "0.8.6"
+      }
+    },
+    "redis-app": {
+      "checker": "experiments/runtime-matrix/redis-app/check.py",
+      "evidence": {
+        "binary_sha256": "32765fd99561514d62173530b9916a70589a771f9ef2147612cc12aae7814bc8",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "redis-app",
+        "inputs_sha256": "0101a8f15eeffb5571b2540641a537e42de71cbce920ac836e808cec94985088",
+        "lock_sha256": "d5f93b8fc75a0b656e3737e8db3854a749a33794087aa12d7fc9026ea306bc7d",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 9,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 9
+        }
+      },
+      "loopback": false,
+      "scope": "Redis 7 async GET hit, miss and WRONGTYPE under HTTP",
+      "sensors": [
+        "redis"
+      ],
+      "status": "passed",
+      "versions": {
+        "redis": "0.29.5"
+      }
+    },
+    "scylla-app": {
+      "checker": "experiments/runtime-matrix/scylla-app/check.py",
+      "evidence": {
+        "binary_sha256": "6012add729a582909667e6cbb083513b295a672ab4e910c0b3f5cbaaccf635c7",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "scylla-app",
+        "inputs_sha256": "b112425e1d65b5ee6308a9d81098dd0ac05c15c503fd7f30dadd19d1bf20d934",
+        "lock_sha256": "668500eaf07b18b1d3447eba03188bccca73801180963eb9a75c0dd9ac0a4d09",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 20,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 20
+        }
+      },
+      "loopback": false,
+      "scope": "CQL requests",
+      "sensors": [
+        "cql"
+      ],
+      "status": "passed",
+      "versions": {
+        "scylla": "1.10.0"
+      }
+    },
+    "smol-app": {
+      "checker": "experiments/runtime-matrix/verify.py",
+      "evidence": {
+        "binary_sha256": "e407f3658a29f7d99466ce1485b5b8f2917b0e4b0e3c3405db84ce9b226622ec",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "smol-app",
+        "inputs_sha256": "d4a967655def35e93bc12817bc54b1b2096487bbabc73d2f9516f4bc3550bd8a",
+        "lock_sha256": "fd3ef54b5325c70ce7aa1f12f5164c47a55c34ff04cfd9d0833cabf6f505c4d0",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 3,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 3
+        }
+      },
+      "loopback": true,
+      "scope": "HTTP pair and MySQL SELECT detection (wire fixture), no SQL parent assertion",
+      "sensors": [
+        "http1",
+        "mysql"
+      ],
+      "status": "passed",
+      "versions": {
+        "smol": "2.0.2"
+      }
+    },
+    "sqlite-app": {
+      "checker": "experiments/runtime-matrix/sqlite-app/check.py",
+      "evidence": {
+        "binary_sha256": "db7e6c5a38f7919ab58aae95ad5912425cef4112dc0e01c5126723b456002b5f",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "sqlite-app",
+        "inputs_sha256": "7756c4b31419ad573e701bbae3172a782aafda0bd3c64267e57dfeeba2e8e085",
+        "lock_sha256": "c02cf5687800f4d1b9a9a66810485b3df4deef91966717360becd80f861d32d8",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 5,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 5
+        }
+      },
+      "loopback": true,
+      "scope": "Dynamic SQLite, one redacted SELECT per driver under HTTP",
+      "sensors": [
+        "sqlite",
+        "tokio-corr"
+      ],
+      "status": "passed",
+      "versions": {
+        "rusqlite": "0.32.1",
+        "sqlx": "0.8.6"
+      }
+    },
+    "std-blocking": {
+      "checker": "experiments/runtime-matrix/verify.py",
+      "evidence": {
+        "binary_sha256": "4c33a3f2a97862ec7d49e03f48d61bc16be9c605c3bf1526ebc6ca059b4ef1fe",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "std-blocking",
+        "inputs_sha256": "164775feea5d088a3aa1311c0248052edcea070fee55e94366b3a5fb7b28a0d9",
+        "lock_sha256": "6c8487a230abe0ade24eb8894f00a9cae0d49b3239667913ad7560f52adb3c80",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 4,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 4
+        }
+      },
+      "loopback": true,
+      "scope": "Blocking HTTP pair and Kafka producer to consumer link (wire fixture)",
+      "sensors": [
+        "http1",
+        "kafka"
+      ],
+      "status": "passed",
+      "versions": {
+        "std": "1.100.1"
+      }
+    },
+    "tds-app": {
+      "checker": "experiments/runtime-matrix/verify_data.py",
+      "evidence": {
+        "binary_sha256": "558487f20ed5b1741e0aa956fe4cb728b2315b50d38fef8a4d23f98345bd5de2",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "tds-app",
+        "inputs_sha256": "b92df7da8ad8ef132e0909db009f42266829e4bdce637c5481a4ceb359021516",
+        "lock_sha256": "6b80efc1db0d1a128382fecef4096a222503432d24cce5e9d37599d3a3e3851c",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 5,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 5
+        }
+      },
+      "loopback": false,
+      "scope": "Tiberius against a loopback TDS peer, SELECT, RPC and error 8134",
+      "sensors": [
+        "tds"
+      ],
+      "status": "passed",
+      "versions": {
+        "tiberius": "0.12.3"
+      }
+    },
+    "tokio-legacy": {
+      "checker": "experiments/runtime-matrix/verify.py",
+      "evidence": {
+        "binary_sha256": "a26bc717b9bf2d2b29d9eea634598b2fb852cdfdd043edc15cf6d2bcb9df188d",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "tokio-legacy",
+        "inputs_sha256": "9460b42f4792ff9df71f7cc62a408471a5ecd097784fbd1a0e59423f7826cc86",
+        "lock_sha256": "7b975b90a3c215a14b6cf9d1e13b62604f1d4167d49f05e47cfabf2d5e350de7",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 3,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 3
+        }
+      },
+      "loopback": true,
+      "scope": "Current-thread HTTP pair and PostgreSQL SELECT parent (wire fixture)",
+      "sensors": [
+        "http1",
+        "tokio-corr",
+        "postgres"
+      ],
+      "status": "passed",
+      "versions": {
+        "axum": "0.7.9",
+        "reqwest": "0.12.28",
+        "tokio": "1.43.1"
+      }
+    },
+    "tokio-modern": {
+      "checker": "experiments/runtime-matrix/verify.py",
+      "evidence": {
+        "binary_sha256": "a9a8d81442f36fcf19e800e0f5cea02e2242227c81ad6f70bab0d53e081a45f8",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "tokio-modern",
+        "inputs_sha256": "362c2f8667bde70f1ea2a5230a07a1f5e324fbaf9e5b77e015ac4743482e6ac4",
+        "lock_sha256": "94eb62aaf5793ad185c6fbd7023aa2e689931d4a2510099e1345c872a9c2f349",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 5,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 5
+        }
+      },
+      "loopback": true,
+      "scope": "Multi-thread HTTP pair, Redis GET and NATS publish parents (wire fixtures)",
+      "sensors": [
+        "http1",
+        "tokio-corr",
+        "redis",
+        "nats"
+      ],
+      "status": "passed",
+      "versions": {
+        "axum": "0.8.9",
+        "reqwest": "0.13.5",
+        "tokio": "1.54.2"
+      }
+    },
+    "tonic-app": {
+      "checker": "experiments/runtime-matrix/tonic-app/check.py",
+      "evidence": {
+        "binary_sha256": "3a745819ba7bcb1364a3c0b91390cc86bc3e4be484e382d00c569aaa08d5130b",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "tonic-app",
+        "inputs_sha256": "b5d0158483a7c4861a58aa7c4f3d3772f85cdeaf0f00e5f8762ff75cfd8f952b",
+        "lock_sha256": "29a1f869a45af8372df9ad8e04028bfa1ed0d04ec8278730714ac22792a8619b",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 2,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 2
+        }
+      },
+      "loopback": true,
+      "scope": "Unary Health/Check over h2c, status and automatic context",
+      "sensors": [
+        "http2",
+        "grpc"
+      ],
+      "status": "passed",
+      "versions": {
+        "tonic": "0.14.11",
+        "tonic-health": "0.14.11"
+      }
+    },
+    "ureq-app": {
+      "checker": "experiments/runtime-matrix/verify.py",
+      "evidence": {
+        "binary_sha256": "eac939af28a030817f6ac0179828b4bfa4417d33886e128a147d56cf4554e401",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "ureq-app",
+        "inputs_sha256": "bfcdf17f1fa2ef89ffd126a625482b64a805ebad619f3459d8e97a7ad22c2535",
+        "lock_sha256": "37a962204d8811f642cceb795a66b03e3544006c394bda6c161cbbc246078a1c",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 4,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 4
+        }
+      },
+      "loopback": true,
+      "scope": "HTTP 200 and 503, explicit W3C context and distinct traces",
+      "sensors": [
+        "http1"
+      ],
+      "status": "passed",
+      "versions": {
+        "ureq": "3.6.0"
+      }
+    },
+    "web-app": {
+      "checker": "experiments/runtime-matrix/web-app/check.py",
+      "evidence": {
+        "binary_sha256": "63562816b229ee4e50766c04a79f5050ff72bd85252fde583e798a1858c6af78",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "web-app",
+        "inputs_sha256": "fabcb4ce2f35e23fcece0074df913414ceea85e7aea9e8f05f072c94f42779d8",
+        "lock_sha256": "5ebca530c0d4a7ad131534459d814a9bab7a59bdb23268a254197db333373724",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 10,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 40,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "poem-isahc": 4,
+          "poem-surf": 4,
+          "rocket-isahc": 4,
+          "rocket-surf": 4,
+          "salvo-isahc": 4,
+          "salvo-surf": 4,
+          "tide-isahc": 4,
+          "tide-surf": 4,
+          "warp-isahc": 4,
+          "warp-surf": 4
+        }
+      },
+      "loopback": false,
+      "scope": "Plain HTTP, five servers paired with isahc and surf",
+      "sensors": [
+        "http1",
+        "tls-preload"
+      ],
+      "status": "passed",
+      "versions": {
+        "async-std": "1.13.2",
+        "isahc": "1.8.3",
+        "poem": "3.1.12",
+        "rocket": "0.5.4",
+        "salvo": "0.89.3",
+        "surf": "2.3.2",
+        "tide": "0.16.0",
+        "warp": "0.4.4"
+      }
+    },
+    "ws-app": {
+      "checker": "experiments/runtime-matrix/ws-app/check.py",
+      "evidence": {
+        "binary_sha256": "bab1993e73556574b3091302ff3730ad7d6497ffadb9b4e62f1cadf7788a5032",
+        "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "fixture": "ws-app",
+        "inputs_sha256": "41c51032aa67320758ed00e9a75c36423a78fba844553c7b30ee485df4fd80fd",
+        "lock_sha256": "a6b59a8127b717b2ef42e468139dfa8ea4fd59b5c976000d4947c1566d7302a6",
+        "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+        "runs": 1,
+        "sensor_sha256": {
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+        },
+        "spans": 6,
+        "status": "passed",
+        "strategies": [
+          "ld_preload",
+          "ld_preload_tls"
+        ],
+        "target": "aarch64-unknown-linux-gnu",
+        "variants": {
+          "default": 6
+        }
+      },
+      "loopback": true,
+      "scope": "HTTP 101, frame sizes and direction, parent links",
+      "sensors": [
+        "http1",
+        "websocket"
+      ],
+      "status": "passed",
+      "versions": {
+        "tokio-tungstenite": "0.28.0"
+      }
+    }
+  },
+  "gaps": {
+    "Blocking vs idle waits": [
+      "parking_lot",
+      "std::sync",
+      "tokio::sync"
+    ],
+    "Database and cache clients": [
+      "tokio-postgres",
+      "memcache"
+    ],
+    "File and child process lifetimes": [
+      "std::fs",
+      "tokio::fs",
+      "std::process",
+      "tokio::process"
+    ],
+    "GenAI SDKs": [
+      "async-openai",
+      "rig-core",
+      "ollama-rs"
+    ],
+    "HTTP stacks and middleware": [
+      "hyper",
+      "h2",
+      "tower",
+      "tower-http",
+      "tungstenite",
+      "fastwebsockets"
+    ],
+    "Native context and deduplication": [
+      "tracing",
+      "tracing-subscriber",
+      "opentelemetry",
+      "opentelemetry_sdk"
+    ],
+    "Storage transactions and mapped files": [
+      "heed",
+      "lmdb",
+      "rocksdb",
+      "sled",
+      "redb",
+      "memmap2"
+    ],
+    "TLS backends and QUIC": [
+      "rustls",
+      "openssl",
+      "native-tls",
+      "boring",
+      "quinn",
+      "h3",
+      "s2n-quic"
+    ],
+    "Task handoff and worker queues": [
+      "rayon",
+      "rayon-core",
+      "crossbeam-channel",
+      "async-executor",
+      "actix-rt"
+    ]
+  },
+  "hierarchy": [
+    "cli",
+    "commands",
+    "compressed_tls",
+    "concurrent_kafka",
+    "crash_draining",
+    "databases_and_caches",
+    "dns_ws_semantic",
+    "env_sensors",
+    "http1",
+    "http1_pool",
+    "http2_grpc",
+    "http2_mux",
+    "http3",
+    "http3_parallel",
+    "http3_request_only",
+    "kafka",
+    "libpq_startup",
+    "mqtt_role",
+    "mqtt_tds",
+    "multiplexed",
+    "native_otel",
+    "nats_amqp",
+    "preload_otlp",
+    "quinn_probe",
+    "quinn_status",
+    "responses",
+    "runtime_anomalies",
+    "shared_cql",
+    "shared_producers",
+    "tls_records",
+    "tonic_loopback"
+  ],
+  "hierarchy_tests": 35,
+  "jaeger": [
+    "cli",
+    "commands",
+    "compressed_tls",
+    "concurrent_kafka",
+    "crash_draining",
+    "databases_and_caches",
+    "dns_ws_semantic",
+    "http1",
+    "http1_pool",
+    "http2_grpc",
+    "http3",
+    "http3_parallel",
+    "http3_request_only",
+    "kafka",
+    "libpq_startup",
+    "mqtt_tds",
+    "multiplexed",
+    "native_otel",
+    "nats_amqp",
+    "quinn_probe",
+    "quinn_status",
+    "responses",
+    "runtime_anomalies",
+    "shared_cql",
+    "shared_producers",
+    "tls_records",
+    "tonic_loopback"
+  ],
+  "libraries": {
+    "actix-web": [
+      {
+        "fixture": "actix-app",
+        "status": "passed",
+        "version": "4.23.1"
+      }
+    ],
+    "async-nats": [
+      {
+        "fixture": "broker-app",
+        "status": "passed",
+        "version": "0.47.0"
+      }
+    ],
+    "async-std": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "1.13.2"
+      }
+    ],
+    "axum": [
+      {
+        "fixture": "tokio-modern",
+        "status": "passed",
+        "version": "0.8.9"
+      },
+      {
+        "fixture": "tokio-legacy",
+        "status": "passed",
+        "version": "0.7.9"
+      }
+    ],
+    "clickhouse": [
+      {
+        "fixture": "clickhouse-app",
+        "status": "passed",
+        "version": "0.13.3"
+      }
+    ],
+    "diesel": [
+      {
+        "fixture": "pg-app",
+        "status": "passed",
+        "version": "2.4.1"
+      }
+    ],
+    "isahc": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "1.8.3"
+      }
+    ],
+    "lapin": [
+      {
+        "fixture": "broker-app",
+        "status": "passed",
+        "version": "2.5.5"
+      }
+    ],
+    "mongodb": [
+      {
+        "fixture": "mongo-app",
+        "status": "passed",
+        "version": "3.11.0"
+      }
+    ],
+    "mysql": [
+      {
+        "fixture": "mysql-app",
+        "status": "passed",
+        "version": "27.0.0"
+      }
+    ],
+    "mysql_async": [
+      {
+        "fixture": "mysql-app",
+        "status": "passed",
+        "version": "0.36.2"
+      }
+    ],
+    "poem": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "3.1.12"
+      }
+    ],
+    "rdkafka": [
+      {
+        "fixture": "broker-app",
+        "status": "passed",
+        "version": "0.38.0"
+      }
+    ],
+    "redis": [
+      {
+        "fixture": "redis-app",
+        "status": "passed",
+        "version": "0.29.5"
+      }
+    ],
+    "reqwest": [
+      {
+        "fixture": "tokio-modern",
+        "status": "passed",
+        "version": "0.13.5"
+      },
+      {
+        "fixture": "tokio-legacy",
+        "status": "passed",
+        "version": "0.12.28"
+      }
+    ],
+    "rocket": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "0.5.4"
+      }
+    ],
+    "rumqttc": [
+      {
+        "fixture": "mqtt-app",
+        "status": "passed",
+        "version": "0.25.1"
+      }
+    ],
+    "rusqlite": [
+      {
+        "fixture": "sqlite-app",
+        "status": "passed",
+        "version": "0.32.1"
+      }
+    ],
+    "salvo": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "0.89.3"
+      }
+    ],
+    "scylla": [
+      {
+        "fixture": "scylla-app",
+        "status": "passed",
+        "version": "1.10.0"
+      }
+    ],
+    "sea-orm": [
+      {
+        "fixture": "pg-app",
+        "status": "passed",
+        "version": "1.1.20"
+      }
+    ],
+    "smol": [
+      {
+        "fixture": "smol-app",
+        "status": "passed",
+        "version": "2.0.2"
+      }
+    ],
+    "sqlx": [
+      {
+        "fixture": "sqlite-app",
+        "status": "passed",
+        "version": "0.8.6"
+      },
+      {
+        "fixture": "pg-app",
+        "status": "passed",
+        "version": "0.8.6"
+      }
+    ],
+    "std": [
+      {
+        "fixture": "std-blocking",
+        "status": "passed",
+        "version": "1.100.1"
+      }
+    ],
+    "surf": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "2.3.2"
+      }
+    ],
+    "tiberius": [
+      {
+        "fixture": "tds-app",
+        "status": "passed",
+        "version": "0.12.3"
+      }
+    ],
+    "tide": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "0.16.0"
+      }
+    ],
+    "tokio": [
+      {
+        "fixture": "tokio-modern",
+        "status": "passed",
+        "version": "1.54.2"
+      },
+      {
+        "fixture": "tokio-legacy",
+        "status": "passed",
+        "version": "1.43.1"
+      }
+    ],
+    "tokio-tungstenite": [
+      {
+        "fixture": "ws-app",
+        "status": "passed",
+        "version": "0.28.0"
+      }
+    ],
+    "tonic": [
+      {
+        "fixture": "tonic-app",
+        "status": "passed",
+        "version": "0.14.11"
+      }
+    ],
+    "tonic-health": [
+      {
+        "fixture": "tonic-app",
+        "status": "passed",
+        "version": "0.14.11"
+      }
+    ],
+    "ureq": [
+      {
+        "fixture": "ureq-app",
+        "status": "passed",
+        "version": "3.6.0"
+      }
+    ],
+    "warp": [
+      {
+        "fixture": "web-app",
+        "status": "passed",
+        "version": "0.4.4"
+      }
+    ]
+  },
+  "profiles": {
+    "platforms": {
+      "agents": {
+        "amd64": {
+          "libagent_auto.so": "f04fefba9827d0c9dcbfc01e4a68a5b6057ddc38d890289dbc501300c9f6e58e",
+          "libcql_copy.so": "25b9f287c1a61bb98053548388e40cc054821d2d88728e15c015d272913f1dc0",
+          "librust_agent_preload.so": "66386b49f15ca2f75eef5fd3dafdc96b20cd5ab85d71220599d44e0c95eda91c",
+          "libtls_preload.so": "254ffb609795f53df9a1d761067dfe5485b7f2355297449c7d7b69157e3d2016",
+          "libtokio_corr.so": "4324840e3fb89cda0125398d5fd6bab9b02ecc06e0faf4a47ab392a3adacf685",
+          "musl/librust_agent_preload.so": "398423ad525869dea7ae305ad2db0f29ba81e3f8aa5615ca54b897ed7d38f9da",
+          "musl/libtls_preload.so": "314bbb0ff03b8b2251135b5deb4274bf10be6b0a7c9741a136b500053ecdbb00",
+          "musl/libtokio_corr.so": "8ed6312c4effab0a63d97593a78eee4cf900d8814e66a487cdc76b6b47f0b0cd",
+          "rust-agent-run": "210d04aeb1a7f39a6a12fea32c2dccc8c1d8b911c27c6d71a7ff04c72fd1730a",
+          "sensor-probe": "9ad9f451018a05867b76c8e93dfdab398d2f8dd5da4924d18c2ea045ca4eddf9",
+          "static-sensor.bin": "8075147a81bf0f34251d709be21737a2e6a350c40a6064a8e6731a489de92bc6",
+          "tower-events": "8c6e6e15f839dd7e44b3491c0df92f87a46a40804be911c0e21f798ba53957da"
+        },
+        "arm64": {
+          "libagent_auto.so": "bdee7ab3c79ba25ab2ae95bff4dcce2347ded0e75b647afa3f131cf54ae6ffde",
+          "libcql_copy.so": "736ef37899333fcbbb3fbcbb797fe92717a8ef3df8dccb33f5c4950c13e969bf",
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+          "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+          "musl/librust_agent_preload.so": "f1332f888c6ad60d3cea7447111cfe063f311595a3f3de903d55626b06d77271",
+          "musl/libtls_preload.so": "4150ac2f7743ae24ce73274f1830b82036ccd0a5dbe03c6431397b1a93f9ac9a",
+          "musl/libtokio_corr.so": "de27c087745d9cb9b4343556c48d39ea54bda838f987feb83773607995c51ec9",
+          "rust-agent-run": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b",
+          "static-sensor.bin": "562073fde9f462e06419c03e256ab9ee330af1e10fb11551402a80534fd9ccec",
+          "tower-events": "2a391c9651fdbef7acf60c0112c4e36859337a711b535cda5661f2092197c272"
+        }
+      },
+      "engine": "aarch64",
+      "fingerprint": "7af70fb9faf74b3b2f0491b40212b44cab8dedb0ba921e5a91bdd86d5663d889",
+      "rows": [
+        {
+          "arch": "amd64",
+          "binary_sha256": "aa24c2e8ec6e6a85e6cdc2c75bf2744af1d3cd465dbda5f521d99a04bde5d54c",
+          "case": "std-blocking",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 4,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "f35702c527798fb8b972778664c57b6e18003d0899397c2d8ac627b6c4624361",
+          "case": "std-blocking",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25) (Alpine Linux Rust 1.100.1-r0)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "musl-dynamic",
+          "spans": 4,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-alpine-linux-musl",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "7a2c17af161da083f81145526b6c5f13d29eab6ed0901e2069dbd1c705ddd8f1",
+          "case": "std-blocking",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25) (Alpine Linux Rust 1.100.1-r0)",
+          "exit": 127,
+          "lock_wait_ms": [],
+          "mode": "musl-static",
+          "spans": 0,
+          "status": "launch failed (EINVAL)",
+          "strategies": [],
+          "target": "x86_64-alpine-linux-musl",
+          "tokio_corr": null
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "fc0df7e2fefdb97c8cb7808c119c24818781941c8c4eff2da4ce0fb498bf9ba6",
+          "case": "std-blocking",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 4,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "94c719d236b6ea8623cd444b40a8f4f8e0e44ca3c3a450afe1fa84de37e61d7b",
+          "case": "std-blocking",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25) (Alpine Linux Rust 1.100.1-r0)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "musl-dynamic",
+          "spans": 4,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-alpine-linux-musl",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "ca92f0baa8ee2f0488cb7244dd9cddd7e3046317ff24a122097856fd3c14f879",
+          "case": "std-blocking",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25) (Alpine Linux Rust 1.100.1-r0)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "musl-static",
+          "spans": 4,
+          "status": "linked",
+          "strategies": [
+            "static_memfd"
+          ],
+          "target": "aarch64-alpine-linux-musl",
+          "tokio_corr": "enabled"
+        }
+      ],
+      "utc": "2026-12-18T06:28:15+00:00"
+    },
+    "workers-amd64": {
+      "agents": {
+        "amd64": {
+          "libagent_auto.so": "f04fefba9827d0c9dcbfc01e4a68a5b6057ddc38d890289dbc501300c9f6e58e",
+          "libcql_copy.so": "25b9f287c1a61bb98053548388e40cc054821d2d88728e15c015d272913f1dc0",
+          "librust_agent_preload.so": "66386b49f15ca2f75eef5fd3dafdc96b20cd5ab85d71220599d44e0c95eda91c",
+          "libtls_preload.so": "b760aa18e529f879a52c342a41c555250b5ce5185cab5b92dcd76e2ef8bcb371",
+          "libtokio_corr.so": "1e0f0dce9eb2a9d0a382fbdacc0e148a08070f14d2d9ae4f64293ed29818c25d",
+          "musl/librust_agent_preload.so": "398423ad525869dea7ae305ad2db0f29ba81e3f8aa5615ca54b897ed7d38f9da",
+          "musl/libtls_preload.so": "6af3fbb99ad61fab370870610d79b3de2a23f68da4d466dfa719a63c3cf861b0",
+          "musl/libtokio_corr.so": "46f4475a385629c553385b66a12e7fad40f222b206ae9911265d81bb00c6f7c2",
+          "rust-agent-run": "c0aaa171a196a1ca8195e3dd549108d49863e53b9b38c80489cfe2cb2745a55c",
+          "sensor-probe": "9ad9f451018a05867b76c8e93dfdab398d2f8dd5da4924d18c2ea045ca4eddf9",
+          "static-sensor.bin": "8075147a81bf0f34251d709be21737a2e6a350c40a6064a8e6731a489de92bc6",
+          "tower-events": "8c6e6e15f839dd7e44b3491c0df92f87a46a40804be911c0e21f798ba53957da"
+        }
+      },
+      "engine": "aarch64",
+      "fingerprint": "e31f2e8653370f2f04808fd4865de9ee5abd6003dea8ed1c8137566432eee292",
+      "rows": [
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "inline",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "rayon",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "crossbeam-channel",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "parking_lot",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [
+            100.147459
+          ],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "heed",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 2,
+          "status": "missing",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "rayon-on",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "enabled"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "crossbeam-channel-on",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "enabled"
+        },
+        {
+          "arch": "amd64",
+          "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+          "case": "parking_lot-on",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [
+            100.024542
+          ],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "x86_64-unknown-linux-gnu",
+          "tokio_corr": "enabled"
+        }
+      ],
+      "utc": "2026-12-18T06:44:57+00:00",
+      "versions": {
+        "crossbeam-channel": "0.5.17",
+        "heed": "0.22.1",
+        "lmdb-master-sys": "0.2.6",
+        "parking_lot": "0.12.5",
+        "rayon": "1.12.0"
+      }
+    },
+    "workers-arm64": {
+      "agents": {
+        "arm64": {
+          "libagent_auto.so": "bdee7ab3c79ba25ab2ae95bff4dcce2347ded0e75b647afa3f131cf54ae6ffde",
+          "libcql_copy.so": "736ef37899333fcbbb3fbcbb797fe92717a8ef3df8dccb33f5c4950c13e969bf",
+          "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+          "libtls_preload.so": "333f883846cec92584ec71feed8f7a4310f829132f46ff04e4fb088f7e123b13",
+          "libtokio_corr.so": "6826df977641c36e8863561f53931a1bbbb89182008d23abfe56396d8adbbcd8",
+          "musl/librust_agent_preload.so": "f1332f888c6ad60d3cea7447111cfe063f311595a3f3de903d55626b06d77271",
+          "musl/libtls_preload.so": "ca397645c8e19fd5d0343c876ff2e9f00a5cd60068824aaaa76a11ea475ef45b",
+          "musl/libtokio_corr.so": "a1877bef6b196b04324b1b5aebdd6a7a66467bf32e699eaae3d41c20582d6889",
+          "rust-agent-run": "8bf2273382e9f457a09681e19a3180a0229dcebc06eb01438d951f2cf86f4952",
+          "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b",
+          "static-sensor.bin": "562073fde9f462e06419c03e256ab9ee330af1e10fb11551402a80534fd9ccec",
+          "tower-events": "2a391c9651fdbef7acf60c0112c4e36859337a711b535cda5661f2092197c272"
+        }
+      },
+      "engine": "aarch64",
+      "fingerprint": "e31f2e8653370f2f04808fd4865de9ee5abd6003dea8ed1c8137566432eee292",
+      "rows": [
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "inline",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "rayon",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "crossbeam-channel",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "parking_lot",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [
+            100.406458
+          ],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "heed",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 2,
+          "status": "missing",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "skipped"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "rayon-on",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "enabled"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "crossbeam-channel-on",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "enabled"
+        },
+        {
+          "arch": "arm64",
+          "binary_sha256": "92e49bd006d8b193112062428a7be7826440adce5d20f3929f4b0902df1885d8",
+          "case": "parking_lot-on",
+          "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "exit": 0,
+          "lock_wait_ms": [
+            100.669459
+          ],
+          "mode": "gnu-dynamic",
+          "spans": 3,
+          "status": "linked",
+          "strategies": [
+            "ld_preload",
+            "ld_preload_tls"
+          ],
+          "target": "aarch64-unknown-linux-gnu",
+          "tokio_corr": "enabled"
+        }
+      ],
+      "utc": "2026-12-18T06:45:00+00:00",
+      "versions": {
+        "crossbeam-channel": "0.5.17",
+        "heed": "0.22.1",
+        "lmdb-master-sys": "0.2.6",
+        "parking_lot": "0.12.5",
+        "rayon": "1.12.0"
+      }
+    }
+  },
+  "related_experiments": {
+    "hyper": {
+      "context-lab": "1.13.1",
+      "http-events": "1.13.1",
+      "rust-runtime-probe": "1.13.1"
+    },
+    "native-tls": {
+      "tls": "0.2.18"
+    },
+    "openssl": {
+      "tls": "0.10.82"
+    },
+    "quinn": {
+      "pair": "0.11.12"
+    },
+    "rustls": {
+      "crypto-backends": "0.23.49",
+      "http-events": "0.23.49",
+      "pair": "0.23.49",
+      "rust-runtime-probe": "0.23.49",
+      "tls": "0.23.49"
+    },
+    "tokio-postgres": {
+      "real-db-e2e": "0.7.19"
+    },
+    "tower": {
+      "context-lab": "0.5.3",
+      "http-events": "0.5.3",
+      "rust-runtime-probe": "0.5.3"
+    },
+    "tower-http": {
+      "http-events": "0.6.11",
+      "rust-runtime-probe": "0.6.11"
+    },
+    "tracing": {
+      "events": "0.1.44",
+      "http-events": "0.1.44",
+      "rust-runtime-probe": "0.1.44"
+    },
+    "tracing-subscriber": {
+      "http-events": "0.3.23",
+      "rust-runtime-probe": "0.3.23"
+    }
+  },
+  "schema": 1,
+  "sensors": {
+    "amqp": {
+      "rust_tests": 1,
+      "scenario": "nats_amqp",
+      "source": "sensors/messaging/amqp/mod.rs"
+    },
+    "broker-codec": {
+      "c_tests": [],
+      "rust_tests": 2,
+      "source": "sensors/capture/tls-preload/codec/src"
+    },
+    "correlation": {
+      "c_tests": [],
+      "rust_tests": 1,
+      "source": "core/correlation"
+    },
+    "cql": {
+      "rust_tests": 1,
+      "scenario": "shared_cql",
+      "source": "sensors/databases/cql/mod.rs"
+    },
+    "dns": {
+      "rust_tests": 1,
+      "scenario": "dns_ws_semantic",
+      "source": "sensors/network/dns/mod.rs"
+    },
+    "grpc": {
+      "c_tests": [],
+      "rust_tests": 0,
+      "source": "sensors/http/grpc"
+    },
+    "http1": {
+      "rust_tests": 8,
+      "scenario": "http1",
+      "source": "sensors/http/http1/mod.rs"
+    },
+    "http2": {
+      "rust_tests": 4,
+      "scenario": "http2_grpc",
+      "source": "sensors/http/http2/mod.rs"
+    },
+    "http3": {
+      "rust_tests": 28,
+      "scenario": "http3",
+      "source": "sensors/http/http3/mod.rs"
+    },
+    "kafka": {
+      "rust_tests": 7,
+      "scenario": "kafka",
+      "source": "sensors/messaging/kafka/mod.rs"
+    },
+    "kafka_codec": {
+      "rust_tests": 2,
+      "scenario": "kafka",
+      "source": "sensors/messaging/kafka/codec.rs"
+    },
+    "memcached": {
+      "rust_tests": 1,
+      "scenario": "databases_and_caches",
+      "source": "sensors/cache/memcached/mod.rs"
+    },
+    "mongodb": {
+      "rust_tests": 1,
+      "scenario": "databases_and_caches",
+      "source": "sensors/databases/mongodb/mod.rs"
+    },
+    "mqtt": {
+      "rust_tests": 2,
+      "scenario": "mqtt_tds",
+      "source": "sensors/messaging/mqtt/mod.rs"
+    },
+    "mysql": {
+      "rust_tests": 1,
+      "scenario": "databases_and_caches",
+      "source": "sensors/databases/mysql/mod.rs"
+    },
+    "nats": {
+      "rust_tests": 2,
+      "scenario": "nats_amqp",
+      "source": "sensors/messaging/nats/mod.rs"
+    },
+    "postgres": {
+      "rust_tests": 7,
+      "scenario": "libpq_startup",
+      "source": "sensors/databases/postgres/mod.rs"
+    },
+    "preload": {
+      "c_tests": [],
+      "rust_tests": 27,
+      "source": "sensors/capture/preload/src"
+    },
+    "probe": {
+      "c_tests": [],
+      "rust_tests": 33,
+      "source": "tools/sensor-probe/src"
+    },
+    "redis": {
+      "rust_tests": 2,
+      "scenario": "databases_and_caches",
+      "source": "sensors/cache/redis/mod.rs"
+    },
+    "responses": {
+      "rust_tests": 10,
+      "scenario": "responses",
+      "source": "sensors/http/responses/mod.rs"
+    },
+    "runtime": {
+      "rust_tests": 1,
+      "scenario": "runtime_anomalies",
+      "source": "sensors/runtime/runtime/mod.rs"
+    },
+    "rustls-quic": {
+      "c_tests": [],
+      "rust_tests": 1,
+      "source": "sensors/http/rustls-quic"
+    },
+    "semantic": {
+      "rust_tests": 8,
+      "scenario": "dns_ws_semantic",
+      "source": "sensors/shared/semantic/mod.rs"
+    },
+    "sqlite": {
+      "rust_tests": 1,
+      "scenario": "databases_and_caches",
+      "source": "sensors/databases/sqlite/mod.rs"
+    },
+    "static-sensor": {
+      "c_tests": [
+        "sensors/capture/static-sensor/src/test_gcm_update.c",
+        "sensors/capture/static-sensor/src/test_native.c",
+        "sensors/capture/static-sensor/src/test_tls_record.c"
+      ],
+      "rust_tests": 0,
+      "source": "sensors/capture/static-sensor/src"
+    },
+    "tds": {
+      "rust_tests": 3,
+      "scenario": "mqtt_tds",
+      "source": "sensors/databases/tds/mod.rs"
+    },
+    "tls-preload": {
+      "c_tests": [
+        "sensors/capture/tls-preload/src/test_block_bounds.c",
+        "sensors/capture/tls-preload/src/test_broker.c",
+        "sensors/capture/tls-preload/src/test_native.c",
+        "sensors/capture/tls-preload/src/test_rings.c"
+      ],
+      "rust_tests": 0,
+      "source": "sensors/capture/tls-preload/src"
+    },
+    "tokio-corr": {
+      "c_tests": [
+        "sensors/capture/tokio-corr/src/test.c",
+        "sensors/capture/tokio-corr/src/test_cql_copy.c"
+      ],
+      "rust_tests": 0,
+      "source": "sensors/capture/tokio-corr/src"
+    },
+    "tokio_events": {
+      "rust_tests": 3,
+      "scenario": "http2_grpc",
+      "source": "sensors/runtime/tokio_events/mod.rs"
+    },
+    "tower-events": {
+      "c_tests": [],
+      "rust_tests": 3,
+      "source": "sensors/http/tower-events/src"
+    },
+    "websocket": {
+      "rust_tests": 2,
+      "scenario": "dns_ws_semantic",
+      "source": "sensors/http/websocket/mod.rs"
+    }
+  },
+  "utc": "2026-12-18T06:16:06+00:00"
+}

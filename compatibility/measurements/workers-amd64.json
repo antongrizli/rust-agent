@@ -1,0 +1,170 @@
+{
+  "agents": {
+    "amd64": {
+      "libagent_auto.so": "f04fefba9827d0c9dcbfc01e4a68a5b6057ddc38d890289dbc501300c9f6e58e",
+      "libcql_copy.so": "25b9f287c1a61bb98053548388e40cc054821d2d88728e15c015d272913f1dc0",
+      "librust_agent_preload.so": "66386b49f15ca2f75eef5fd3dafdc96b20cd5ab85d71220599d44e0c95eda91c",
+      "libtls_preload.so": "b760aa18e529f879a52c342a41c555250b5ce5185cab5b92dcd76e2ef8bcb371",
+      "libtokio_corr.so": "1e0f0dce9eb2a9d0a382fbdacc0e148a08070f14d2d9ae4f64293ed29818c25d",
+      "musl/librust_agent_preload.so": "398423ad525869dea7ae305ad2db0f29ba81e3f8aa5615ca54b897ed7d38f9da",
+      "musl/libtls_preload.so": "6af3fbb99ad61fab370870610d79b3de2a23f68da4d466dfa719a63c3cf861b0",
+      "musl/libtokio_corr.so": "46f4475a385629c553385b66a12e7fad40f222b206ae9911265d81bb00c6f7c2",
+      "rust-agent-run": "c0aaa171a196a1ca8195e3dd549108d49863e53b9b38c80489cfe2cb2745a55c",
+      "sensor-probe": "9ad9f451018a05867b76c8e93dfdab398d2f8dd5da4924d18c2ea045ca4eddf9",
+      "static-sensor.bin": "8075147a81bf0f34251d709be21737a2e6a350c40a6064a8e6731a489de92bc6",
+      "tower-events": "8c6e6e15f839dd7e44b3491c0df92f87a46a40804be911c0e21f798ba53957da"
+    }
+  },
+  "engine": "aarch64",
+  "fingerprint": "e31f2e8653370f2f04808fd4865de9ee5abd6003dea8ed1c8137566432eee292",
+  "rows": [
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "inline",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "skipped"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "rayon",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "skipped"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "crossbeam-channel",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "skipped"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "parking_lot",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [
+        100.147459
+      ],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "skipped"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "heed",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [],
+      "mode": "gnu-dynamic",
+      "spans": 2,
+      "status": "missing",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "skipped"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "rayon-on",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "enabled"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "crossbeam-channel-on",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "enabled"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "b0e5e03a6fa745ac34478d08e93a5714a691d64e14f524897c86790a241d3481",
+      "case": "parking_lot-on",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "exit": 0,
+      "lock_wait_ms": [
+        100.024542
+      ],
+      "mode": "gnu-dynamic",
+      "spans": 3,
+      "status": "linked",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "x86_64-unknown-linux-gnu",
+      "tokio_corr": "enabled"
+    }
+  ],
+  "utc": "2026-12-18T06:44:57+00:00",
+  "versions": {
+    "crossbeam-channel": "0.5.17",
+    "heed": "0.22.1",
+    "lmdb-master-sys": "0.2.6",
+    "parking_lot": "0.12.5",
+    "rayon": "1.12.0"
+  }
+}

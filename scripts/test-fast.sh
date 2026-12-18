@@ -51,6 +51,8 @@ cargo build --release --locked -p rust-agent-preload --offline --quiet
 python3 scripts/e2e/check_preload_otlp.py $CARGO_TARGET_DIR/release/librust_agent_preload.so
 cargo test --manifest-path /src/core/span-export/Cargo.toml --offline --lib --quiet
 
+rustc --edition 2024 --test experiments/runtime-matrix/std-blocking/src/main.rs -o /tmp/test_std_batch
+/tmp/test_std_batch
 echo "==> [4/5] Rust unit & 18-sensor hierarchy tests: core/agent-runner"
 cargo test --manifest-path /src/sensors/capture/tls-preload/codec/Cargo.toml --locked --offline --release --quiet
 cargo test --manifest-path /src/tools/sensor-probe/Cargo.toml --locked --offline --release --quiet
@@ -69,4 +71,6 @@ python3 -m unittest discover -s experiments/runtime-matrix/redis-app -p test_che
 for app in mysql-app mongo-app scylla-app clickhouse-app broker-app web-app; do
     python3 -m unittest discover -s "experiments/runtime-matrix/$app" -p "test_*.py"
 done
+python3 -m unittest discover -s compatibility
+python3 compatibility/generate.py --check
 echo "FAST_REGRESSION_SUITE_OK"

@@ -106,6 +106,21 @@ For example, set `RUST_AGENT_REDIS=true` to restore Redis spans.
 Enable `native_otel` for supported application SDK spans. For stripped binaries,
 see [native OpenTelemetry support](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/README.md#native-otel-after-stripping).
 
+## Worker correlation and lock waits
+
+For a blocking HTTP/1 server, enable plain HTTP and server capture and keep
+`tokio_corr` in `auto`. The agent can follow a private futex wake to a single
+parked worker. In the [worker checks](https://github.com/antongrizli/rust-agent/blob/main/compatibility/MATRIX.md#worker-and-storage-checks),
+the Redis GET on Rayon or Crossbeam shares the server trace ID and names the
+HTTP SERVER span as its parent. A busy worker, work stealing or several
+waiters on the same address can prevent correlation.
+
+Enable `lock_contention` to capture long mutex waits even without Tokio.
+The sensor takes the active context at the start of the wait. In Jaeger,
+look for an INTERNAL `lock.contention` child and its `os.mutex.wait_ms`
+attribute. Set `RUST_AGENT_LOCK_WAIT_MS` to tune the minimum duration.
+A wait without an active context can appear in its own trace.
+
 ## Full configuration
 
 ```json

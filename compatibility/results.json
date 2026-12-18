@@ -1,0 +1,495 @@
+{
+  "results": [
+    {
+      "binary_sha256": "a9a8d81442f36fcf19e800e0f5cea02e2242227c81ad6f70bab0d53e081a45f8",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "tokio-modern",
+      "inputs_sha256": "362c2f8667bde70f1ea2a5230a07a1f5e324fbaf9e5b77e015ac4743482e6ac4",
+      "lock_sha256": "94eb62aaf5793ad185c6fbd7023aa2e689931d4a2510099e1345c872a9c2f349",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 5,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 5
+      }
+    },
+    {
+      "binary_sha256": "a26bc717b9bf2d2b29d9eea634598b2fb852cdfdd043edc15cf6d2bcb9df188d",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "tokio-legacy",
+      "inputs_sha256": "9460b42f4792ff9df71f7cc62a408471a5ecd097784fbd1a0e59423f7826cc86",
+      "lock_sha256": "7b975b90a3c215a14b6cf9d1e13b62604f1d4167d49f05e47cfabf2d5e350de7",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 3,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 3
+      }
+    },
+    {
+      "binary_sha256": "c78b5e155645a97996232cba1d66f23a965ca645cc798a37fa40acacda076428",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "actix-app",
+      "inputs_sha256": "81af5888284b4cc8667951a1c12a58eab953b636098e829e4e88d02a73f2f001",
+      "lock_sha256": "2044a43f0cb501a9a9919ab23f925fbf90ed1e11d7a6fed24dd9b7926ba9a27c",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 4,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 4
+      }
+    },
+    {
+      "binary_sha256": "e407f3658a29f7d99466ce1485b5b8f2917b0e4b0e3c3405db84ce9b226622ec",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "smol-app",
+      "inputs_sha256": "d4a967655def35e93bc12817bc54b1b2096487bbabc73d2f9516f4bc3550bd8a",
+      "lock_sha256": "fd3ef54b5325c70ce7aa1f12f5164c47a55c34ff04cfd9d0833cabf6f505c4d0",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 3,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 3
+      }
+    },
+    {
+      "binary_sha256": "4c33a3f2a97862ec7d49e03f48d61bc16be9c605c3bf1526ebc6ca059b4ef1fe",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "std-blocking",
+      "inputs_sha256": "164775feea5d088a3aa1311c0248052edcea070fee55e94366b3a5fb7b28a0d9",
+      "lock_sha256": "6c8487a230abe0ade24eb8894f00a9cae0d49b3239667913ad7560f52adb3c80",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 4,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 4
+      }
+    },
+    {
+      "binary_sha256": "eac939af28a030817f6ac0179828b4bfa4417d33886e128a147d56cf4554e401",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "ureq-app",
+      "inputs_sha256": "bfcdf17f1fa2ef89ffd126a625482b64a805ebad619f3459d8e97a7ad22c2535",
+      "lock_sha256": "37a962204d8811f642cceb795a66b03e3544006c394bda6c161cbbc246078a1c",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 4,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 4
+      }
+    },
+    {
+      "binary_sha256": "bab1993e73556574b3091302ff3730ad7d6497ffadb9b4e62f1cadf7788a5032",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "ws-app",
+      "inputs_sha256": "41c51032aa67320758ed00e9a75c36423a78fba844553c7b30ee485df4fd80fd",
+      "lock_sha256": "a6b59a8127b717b2ef42e468139dfa8ea4fd59b5c976000d4947c1566d7302a6",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 6,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 6
+      }
+    },
+    {
+      "binary_sha256": "3a745819ba7bcb1364a3c0b91390cc86bc3e4be484e382d00c569aaa08d5130b",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "tonic-app",
+      "inputs_sha256": "b5d0158483a7c4861a58aa7c4f3d3772f85cdeaf0f00e5f8762ff75cfd8f952b",
+      "lock_sha256": "29a1f869a45af8372df9ad8e04028bfa1ed0d04ec8278730714ac22792a8619b",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 2,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 2
+      }
+    },
+    {
+      "binary_sha256": "db7e6c5a38f7919ab58aae95ad5912425cef4112dc0e01c5126723b456002b5f",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "sqlite-app",
+      "inputs_sha256": "7756c4b31419ad573e701bbae3172a782aafda0bd3c64267e57dfeeba2e8e085",
+      "lock_sha256": "c02cf5687800f4d1b9a9a66810485b3df4deef91966717360becd80f861d32d8",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 5,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 5
+      }
+    },
+    {
+      "binary_sha256": "4ed20b8dd22571262390465a9a79bf9b9683e2a711e0678475ff8f65b75113bf",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "pg-app",
+      "inputs_sha256": "b4fad803f61f3c1c7683729f0d99873ddaec44e8fb1ce77655903a04dcd9fa1e",
+      "lock_sha256": "c0fadc3e2c445d88803a533c3a19e94dbd619dbfa26c71a0099eeadfed775f6b",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 4,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 60,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "diesel": 18,
+        "diesel-eager": 18,
+        "sea-orm": 12,
+        "sqlx": 12
+      }
+    },
+    {
+      "binary_sha256": "3257403907bf816215072ef36e338313b3e386c5ec327b4832b662877d8f4123",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "mysql-app",
+      "inputs_sha256": "6cb75c5be031e5dcb323f9445176534abbd44a9be2c1553eca0543579dd2568e",
+      "lock_sha256": "b30c083ed303bb361baa8aabaa8c6aaca9e5709907f094b4eacd118e0bb307c0",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 2,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 28,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "mysql": 14,
+        "mysql_async": 14
+      }
+    },
+    {
+      "binary_sha256": "910814aa9791ef1925b4e9f265ffaf9f41d91052f113c9da5c672432aa10b3dc",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "mongo-app",
+      "inputs_sha256": "5db46e4b9edb3913f75099b1644bffa71ddc754f190a8b9f1b2e529d25875593",
+      "lock_sha256": "1ea7bff4e606e6ff445e4f9201c7cac40af7b7651544e9e28ee64c0f84110441",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 10,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 10
+      }
+    },
+    {
+      "binary_sha256": "32765fd99561514d62173530b9916a70589a771f9ef2147612cc12aae7814bc8",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "redis-app",
+      "inputs_sha256": "0101a8f15eeffb5571b2540641a537e42de71cbce920ac836e808cec94985088",
+      "lock_sha256": "d5f93b8fc75a0b656e3737e8db3854a749a33794087aa12d7fc9026ea306bc7d",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 9,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 9
+      }
+    },
+    {
+      "binary_sha256": "6012add729a582909667e6cbb083513b295a672ab4e910c0b3f5cbaaccf635c7",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "scylla-app",
+      "inputs_sha256": "b112425e1d65b5ee6308a9d81098dd0ac05c15c503fd7f30dadd19d1bf20d934",
+      "lock_sha256": "668500eaf07b18b1d3447eba03188bccca73801180963eb9a75c0dd9ac0a4d09",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 20,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 20
+      }
+    },
+    {
+      "binary_sha256": "5f027e1df17ec155efd9da57e23d7d2ed04188e090d48cec628340b74d9e765b",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "clickhouse-app",
+      "inputs_sha256": "a5d29c05eb27fa8b3dd3baba141bb49e06c18244599216362d5ddefbb89a4522",
+      "lock_sha256": "34ca61869493d27782933e5497bdeac6e7b77896f6464d60096fb7a659c539d6",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 4,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 4
+      }
+    },
+    {
+      "binary_sha256": "f381acc1c5f7fa30b371007ea2557eec25028a169a2cf54c1f8cf310ece58282",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "broker-app",
+      "inputs_sha256": "416fb043a5559cb7244419401c8ff6e59c7a55ea29e6b28f72ebdcbe73ffef3d",
+      "lock_sha256": "cd95f02c0823291d43604399a928a2725fea32b567ab6edf634f594b0e1543fe",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 3,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 15,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "kafka": 5,
+        "nats": 5,
+        "rabbitmq": 5
+      }
+    },
+    {
+      "binary_sha256": "eff1618b1e39558d01f0070a71a8047f06eaf6e09c212cca3c52da0b59752178",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "mqtt-app",
+      "inputs_sha256": "9a4ff3f72fdea0704d970d5b78621f248c1233a562aa38949d2e434e9562d5b0",
+      "lock_sha256": "b4ca5ed344750643a5d6530466003bbf3ef56386a6008f8e6bf5f23984da195e",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 14,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 14
+      }
+    },
+    {
+      "binary_sha256": "558487f20ed5b1741e0aa956fe4cb728b2315b50d38fef8a4d23f98345bd5de2",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "tds-app",
+      "inputs_sha256": "b92df7da8ad8ef132e0909db009f42266829e4bdce637c5481a4ceb359021516",
+      "lock_sha256": "6b80efc1db0d1a128382fecef4096a222503432d24cce5e9d37599d3a3e3851c",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 1,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 5,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "default": 5
+      }
+    },
+    {
+      "binary_sha256": "63562816b229ee4e50766c04a79f5050ff72bd85252fde583e798a1858c6af78",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "fixture": "web-app",
+      "inputs_sha256": "fabcb4ce2f35e23fcece0074df913414ceea85e7aea9e8f05f072c94f42779d8",
+      "lock_sha256": "5ebca530c0d4a7ad131534459d814a9bab7a59bdb23268a254197db333373724",
+      "runner_sha256": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "runs": 10,
+      "sensor_sha256": {
+        "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
+        "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
+        "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+        "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b"
+      },
+      "spans": 40,
+      "status": "passed",
+      "strategies": [
+        "ld_preload",
+        "ld_preload_tls"
+      ],
+      "target": "aarch64-unknown-linux-gnu",
+      "variants": {
+        "poem-isahc": 4,
+        "poem-surf": 4,
+        "rocket-isahc": 4,
+        "rocket-surf": 4,
+        "salvo-isahc": 4,
+        "salvo-surf": 4,
+        "tide-isahc": 4,
+        "tide-surf": 4,
+        "warp-isahc": 4,
+        "warp-surf": 4
+      }
+    }
+  ],
+  "utc": "2026-12-18T06:16:06+00:00"
+}

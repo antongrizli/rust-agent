@@ -1,5 +1,7 @@
 # Test application matrix (runtimes and library versions)
 
+The [generated compatibility matrix](../../compatibility/MATRIX.md) lists resolved versions, test scopes and recorded results for the core and extended suites.
+
 Nine independent zero-code applications (without dependency on `rust-agent`), built in `--release` + `strip` and verified through real `rust-agent-run` with SHA-256 integrity checks of binary files and absence of secret leakage in spans.
 
 ## Test matrix composition
@@ -7,7 +9,7 @@ Nine independent zero-code applications (without dependency on `rust-agent`), bu
 | Application | Rust runtime | Web framework / client | Protocols in test |
 |---|---|---|---|
 | [tokio-modern](tokio-modern/Cargo.toml) | Tokio `1.54.2` (`multi_thread`) | Axum `0.8.9`, Reqwest `0.13.5` (`rustls`) | HTTP/1.1 (`SERVER` + `CLIENT`), Redis (`GET`), NATS (`HPUB` → `HMSG`) |
-| [tokio-legacy](tokio-legacy/Cargo.toml) | Tokio `1.43.0` (`current_thread`) | Axum `0.7`, Reqwest `0.12` (`rustls-tls`) | HTTP/1.1 (`SERVER` + `CLIENT`), PostgreSQL v3 (`SELECT`, sanitization) |
+| [tokio-legacy](tokio-legacy/Cargo.toml) | Tokio `1.43.1` (`current_thread`) | Axum `0.7`, Reqwest `0.12` (`rustls-tls`) | HTTP/1.1 (`SERVER` + `CLIENT`), PostgreSQL v3 (`SELECT`, sanitization) |
 | [actix-app](actix-app/Cargo.toml) | `actix-rt` `2.16` (`LocalSet`, `!Send`) | Actix-web `4.23` | HTTP/1.1 (`SERVER` + `CLIENT`), RabbitMQ AMQP 0-9-1 (`Basic.Publish` → `Basic.Deliver`) |
 | [smol-app](smol-app/Cargo.toml) | `smol` `2.0` (`async-io`/`async-executor`, without Tokio) | `smol::net` | HTTP/1.1 (`SERVER` + `CLIENT`), MySQL v10 (`COM_QUERY`, sanitization) |
 | [std-blocking](std-blocking/Cargo.toml) | `std::thread` / `std::net` (without async runtime) | `std::net` | HTTP/1.1 (`SERVER` + `CLIENT`), Kafka (`Produce` → `Fetch`) |

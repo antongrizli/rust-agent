@@ -1,0 +1,168 @@
+# Only primary dependencies exercised by the scenario belong in libraries.
+# Versions come from the fixture's own resolved dependency edges.
+[fixtures.tokio-modern]
+loopback = true
+libraries = ["tokio", "axum", "reqwest"]
+sensors = ["http1", "tokio-corr", "redis", "nats"]
+scope = "Multi-thread HTTP pair, Redis GET and NATS publish parents (wire fixtures)"
+
+[fixtures.tokio-legacy]
+loopback = true
+libraries = ["tokio", "axum", "reqwest"]
+sensors = ["http1", "tokio-corr", "postgres"]
+scope = "Current-thread HTTP pair and PostgreSQL SELECT parent (wire fixture)"
+
+[fixtures.actix-app]
+loopback = true
+libraries = ["actix-web"]
+sensors = ["http1", "amqp"]
+scope = "HTTP pair and AMQP producer to consumer link (wire fixture)"
+
+[fixtures.smol-app]
+loopback = true
+libraries = ["smol"]
+sensors = ["http1", "mysql"]
+scope = "HTTP pair and MySQL SELECT detection (wire fixture), no SQL parent assertion"
+
+[fixtures.std-blocking]
+loopback = true
+libraries = ["std"]
+sensors = ["http1", "kafka"]
+scope = "Blocking HTTP pair and Kafka producer to consumer link (wire fixture)"
+
+[fixtures.ureq-app]
+loopback = true
+libraries = ["ureq"]
+sensors = ["http1"]
+scope = "HTTP 200 and 503, explicit W3C context and distinct traces"
+
+[fixtures.ws-app]
+loopback = true
+libraries = ["tokio-tungstenite"]
+sensors = ["http1", "websocket"]
+scope = "HTTP 101, frame sizes and direction, parent links"
+
+[fixtures.tonic-app]
+loopback = true
+libraries = ["tonic", "tonic-health"]
+sensors = ["http2", "grpc"]
+scope = "Unary Health/Check over h2c, status and automatic context"
+
+[fixtures.sqlite-app]
+loopback = true
+libraries = ["rusqlite", "sqlx"]
+sensors = ["sqlite", "tokio-corr"]
+scope = "Dynamic SQLite, one redacted SELECT per driver under HTTP"
+
+[fixtures.pg-app]
+suite = "database"
+variants = ["sqlx", "sea-orm", "diesel", "diesel-eager"]
+libraries = ["diesel", "sea-orm", "sqlx"]
+sensors = ["postgres"]
+scope = "PostgreSQL 16, concurrent BEGIN, SELECT, error and rollback, Diesel setup"
+
+[fixtures.mysql-app]
+suite = "extended"
+variants = ["mysql", "mysql_async"]
+libraries = ["mysql", "mysql_async"]
+sensors = ["mysql"]
+scope = "MySQL blocking and async clients"
+
+[fixtures.mongo-app]
+suite = "extended"
+libraries = ["mongodb"]
+sensors = ["mongodb"]
+scope = "Concurrent MongoDB insert, find and BadValue error"
+
+[fixtures.redis-app]
+suite = "database"
+libraries = ["redis"]
+sensors = ["redis"]
+scope = "Redis 7 async GET hit, miss and WRONGTYPE under HTTP"
+
+[fixtures.scylla-app]
+suite = "extended"
+libraries = ["scylla"]
+sensors = ["cql"]
+scope = "CQL requests"
+
+[fixtures.clickhouse-app]
+suite = "extended"
+libraries = ["clickhouse"]
+sensors = ["http1", "semantic"]
+scope = "ClickHouse over HTTP"
+
+[fixtures.broker-app]
+suite = "extended"
+variants = ["kafka", "rabbitmq", "nats"]
+libraries = ["rdkafka", "lapin", "async-nats"]
+sensors = ["kafka", "amqp", "nats"]
+scope = "Kafka, AMQP and NATS drivers"
+
+[fixtures.mqtt-app]
+suite = "data"
+libraries = ["rumqttc"]
+sensors = ["mqtt"]
+scope = "Mosquitto, MQTT 3.1.1 and 5, publish and receive at QoS 0–2"
+
+[fixtures.tds-app]
+suite = "data"
+libraries = ["tiberius"]
+sensors = ["tds"]
+scope = "Tiberius against a loopback TDS peer, SELECT, RPC and error 8134"
+
+[fixtures.web-app]
+suite = "extended"
+variants = ["warp-isahc", "warp-surf", "rocket-isahc", "rocket-surf", "salvo-isahc", "salvo-surf", "poem-isahc", "poem-surf", "tide-isahc", "tide-surf"]
+libraries = ["warp", "rocket", "salvo", "poem", "tide", "isahc", "surf", "async-std"]
+sensors = ["http1", "tls-preload"]
+scope = "Plain HTTP, five servers paired with isahc and surf"
+
+# Representative trace hierarchy scenarios, not claims about every code path.
+[hierarchy]
+amqp = "nats_amqp"
+cql = "shared_cql"
+dns = "dns_ws_semantic"
+http1 = "http1"
+http2 = "http2_grpc"
+http3 = "http3"
+kafka = "kafka"
+kafka_codec = "kafka"
+memcached = "databases_and_caches"
+mongodb = "databases_and_caches"
+mqtt = "mqtt_tds"
+mysql = "databases_and_caches"
+nats = "nats_amqp"
+postgres = "libpq_startup"
+redis = "databases_and_caches"
+responses = "responses"
+runtime = "runtime_anomalies"
+semantic = "dns_ws_semantic"
+sqlite = "databases_and_caches"
+tds = "mqtt_tds"
+tokio_events = "http2_grpc"
+websocket = "dns_ws_semantic"
+
+[components]
+preload = "sensors/capture/preload/src"
+static-sensor = "sensors/capture/static-sensor/src"
+tls-preload = "sensors/capture/tls-preload/src"
+tokio-corr = "sensors/capture/tokio-corr/src"
+broker-codec = "sensors/capture/tls-preload/codec/src"
+grpc = "sensors/http/grpc"
+rustls-quic = "sensors/http/rustls-quic"
+tower-events = "sensors/http/tower-events/src"
+correlation = "core/correlation"
+probe = "tools/sensor-probe/src"
+
+# Targets without a dedicated versioned result in the primary matrix.
+[gaps]
+"Task handoff and worker queues" = ["rayon", "rayon-core", "crossbeam-channel", "async-executor", "actix-rt"]
+"Blocking vs idle waits" = ["parking_lot", "std::sync", "tokio::sync"]
+"Storage transactions and mapped files" = ["heed", "lmdb", "rocksdb", "sled", "redb", "memmap2"]
+"File and child process lifetimes" = ["std::fs", "tokio::fs", "std::process", "tokio::process"]
+"HTTP stacks and middleware" = ["hyper", "h2", "tower", "tower-http", "tungstenite", "fastwebsockets"]
+"TLS backends and QUIC" = ["rustls", "openssl", "native-tls", "boring", "quinn", "h3", "s2n-quic"]
+"Native context and deduplication" = ["tracing", "tracing-subscriber", "opentelemetry", "opentelemetry_sdk"]
+"GenAI SDKs" = ["async-openai", "rig-core", "ollama-rs"]
+"Database and cache clients" = ["tokio-postgres", "memcache"]

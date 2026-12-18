@@ -68,7 +68,17 @@ OPENTELEMETRY_ENDPOINT_URL=http://jaeger:4317 \
   rust-agent-run --config ./rust-agent.json -- /controller
 ```
 
-While waiting for a lock, the sensor preserves an active local context until the start of the wait. The span `lock.contention` receives its trace ID, parent span ID, and sampling flag. If no suitable context is available, the event is stored without an artificial parent. On glibc, if Tokio symbols are present, the sensor checks the long-wait futex stack and excludes parking via `tokio::loom::std::parking_lot::Condvar::wait`, and in the optimized build via `parking_lot::condvar::Condvar::wait_until_internal`. If the stack is unavailable or no suitable profile is present, such parking can be treated as a lock wait.
+With `lock_contention` enabled, the runner can load the runtime sensor even
+without Tokio. The sensor saves the active context when a mutex wait begins.
+The `lock.contention` span inherits its trace ID, parent span ID and sampling
+flag. Unowned waits remain visible. Futex operation, state and available stack
+markers help distinguish mutex contention from scheduler parking.
+
+For blocking HTTP/1, enable `http_plain` and `http_server` and leave
+`tokio_corr` in `auto` to correlate a single parked worker. The metadata
+fields `runtime_preload` and `worker_dispatch` report these selections
+independently of Tokio task hooks. See the [worker measurements](../../compatibility/MATRIX.md#worker-and-storage-checks)
+and [handoff limits](../../compatibility/README.md#additional-platform-and-worker-measurements).
 
 Use jointly updated `sensor-probe`, `libtokio_corr.so`, and `rust-agent-run`. Tested on Linux with glibc, Rust 1.100.1, and OpenTelemetry 0.33.1. Tested on ARM64 with both debug and release builds, on x86_64 with release build after strip without symbol file. HTTP/1 transmission via pool was verified with Tokio 1.54.2 and Hyper 1.13.1. Rust does not guarantee build stability. Retesting is required for a different compiler, feature set, request body type, or optimization mode.
 

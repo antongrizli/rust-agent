@@ -8,6 +8,14 @@ and ARM64 with glibc, musl and fully static binaries.
 [Deploy with Docker](deployment.md#docker-with-environment-variables){ .md-button .md-button--primary }
 [Deploy on Kubernetes](deployment.md#kubernetes-with-environment-variables){ .md-button }
 
+## Check library compatibility
+
+Find your crate and version in the [compatibility matrix](https://github.com/antongrizli/rust-agent/blob/main/compatibility/MATRIX.md).
+Check the operation, CPU and linkage against your deployment. The primary
+suite and the platform diagnostics can use different agent builds.
+See [worker correlation and lock waits](sensors.md#worker-correlation-and-lock-waits)
+for the expected trace shape and limitations.
+
 ## Check the launcher
 
 With Docker running, pull the versioned image and run a short process.
