@@ -141,6 +141,14 @@ static inline enum tokio_shape poll_shape(word pc, word lo, word hi) {
         !memcmp(code + frame, "\x48\x89\xfb\xff\x15", 5))
       return SHAPE_OUTLINED;
   }
+  // BlockingTask can keep the task pointer in R13. Match the complete
+  // running-state transition including the extended-register cmpxchg.
+  const uint8_t blocking_transition[] = {
+      0x48,0x83,0xe1,0xf8,0x48,0xff,0xc1,0x89,0xc2,0xc0,0xea,0x05,
+      0x80,0xe2,0x01,0xf0,0x49,0x0f,0xb1,0x4d,0x00,
+  };
+  if (memmem(code, 96, blocking_transition, sizeof blocking_transition))
+    return thunk ? SHAPE_OUTLINED : SHAPE_INLINED;
   if (memmem(code, 96, state, sizeof state) &&
       memmem(code, 96, cas, sizeof cas))
     return thunk ? SHAPE_OUTLINED : SHAPE_INLINED;
