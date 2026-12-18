@@ -87,8 +87,11 @@ for s in spans:
 order_srvs = [s for s in spans if s["kind"] == "SERVER" and s["attributes"].get("url.path", "").startswith("/orders/")]
 assert len(order_srvs) == 3, order_srvs
 assert len({s["trace_id"] for s in order_srvs}) == 3, "each request must have a unique trace_id"
+# SET and GET each open a Redis connection and resolve its hostname.
+expected_children = ["DNS real-e2e-redis", "DNS real-e2e-redis", "GET", "INSERT orders", "SELECT orders", "SET"]
 for srv in order_srvs:
     children = [s for s in spans if s.get("parent_span_id") == srv["span_id"] and s["trace_id"] == srv["trace_id"]]
+    assert sorted(s["name"] for s in children) == expected_children, (srv["attributes"]["url.path"], children)
     pg_ops = sorted(s["name"] for s in children if s["attributes"].get("db.system") == "postgresql")
     rd_ops = sorted(s["name"] for s in children if s["attributes"].get("db.system") == "redis")
     assert pg_ops == ["INSERT orders", "SELECT orders"], (srv["attributes"]["url.path"], pg_ops)
@@ -135,10 +138,11 @@ for srv, j_spans in order_j_traces:
     srv_start = int(srv["startTimeUnixNano"])
     srv_end = int(srv["endTimeUnixNano"])
     children = [s for s in j_spans if s["spanId"] != srv["spanId"]]
-    assert sorted(s["name"] for s in children) == ["GET", "INSERT orders", "SELECT orders", "SET"], (
+    assert sorted(s["name"] for s in children) == expected_children, (
         srv["name"], [s["name"] for s in children]
     )
     for ch in children:
+        assert ch.get("parentSpanId") == srv["spanId"], (srv["name"], ch["name"], ch.get("parentSpanId"))
         ch_start = int(ch["startTimeUnixNano"])
         ch_end = int(ch["endTimeUnixNano"])
         assert srv_start <= ch_start and ch_end <= srv_end, (
