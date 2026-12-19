@@ -45,6 +45,9 @@ static int broker_w3c;
 static uint64_t nats_cookies[4096];
 static int enable_openssl = 1;
 static int enable_plain = 1;
+#include "chat_http.h"
+static int capture_chat;
+static uint64_t chat_cookies[4096];
 static int capture_plain_http = 0;
 static int enable_postgres = 1;
 static int enable_redis = 1;
@@ -1106,6 +1109,23 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
 {
     if (out_fd < 0 || fd < 3 || fd == out_fd || !buf || len == 0)
         return;
+    if (capture_plain_http && capture_chat && fd < 4096) {
+        if (dir == 'W' && is_http1_request(buf, len)) {
+            uint64_t owner = chat_post(buf, len) ? peer_socket_cookie(fd) : 0;
+            __atomic_store_n(&chat_cookies[fd], owner, __ATOMIC_RELAXED);
+        } else if (dir == 'R') {
+            uint64_t owner = __atomic_load_n(&chat_cookies[fd], __ATOMIC_RELAXED);
+            if (owner && owner == peer_socket_cookie(fd)) {
+                while (len) {
+                    size_t n = len > CAP ? CAP : len;
+                    emit_event(dir, buf, n, plain_fd_key(fd));
+                    buf += n;
+                    len -= n;
+                }
+                return;
+            }
+        }
+    }
     if (data_protocol(dir,fd,buf,len)) return;
     if (broker_w3c && enable_nats && dir == 'R' && fd < 4096 && len >= 6 &&
         !memcmp(buf, "INFO {", 6) && memmem(buf, len, "\"headers\":true", 14))
@@ -1879,6 +1899,7 @@ int close(int fd)
         mongodb_fds[fd] = 0;
         cql_fds[fd] = 0;
         data_keys[fd] = 0;
+        __atomic_store_n(&chat_cookies[fd], 0, __ATOMIC_RELAXED);
         ws_fds[fd] = 0;
         mc_fds[fd] = 0;
         kafka_fds[fd] = 0;
@@ -2823,6 +2844,8 @@ static int resolve_from_env_cb(struct dl_phdr_info *info, size_t size, void *dat
 __attribute__((constructor))
 static void agent_tls_preload_init(void)
 {
+    const char *chat = getenv("RUST_AGENT_CAPTURE_CHAT");
+    capture_chat = chat && !strcmp(chat, "1");
     const char *cli = getenv("RUST_AGENT_CLI_TRACE_ID");
     if (cli && strlen(cli) == 35 && strspn(cli, "0123456789abcdef") == 32 &&
         (!strcmp(cli + 32, "-01") || !strcmp(cli + 32, "-00"))) {

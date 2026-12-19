@@ -526,7 +526,11 @@ fn technology_switches_match_classified_spans() {
         let span = web.spans.iter().find(|span| span.name == name).unwrap();
         cfg.sensors.allows_span(span)
     };
-    assert!(retained("POST"));
+    let posts: Vec<_> = web.spans.iter().filter(|s| s.name == "POST").collect();
+    assert_eq!(posts.len(), 2);
+    for post in posts {
+        assert_eq!(cfg.sensors.allows_span(post), post.kind == "SERVER");
+    }
     assert!(!retained("graphql mutation CreateOrder"));
     assert!(retained("ws send /ws/stream"));
     assert!(!retained("ws receive /ws/stream"));
@@ -600,6 +604,31 @@ fn command_execution_matches_parallel_calls_even_in_reverse_order() {
         assert_eq!(run.duration_ns, ms * 1_000_000);
         assert_eq!(run.status, status);
     }
+    assert_scenario(sc);
+}
+
+#[test]
+fn chat_sse_joins_split_shell_arguments_and_cli_sqlite() {
+    let sc = fixtures::scenario_chat(BASE_WALL_NS, "chat");
+    let chat = sc.spans.iter().find(|s| s.name == "chat gpt-test").unwrap();
+    assert_eq!(chat.attributes["agent.gen_ai.ttft_ms"], 2.0);
+    assert_eq!(chat.attributes["gen_ai.response.model"], "gpt-reported");
+    assert_eq!(chat.attributes["gen_ai.usage.input_tokens"], 14);
+    assert_eq!(chat.attributes["gen_ai.usage.output_tokens"], 5);
+    assert_eq!(chat.attributes["gen_ai.usage.total_tokens"], 19);
+    assert_eq!(chat.attributes["agent.gen_ai.tool_calls"], 1);
+    let run = sc.spans.iter().find(|s| s.name == "command.exec").unwrap();
+    assert_eq!(run.attributes["process.exit.code"], 7);
+    assert_eq!(run.status, "ERROR");
+    assert_scenario(sc);
+}
+
+#[test]
+fn chat_relay_links_forwarded_request_without_fabricating_execution() {
+    let sc = fixtures::scenario_relay(BASE_WALL_NS, "relay");
+    assert!(sc.spans.iter().any(|s| s.attributes.get("agent.correlation.source")
+        .is_some_and(|v| v == "chat_messages")));
+    assert!(!serde_json::to_string(&sc.spans).unwrap().contains("TEST_SECRET"));
     assert_scenario(sc);
 }
 

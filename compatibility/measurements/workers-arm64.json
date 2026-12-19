@@ -3,16 +3,16 @@
     "arm64": {
       "libagent_auto.so": "bdee7ab3c79ba25ab2ae95bff4dcce2347ded0e75b647afa3f131cf54ae6ffde",
       "libcql_copy.so": "736ef37899333fcbbb3fbcbb797fe92717a8ef3df8dccb33f5c4950c13e969bf",
-      "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
-      "libtls_preload.so": "ec74a9ca9c529b55fca49d33f01fabdc0a7ff111d8c275e486bf4d86bed26fbc",
-      "libtokio_corr.so": "6826df977641c36e8863561f53931a1bbbb89182008d23abfe56396d8adbbcd8",
-      "musl/librust_agent_preload.so": "f1332f888c6ad60d3cea7447111cfe063f311595a3f3de903d55626b06d77271",
-      "musl/libtls_preload.so": "e292debbf121f18efcfbf510b5fcc0544525fff26f8996ca79a0983fb2e2e4dd",
-      "musl/libtokio_corr.so": "a1877bef6b196b04324b1b5aebdd6a7a66467bf32e699eaae3d41c20582d6889",
-      "rust-agent-run": "b0f4e733168f842438651699db24aba510c0b9d4c91bf311bfa0bd9bfa74281a",
-      "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b",
+      "librust_agent_preload.so": "df8b562d75aad1140d7e9d3e825594d75e3365221820d372690dda3c713b2731",
+      "libtls_preload.so": "b24f69f267233aaf9e5251885e7657a99b3c2d7da32688573cc7e1a6d59baba9",
+      "libtokio_corr.so": "dfc6228ef3c42fbe86aec340d87d77685f134023c16859d7b1b18ad2269abde6",
+      "musl/librust_agent_preload.so": "017b7d637bf9b6522d717f8b3e919c4bb3e5532a4559fadd38e2744b8a7baabc",
+      "musl/libtls_preload.so": "671e4441d7170c08f1df35c1463e1d8b3f12e9359cb82ddf8fb33865041f4cda",
+      "musl/libtokio_corr.so": "833cf44d31e886345d4407f0f7bfcaa5c9313ff84503ded6adc858f4c90c0ecb",
+      "rust-agent-run": "0c46e0c131f5fbc0fd40172eff2f9fbdcfd8a92f9c027d4448eebbf10d13b601",
+      "sensor-probe": "18c00c708de5263ba76e2c7644e2e9385e80acafbfc1d3185779bf76d1688679",
       "static-sensor.bin": "562073fde9f462e06419c03e256ab9ee330af1e10fb11551402a80534fd9ccec",
-      "tower-events": "2a391c9651fdbef7acf60c0112c4e36859337a711b535cda5661f2092197c272"
+      "tower-events": "585ec168b9bf9874698a1ea612701ef56af32088290fe666998f72c7acacfc23"
     }
   },
   "engine": "aarch64",
@@ -76,7 +76,7 @@
       "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
       "exit": 0,
       "lock_wait_ms": [
-        100.518791
+        100.641625
       ],
       "mode": "gnu-dynamic",
       "spans": 3,
@@ -146,7 +146,7 @@
       "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
       "exit": 0,
       "lock_wait_ms": [
-        110.072542
+        100.497208
       ],
       "mode": "gnu-dynamic",
       "spans": 3,
@@ -159,7 +159,7 @@
       "tokio_corr": "enabled"
     }
   ],
-  "utc": "2026-12-19T00:00:20+00:00",
+  "utc": "2026-12-19T07:59:31+00:00",
   "versions": {
     "crossbeam-channel": "0.5.17",
     "heed": "0.22.1",

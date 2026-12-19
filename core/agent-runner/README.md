@@ -163,7 +163,29 @@ The generator preserves OTel context symbols, Tokio poll function symbols, and r
 
 ## OpenAI Responses and existing GenAI traces
 
-The HTTP/1 client decoder tracks POST requests to paths ending in
+For HTTP/1 POST requests to `/chat/completions`, the agent emits a
+`chat <model>` child of the HTTP span. It handles JSON and streaming SSE,
+joins tool argument fragments by choice and tool index, and reads usage
+through `[DONE]`, including a separate usage chunk after the finish reason.
+TTFT measures the first nonempty text delta and is absent on tool-only turns.
+The Linux ARM64 integration test `sh experiments/goose/run.sh` uses the
+release Goose CLI, a local HTTP model fixture and an isolated Jaeger.
+It checks the actual shell exit code independently of the CLI exit code.
+
+The launcher recognizes positional prompts in Tokio/reqwest binaries with
+`/chat/completions`, `tool_calls` and `no-stream` markers. Server flags such
+as `--serve` exclude this heuristic. Static CLI mode uses supported musl
+socket wrappers and skips the agent's seccomp trap so children can run.
+
+For HTTP/1 gateways without task or wire context, the runner can link a
+forwarded Chat Completions POST to a unique pending server request. It
+compares process-local keyed hashes of ordered user and tool text and tool
+call IDs, allowing model renaming and extra system messages. It buffers up
+to 16 KiB per JSON body. Ambiguous matches, incomplete JSON and multimodal
+content do not supply a parent. The client span records
+`agent.correlation.source=chat_messages`. Neither hash nor text is exported.
+
+The HTTP/1 client decoder also tracks POST requests to paths ending in
 `/responses` and GET upgrades to WebSocket on the same paths. This also covers
 OpenAI-compatible gateways. The provider label describes the protocol.
 With the HTTP client, WebSocket and OpenAI sensors enabled, each observed
@@ -177,7 +199,7 @@ under the handshake. A recognized `generate: false` warmup is skipped.
 | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.total_tokens` | Usage from the response. When total is absent, the runner adds input and output if both are known |
 | `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.reasoning.output_tokens` | Breakdown when available. These are already included in usage |
 | `gen_ai.response.time_to_first_token`, `agent.gen_ai.ttft_ms` | Seconds and milliseconds to the first observed nonempty output text delta from the POST or response.create. Absent without an observed start and text delta |
-| `agent.gen_ai.tool_calls`, `gen_ai.tool.name` | Count of distinct observed calls and the name on each INTERNAL tool.call span. The interval covers model output events. See command execution below for Codex CLI telemetry |
+| `agent.gen_ai.tool_calls`, `gen_ai.tool.name` | Count of distinct observed calls and the name on each INTERNAL tool.call span. The interval covers model output events. See command execution below for CLI telemetry |
 | `agent.gen_ai.capture_partial` | True when a known gap affected a captured event or create frame. Fields may be absent |
 
 The decoder discards prompts, output text, arguments, tool results and error
@@ -190,11 +212,15 @@ Each decoder tracks up to 64 sessions and 128 calls per generation with a
 overlapping generations on a single socket are outside this decoder's coverage.
 
 On Linux the launcher leaves CLI stdout inherited. Both plain `codex exec`
-and JSON mode use the same path. A decoded `exec` or `exec_command` tool call
-wakes a watcher for direct shell children of the supervised CLI. The watcher
-reads bounded argv from procfs and joins observations to Responses calls by
+and JSON mode use the same path. A decoded `shell`, `exec` or `exec_command` tool call
+wakes a watcher for direct children of the supervised CLI. The watcher
+reads bounded argv from procfs and joins observations to decoded calls by
 a process-local keyed hash of the literal shell command.
-It recognizes `exec_command` JSON arguments and simple Code Mode calls such as
+It also recognizes external tools named `shell` or `exec_command` receiving
+a JSON argument, including scripts launched via a shebang. The duration
+and exit code belong to the observed child. A gateway returning a tool
+request to an external client cannot observe that client's execution.
+It recognizes `shell.command` and `exec_command.cmd` JSON arguments and simple Code Mode calls such as
 `text(await tools.exec_command({cmd: "pwd"}))`. It never evaluates scripts.
 A unique match produces an INTERNAL `command.exec` under `tool.call` with
 `gen_ai.operation.name=execute_tool`. Repeated identical commands, dynamic

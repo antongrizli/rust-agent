@@ -1,6 +1,6 @@
 # Inject the Rust agent into Docker and Kubernetes
 
-Use `ghcr.io/antongrizli/rust-agent:0.1.4` for Linux AMD64 or ARM64.
+Use `ghcr.io/antongrizli/rust-agent:0.1.5` for Linux AMD64 or ARM64.
 The image supplies a launcher and matching sensors for glibc, musl and static binaries.
 For dynamic glibc or musl, the [preload patch](kubernetes-preload.patch.yaml)
 keeps the existing command and starts the full sensor pipeline automatically.
@@ -9,7 +9,7 @@ For static binaries or unknown linkage, use the explicit launcher. Pass its orig
 Use the actual binary path inside the application container. Preserve any required
 startup script by wrapping the final application invocation in that script.
 
-Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.4`.
+Check registry access with `docker pull ghcr.io/antongrizli/rust-agent:0.1.5`.
 The public image can be pulled anonymously on both platforms.
 
 ## Run without a configuration file
@@ -27,12 +27,12 @@ Extract the bundle into a fresh directory. For dynamic applications use
 the original entrypoint. Replace `orders:1.0` and the network name.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.4)
-mkdir -p agent-0.1.4
-docker cp "$agent:/opt/rust-agent/." ./agent-0.1.4/
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.5)
+mkdir -p agent-0.1.5
+docker cp "$agent:/opt/rust-agent/." ./agent-0.1.5/
 docker rm "$agent"
 docker run --rm --network observability -p 8080:8080 \
-  -v "$PWD/agent-0.1.4:/opt/rust-agent:ro" \
+  -v "$PWD/agent-0.1.5:/opt/rust-agent:ro" \
   -e OTEL_SERVICE_NAME=orders \
   -e OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
   -e 'RUST_AGENT_SENSORS=enable:http_server,grpc_client,kafka_producer;disable:http_client,grpc_server,kafka_consumer,mqtt,dns' \
@@ -106,7 +106,7 @@ Copy the bundle into an existing application image at build time. Save this as
 `Dockerfile.agent` and substitute your application image and original command.
 
 ```dockerfile
-FROM ghcr.io/antongrizli/rust-agent:0.1.4 AS agent
+FROM ghcr.io/antongrizli/rust-agent:0.1.5 AS agent
 FROM orders:1.0
 COPY --from=agent /opt/rust-agent/ /opt/rust-agent/
 ENTRYPOINT ["/opt/rust-agent/rust-agent-run","--config","/etc/rust-agent/config.json","--","/app/orders"]
@@ -124,7 +124,7 @@ To use the original image without rebuilding it, extract the bundle once per
 host architecture and mount it read-only. Use an existing network shared with the collector.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.4)
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.5)
 mkdir -p agent-bundle
 docker cp "$agent:/opt/rust-agent/." ./agent-bundle/
 docker rm "$agent"

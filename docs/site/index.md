@@ -8,6 +8,16 @@ and ARM64 with glibc, musl and fully static binaries.
 [Deploy with Docker](deployment.md#docker-with-environment-variables){ .md-button .md-button--primary }
 [Deploy on Kubernetes](deployment.md#kubernetes-with-environment-variables){ .md-button }
 
+## What's new in 0.1.5
+
+- Trace HTTP/1 Chat Completions, including streamed tool calls and token usage.
+  The [Goose fixture](https://github.com/antongrizli/rust-agent/tree/main/experiments/goose)
+  checks CLI, HTTP, model, tool and command spans against Jaeger.
+- Follow forwarded chat requests when one pending request matches and explicit context is absent.
+- Observe synchronous LMDB metadata commits with heed. Mapped reads remain invisible.
+- Launch static AMD64 programs under Rosetta with a warning and no static capture.
+  For static traces, use an x86-64 kernel. See the [matrix](compatibility.md).
+
 ## What's new in 0.1.4
 
 - Link database migrations and background worker activity to their own traces with
@@ -33,8 +43,8 @@ for the expected trace shape and limitations.
 With Docker running, pull the versioned image and run a short process.
 
 ```sh
-docker pull ghcr.io/antongrizli/rust-agent:0.1.4
-docker run --rm ghcr.io/antongrizli/rust-agent:0.1.4 -- /bin/true
+docker pull ghcr.io/antongrizli/rust-agent:0.1.5
+docker run --rm ghcr.io/antongrizli/rust-agent:0.1.5 -- /bin/true
 ```
 
 Look for `"agent_runner":true` and exit code 0. This verifies startup.

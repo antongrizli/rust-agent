@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, HashMap};
 const LIMIT: usize = 256 * 1024;
 const CONNECTIONS: usize = 64;
 
+pub(crate) fn endpoint(path: &str) -> bool {
+    path.ends_with("/responses") || path.ends_with("/chat/completions")
+}
+
 pub(crate) fn label(v: &Value) -> Option<String> {
     let s = v.as_str()?;
     (!s.is_empty()
@@ -71,6 +75,10 @@ struct Tool {
 
 #[derive(Default)]
 struct Turn {
+    chat: bool,
+    azure_chat: bool,
+    arguments: BTreeMap<String, String>,
+    argument_bytes: usize,
     ts: u64,
     wall: u64,
     model: Option<String>,
@@ -130,9 +138,62 @@ impl Turn {
         tool.command = commands::requested(item).or(tool.command);
         tool.end = ts;
     }
+    fn chat_choices(&mut self, v: &Value, ts: u64) {
+        let Some(choices) = v["choices"].as_array() else {
+            return;
+        };
+        for (i, choice) in choices.iter().enumerate() {
+            let index = choice["index"].as_u64().unwrap_or(i as u64);
+            let msg = choice.get("delta").unwrap_or(&choice["message"]);
+            if msg["content"].as_str().is_some_and(|s| !s.is_empty()) {
+                self.first.get_or_insert(ts);
+            }
+            let Some(tools) = msg["tool_calls"].as_array() else {
+                continue;
+            };
+            for (j, call) in tools.iter().enumerate() {
+                let key = format!("{}:{}", index, call["index"].as_u64().unwrap_or(j as u64));
+                if self.tools.len() >= 128 && !self.tools.contains_key(&key) {
+                    self.partial = true;
+                    continue;
+                }
+                let f = &call["function"];
+                let tool = self.tools.entry(key.clone()).or_insert_with(|| Tool {
+                    start: ts,
+                    name: "function_call".into(),
+                    ..Default::default()
+                });
+                tool.end = ts;
+                if let Some(name) = label(&f["name"]) {
+                    tool.name = name;
+                }
+                if matches!(tool.name.as_str(), "shell" | "exec_command")
+                    && let Some(part) = f["arguments"].as_str()
+                {
+                    self.argument_bytes = self.argument_bytes.saturating_add(part.len());
+                    if self.argument_bytes <= LIMIT {
+                        self.arguments.entry(key).or_default().push_str(part);
+                    } else {
+                        self.arguments.clear();
+                        self.partial = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn event(&mut self, v: &Value, ts: u64) -> Option<&'static str> {
         let kind = v["type"].as_str().unwrap_or("");
-        if !kind.starts_with("response.") && kind != "error" && v["object"] != "response" {
+        if self.chat {
+            if v.get("error").is_some_and(|e| !e.is_null()) {
+                self.observed = true;
+                return Some("failed");
+            }
+            if !v["choices"].is_array() && !v["usage"].is_object() {
+                return None;
+            }
+            self.chat_choices(v, ts);
+        } else if !kind.starts_with("response.") && kind != "error" && v["object"] != "response" {
             return None;
         }
         self.observed = true;
@@ -156,6 +217,16 @@ impl Turn {
             self.actual = Some(m)
         }
         for (path, name) in [
+            ("/prompt_tokens", "input_tokens"),
+            ("/completion_tokens", "output_tokens"),
+            (
+                "/prompt_tokens_details/cached_tokens",
+                "cache_read.input_tokens",
+            ),
+            (
+                "/completion_tokens_details/reasoning_tokens",
+                "reasoning.output_tokens",
+            ),
             ("/input_tokens", "input_tokens"),
             ("/output_tokens", "output_tokens"),
             ("/total_tokens", "total_tokens"),
@@ -180,6 +251,13 @@ impl Turn {
             for (i, item) in items.iter().enumerate() {
                 self.tool(item, i, ts)
             }
+        }
+        if self.chat {
+            return (v["object"] == "chat.completion"
+                || v["choices"]
+                    .get(0)
+                    .is_some_and(|c| c["message"].is_object()))
+            .then_some("completed");
         }
         match kind {
             "response.completed" => Some("completed"),
@@ -213,13 +291,24 @@ impl Turn {
             .as_ref()
             .or(self.actual.as_ref())
             .map_or("openai", String::as_str);
+        let provider = if self.azure_chat {
+            "az.ai.openai"
+        } else {
+            "openai"
+        };
+        let operation = if self.chat { "chat" } else { "responses" };
+        for (key, args) in self.arguments {
+            if let Some(tool) = self.tools.get_mut(&key) {
+                tool.command = commands::requested(&json!({"name":tool.name,"arguments":args}));
+            }
+        }
         let mut span = SpanRecord {
             service_name: parent.service_name.clone(),
             trace_id: parent.trace_id.clone(),
             span_id: id(),
             parent_span_id: Some(parent.span_id.clone()),
             trace_flags: parent.trace_flags,
-            name: format!("responses {model}"),
+            name: format!("{operation} {model}"),
             kind: "CLIENT".into(),
             start_unix_ns: self.wall,
             duration_ns: end.saturating_sub(self.ts),
@@ -234,9 +323,9 @@ impl Turn {
         };
         let a = &mut span.attributes;
         for k in ["gen_ai.system", "gen_ai.provider.name"] {
-            a.insert(k.into(), json!("openai"));
+            a.insert(k.into(), json!(provider));
         }
-        a.insert("gen_ai.operation.name".into(), json!("responses"));
+        a.insert("gen_ai.operation.name".into(), json!(operation));
         if let Some(m) = self.model.take() {
             a.insert("gen_ai.request.model".into(), json!(m));
         }
@@ -275,10 +364,10 @@ impl Turn {
             };
             child
                 .attributes
-                .insert("gen_ai.system".into(), json!("openai"));
+                .insert("gen_ai.system".into(), json!(provider));
             child
                 .attributes
-                .insert("gen_ai.provider.name".into(), json!("openai"));
+                .insert("gen_ai.provider.name".into(), json!(provider));
             child
                 .attributes
                 .insert("gen_ai.operation.name".into(), json!("tool_call"));
@@ -443,10 +532,55 @@ impl Chunks {
     }
 }
 
+// Keep only a bounded Host field across reads. Skip unrelated lines even
+// when their value happens to contain a Host-like suffix.
+#[derive(Default)]
+struct RequestHeaders {
+    host: Vec<u8>,
+    skip: bool,
+    azure: bool,
+}
+
+impl RequestHeaders {
+    fn feed<'a>(&mut self, data: &'a [u8]) -> Option<&'a [u8]> {
+        const NAME: &[u8] = b"Host:";
+        for (i, &byte) in data.iter().enumerate() {
+            if byte == b'\n' {
+                if !self.skip {
+                    if self.host == b"\r" {
+                        return Some(&data[i + 1..]);
+                    }
+                    if let Some(value) = self.host.get(NAME.len()..)
+                        && let Ok(text) = std::str::from_utf8(value)
+                        && let Some(host) = text.trim().split(':').next()
+                    {
+                        self.azure = host.to_ascii_lowercase().ends_with(".openai.azure.com");
+                    }
+                }
+                self.host.clear();
+                self.skip = false;
+            } else if !self.skip {
+                let n = self.host.len();
+                if (n == 0 && byte == b'\r') || (n < 320 && NAME.get(n)
+                    .is_none_or(|expected| byte.eq_ignore_ascii_case(expected)))
+                {
+                    self.host.push(byte);
+                } else {
+                    self.skip = true;
+                    self.host.clear();
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct Session {
     chunks: Option<Chunks>,
     request_head: bool,
+    headers: RequestHeaders,
+    response_head: Vec<u8>,
     gap: bool,
     parent: Option<SpanRecord>,
     ws: bool,
@@ -534,6 +668,10 @@ impl Session {
         {
             t.partial = true;
         }
+        if bytes.trim_ascii() == b"[DONE]" && self.turn.as_ref().is_some_and(|t| t.chat) {
+            self.finish(l.ts, "completed", out, id, calls);
+            return;
+        }
         let Some(v) = observed_json(bytes, self.gap) else {
             return;
         };
@@ -596,6 +734,13 @@ pub struct Responses {
     sessions: HashMap<String, Session>,
 }
 impl Responses {
+    pub(crate) fn reading_chat(&self, conn: &str) -> bool {
+        self.sessions
+            .get(conn)
+            .and_then(|s| s.turn.as_ref())
+            .is_some_and(|t| t.chat)
+    }
+
     pub fn process(
         &mut self,
         l: &Line,
@@ -613,7 +758,9 @@ impl Responses {
             if let Some(mut old) = self.sessions.remove(&l.conn) {
                 old.finish(l.ts, "truncated", out, id, &mut self.calls)
             }
-            if !path.ends_with("/responses") || !matches!(method.as_str(), "GET" | "POST") {
+            if !endpoint(&path)
+                || !(method == "POST" || (method == "GET" && path.ends_with("/responses")))
+            {
                 return;
             }
             if self.sessions.len() >= CONNECTIONS {
@@ -633,7 +780,10 @@ impl Responses {
             };
             if !s.ws {
                 s.request_head = true;
-                s.turn = Some(Turn::new(l))
+                s.turn = Some(Turn {
+                    chat: path.ends_with("/chat/completions"),
+                    ..Turn::new(l)
+                })
             }
             self.sessions.insert(l.conn.clone(), s);
         }
@@ -649,17 +799,10 @@ impl Responses {
                     && s.request.len() < 8192
                 {
                     if s.request_head {
-                        // Only the delimiter can span reads. Do not retain headers.
-                        let mut head = std::mem::take(&mut s.request);
-                        head.extend_from_slice(data);
-                        let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
-                            s.request
-                                .extend_from_slice(&head[head.len().saturating_sub(3)..]);
-                            return;
-                        };
+                        let Some(body) = s.headers.feed(data) else { return };
                         s.request_head = false;
-                        s.request
-                            .extend_from_slice(&head[i + 4..head.len().min(i + 4 + 8192)]);
+                        t.azure_chat = t.chat && s.headers.azure;
+                        s.request.extend_from_slice(&body[..body.len().min(8192)]);
                     } else {
                         s.request
                             .extend_from_slice(&data[..data.len().min(8192 - s.request.len())]);
@@ -682,7 +825,21 @@ impl Responses {
                 self.sessions.remove(&l.conn);
                 return;
             }
+        }
+        let mut combined;
+        if l.dir == 'R' && (http.is_some() || !s.response_head.is_empty()) {
+            if !s.response_head.is_empty() {
+                combined = std::mem::take(&mut s.response_head);
+                combined.extend_from_slice(data);
+                data = &combined;
+            }
             let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if data.len() <= 16384 {
+                    s.response_head.extend_from_slice(data);
+                } else {
+                    s.finish(l.ts, "truncated", out, id, &mut self.calls);
+                    self.sessions.remove(&l.conn);
+                }
                 return;
             };
             if s.ws {
@@ -764,6 +921,66 @@ impl Responses {
 mod tests {
     use super::*;
     use crate::stream::LiveDecoder;
+
+    #[test]
+    fn host_survives_each_header_split_without_retaining_credentials() {
+        let wire = b"POST /chat/completions HTTP/1.1\r\nhOsT: LAB.openai.azure.com:443\r\nAuthorization: SECRET\r\n\r\n{}";
+        for split in 1..wire.len() - 2 {
+            let mut headers = RequestHeaders::default();
+            assert!(headers.feed(&wire[..split]).is_none());
+            assert!(!headers.host.windows(6).any(|s| s == b"SECRET"));
+            assert_eq!(headers.feed(&wire[split..]), Some(&b"{}"[..]));
+            assert!(headers.azure);
+        }
+        let mut headers = RequestHeaders::default();
+        headers.feed(b"X-Host: lab.openai.azure.com\r\n\r\n");
+        assert!(!headers.azure);
+    }
+
+    #[test]
+    fn chat_json_error_and_truncated_stream() {
+        for (body, expected) in [
+            (
+                r#"{"object":"chat.completion","model":"lab","choices":[{"message":{"content":"TEST_SECRET"}}],"usage":{"prompt_tokens":4}}"#,
+                "completed",
+            ),
+            (r#"{"error":{"message":"TEST_SECRET"}}"#, "failed"),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"TEST_SECRET",
+                "process_crash",
+            ),
+        ] {
+            let mut d = LiveDecoder::new_auto("test".into(), "ssl".into(), false);
+            let mut spans = vec![];
+            for (dir, bytes) in [
+                (
+                    'W',
+                    "POST /v1/chat/completions HTTP/1.1\r\n\r\n{\"model\":\"test\"}",
+                ),
+                (
+                    'R',
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r",
+                ),
+                ('R', "\n"),
+                ('R', body),
+            ] {
+                spans.extend(d.push_parsed_line(Line {
+                    dir,
+                    conn: "a".into(),
+                    wall_ns: 1,
+                    ts: 1,
+                    payload: bytes.as_bytes().to_vec(),
+                    parent_ctx: None,
+                }));
+            }
+            spans.extend(d.drain_in_flight_on_crash("SIGABRT"));
+            let chat = spans.iter().find(|s| s.name == "chat test").unwrap();
+            assert_eq!(chat.outcome.as_deref(), Some(expected));
+            assert_eq!(chat.status == "ERROR", expected != "completed");
+            assert!(!format!("{spans:?}").contains("TEST_SECRET"));
+            assert!(d.finish().is_empty());
+        }
+    }
 
     #[test]
     fn split_masked_and_fragmented_ws_with_interleaved_ping() {

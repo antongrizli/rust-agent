@@ -1,6 +1,6 @@
 # Instrument Rust applications with one Docker image
 
-Use the same `ghcr.io/antongrizli/rust-agent:0.1.4` bundle for Linux AMD64
+Use the same `ghcr.io/antongrizli/rust-agent:0.1.5` bundle for Linux AMD64
 and ARM64. Docker selects the CPU architecture. The agent selects the
 library at startup. No agent compilation or libc-specific tag is needed.
 
@@ -22,7 +22,7 @@ For a dynamic glibc 2.34+ or musl executable, add these two lines
 to the end of your application Dockerfile, after its final `FROM`.
 
 ```dockerfile
-COPY --from=ghcr.io/antongrizli/rust-agent:0.1.4 /opt/rust-agent/ /opt/rust-agent/
+COPY --from=ghcr.io/antongrizli/rust-agent:0.1.5 /opt/rust-agent/ /opt/rust-agent/
 ENV LD_PRELOAD=/opt/rust-agent/libagent_auto.so
 ```
 
@@ -53,7 +53,7 @@ and set the same preload path at runtime. Replace `orders:1.0` with your
 application image.
 
 ```sh
-agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.4)
+agent=$(docker create ghcr.io/antongrizli/rust-agent:0.1.5)
 bundle=$(mktemp -d)
 docker cp "$agent:/opt/rust-agent/." "$bundle/"
 docker rm "$agent"
@@ -133,7 +133,7 @@ executable and arguments. The same lines work with Rust, Alpine and
 Distroless CC, including images without a shell or `mkfifo` utility.
 
 ```dockerfile
-FROM ghcr.io/antongrizli/rust-agent:0.1.4 AS agent
+FROM ghcr.io/antongrizli/rust-agent:0.1.5 AS agent
 FROM orders:1.0
 COPY --from=agent /opt/rust-agent/ /opt/rust-agent/
 ENTRYPOINT ["/opt/rust-agent/rust-agent-run", "--", "/app/orders"]
@@ -148,7 +148,7 @@ image. For Distroless Static, replace `FROM scratch` with
 memfd, execveat and seccomp. Supply writable `/tmp` for the launcher.
 
 ```dockerfile
-FROM ghcr.io/antongrizli/rust-agent:0.1.4 AS agent
+FROM ghcr.io/antongrizli/rust-agent:0.1.5 AS agent
 FROM scratch
 COPY --chmod=0755 orders /app/orders
 COPY --from=agent /opt/rust-agent/ /opt/rust-agent/

@@ -1348,7 +1348,7 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
         25_000,
         base_wall_ns,
         "fd:71",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"object\":\"chat.completion\",\"choices\":[{\"message\":{\"content\":\"ok\"}}]}".to_vec(),
         None,
     )));
 
@@ -1423,7 +1423,7 @@ pub fn scenario_dns_ws_semantic(base_wall_ns: u128, service: &str) -> SensorScen
             "POST",
             vec![
                 node("CLIENT", "DNS api.openai.com", vec![]),
-                node("CLIENT", "chat gpt-4o", vec![]),
+                node("CLIENT", "POST", vec![node("CLIENT", "chat gpt-4o", vec![])]),
                 node("CLIENT", "GET", vec![
                     node("PRODUCER", "ws send /ws/stream", vec![]),
                     node("CONSUMER", "ws receive /ws/stream", vec![]),
@@ -1589,8 +1589,10 @@ pub fn run_all_sensor_scenarios(base_wall_ns: u128, service: &str) -> Vec<Sensor
         scenario_vaes_https(base_wall_ns, service),
         scenario_tls_records(base_wall_ns, service),
         scenario_responses(base_wall_ns, service),
-        scenario_codex(base_wall_ns, service),
         scenario_commands(base_wall_ns, service),
+        scenario_chat(base_wall_ns, service),
+        scenario_codex(base_wall_ns, service),
+        scenario_relay(base_wall_ns, service),
         scenario_http1(base_wall_ns, service),
         scenario_native_otel(base_wall_ns, service),
         scenario_http1_pool(base_wall_ns, service),
@@ -2673,6 +2675,80 @@ pub fn scenario_commands(base: u128, service: &str) -> SensorScenario {
                 node("INTERNAL", "tool.call exec", vec![node("INTERNAL", "command.exec", vec![])]),
             ])]),
         ])],
+        spans,
+    }
+}
+
+pub fn scenario_chat(base: u128, service: &str) -> SensorScenario {
+    let root = agent_runner::stream::cli_root(service, base as u64);
+    let mut dec = LiveDecoder::new_auto(service.into(), "test".into(), true)
+        .with_cli_root(Some(&root));
+    let mut spans = Vec::new();
+    for (dir, ms, conn, bytes) in [
+        ('W', 1, "0x9", "SQLI 500 101 SELECT * FROM local_cache"),
+        ('W', 1, "fd:6", "GET /v1/models HTTP/1.1\r\n\r\n"),
+        ('W', 2, "fd:5", "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: TEST_SECRET\r\n\r\n{\"model\":\"gpt-test\"}"),
+        ('R', 3, "fd:5", "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"cho"),
+        ('R', 4, "fd:5", r#"ices":[{"delta":{"content":"TEST_SECRET","tool_calls":[{"index":0,"function":{"name":"shell","arguments":"{\"command\":\"echo "}}]}}]}
+
+"#),
+        ('R', 5, "fd:5", r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"TEST_SECRET\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"model":"gpt-reported","choices":[],"usage":{"prompt_tokens":14,"completion_tokens":5,"total_tokens":19}}
+
+data: [DO"#),
+        ('R', 6, "fd:5", "NE]\n\n"),
+        ('R', 7, "fd:6", "HTTP/1.1 200 OK\r\n\r\n"),
+    ] {
+        spans.extend(dec.push_parsed_line(line(dir, ms * 1_000_000u64, base, conn, bytes.as_bytes().to_vec(), None)));
+    }
+    let mut events = agent_runner::decoders::responses::commands::Commands::default();
+    events.started(123, base as u64 + 7_000_000, "echo TEST_SECRET");
+    events.exited(123, base as u64 + 9_000_000, Some(7 << 8));
+    dec.set_commands(events, &root, base as u64 + 10_000_000);
+    spans.extend(dec.finish());
+    spans.push(SpanRecord { duration_ns: 10_000_000, ..root });
+    SensorScenario {
+        name: "chat_completions",
+        allowed_roots: vec!["CLIENT"],
+        expected_trees: vec![node("CLIENT", "cli.run", vec![
+            node("CLIENT", "SELECT local_cache", vec![]),
+            node("CLIENT", "GET", vec![]),
+            node("CLIENT", "POST", vec![node("CLIENT", "chat gpt-test", vec![
+                node("INTERNAL", "tool.call shell", vec![node("INTERNAL", "command.exec", vec![])]),
+            ])]),
+        ])],
+        spans,
+    }
+}
+
+pub fn scenario_relay(base: u128, service: &str) -> SensorScenario {
+    let mut dec = LiveDecoder::new_auto(service.into(), "test".into(), false);
+    let mut spans = Vec::new();
+    let request = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\n\r\n";
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+    for (dir, ms, conn, bytes) in [
+        ('R', 1, "fd:1", request),
+        ('R', 2, "fd:1", r#"{"model":"proxy:lab","messages":[{"role":"user","content":"TEST_SECRET"}]}"#),
+        ('W', 3, "fd:2", request),
+        ('W', 4, "fd:2", r#"{"model":"lab","messages":[{"role":"user","#),
+        ('W', 5, "fd:2", r#""content":"TEST_SECRET"}]}"#),
+        ('R', 6, "fd:2", response),
+        ('R', 7, "fd:2", r#"{"object":"chat.completion","model":"lab","choices":[{"message":{"tool_calls":[{"id":"c","type":"function","function":{"name":"shell","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#),
+        ('W', 8, "fd:1", response),
+    ] {
+        spans.extend(dec.push_parsed_line(line(
+            dir, ms * 1_000_000u64, base, conn, bytes.as_bytes().to_vec(), None,
+        )));
+    }
+    spans.extend(dec.finish());
+    let tool = node("INTERNAL", "tool.call shell", vec![]);
+    let chat = node("CLIENT", "chat lab", vec![tool]);
+    let client = node("CLIENT", "POST", vec![chat]);
+    SensorScenario {
+        name: "chat_relay",
+        allowed_roots: vec!["SERVER"],
+        expected_trees: vec![node("SERVER", "POST", vec![client])],
         spans,
     }
 }

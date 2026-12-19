@@ -44,7 +44,11 @@ fn header_tail(buf: &[u8]) -> Option<Vec<u8>> {
     Some(if keep { tail.to_vec() } else { Vec::new() })
 }
 
+#[path = "../../correlation/relay.rs"]
+mod relay;
+
 struct Pending {
+    relay: relay::Relay,
     header_tail: Option<Vec<u8>>,
     sdk_write: bool,
     request_owner: Option<[u8; 16]>,
@@ -462,6 +466,9 @@ impl LiveDecoder {
         let (trace_id, span_id, parent_span_id, trace_flags) = self.http_context(&mut p);
         let mut attributes = BTreeMap::new();
         attributes.insert("agent.https.source".into(), json!(self.source));
+        if p.relay.matched {
+            attributes.insert("agent.correlation.source".into(), json!("chat_messages"));
+        }
         attributes.insert("network.protocol.version".into(), json!(p.proto));
         if let Some(code) = status_code {
             attributes.insert("http.response.status_code".into(), json!(code));
@@ -507,7 +514,7 @@ impl LiveDecoder {
             attributes.insert("http.request.method".into(), json!(p.method));
             attributes.insert("url.path".into(), json!(p.path));
             attributes.insert("url.scheme".into(), json!(if p.is_plain { "http" } else { "https" }));
-            if !p.is_server && !(p.method == "POST" && p.path.ends_with("/responses"))
+            if !p.is_server && !(p.method == "POST" && crate::decoders::responses::endpoint(&p.path))
                 && let Some(enr) = semantic::enrich_http_client(&p.method, &p.path, &p.meta)
             {
                 for (k, v) in enr.attrs {
@@ -567,6 +574,9 @@ impl LiveDecoder {
     // Actix/awc injects the SDK client ID without attaching it. The
     // synchronous write still runs under the local SDK server context.
     fn process_h1(&mut self, l: &http1::Line, out: &mut Vec<SpanRecord>, sdk_write: bool, request_owner: Option<[u8; 16]>) {
+        // Plain sockets retain the same key in both directions even when
+        // rustls hooks on other connections need the FIFO fallback.
+        let fifo = self.fifo_h1 && !l.conn.starts_with("fd:") && !l.conn.starts_with("0x10000");
         // Reassemble HTTP/1.1 request lines split across two read() calls
         // (e.g. hyper_util::server::conn::auto 24-byte peek cutting off "POST /v1/auth/login HTTP").
         let merged_storage;
@@ -648,7 +658,16 @@ impl LiveDecoder {
             let native_covered = self.native_otel && !is_server &&
                 ((otlp_path(&method, &path) && otlp_headers(&l.payload))
                  || (sdk_write && self.native_http_pair(&l.parent_ctx, &ctx, request_owner)));
+            let chat = !fifo && self.cli_parent.is_none() && method == "POST" && path.ends_with("/chat/completions");
+            if chat && is_server && assigned_server_ctx.is_none() {
+                let wire = ctx.as_ref().filter(|_| self.traceparent_extract);
+                assigned_server_ctx = Some(match wire {
+                    Some((trace, parent, flags)) => (trace.clone(), self.next_id(8), Some(parent.clone()), *flags),
+                    None => (self.next_id(16), self.next_id(8), None, 1),
+                });
+            }
             let item = Pending {
+                relay: if chat { relay::Relay::new(&l.payload) } else { Default::default() },
                 header_tail: header_tail(&l.payload),
                 sdk_write,
                 request_owner,
@@ -675,7 +694,7 @@ impl LiveDecoder {
                 grpc_message: None,
                 is_plain: l.conn.starts_with("0x10000") || l.conn.starts_with("fd:"),
             };
-            if self.fifo_h1 {
+            if fifo {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
                 if q.len() >= MAX_PENDING {
                     q.pop_front();
@@ -686,13 +705,14 @@ impl LiveDecoder {
                     self.h1_by_conn.clear();
                 }
                 self.h1_by_conn.insert((is_server, l.conn.clone()), item);
+                if chat && !is_server { self.bind_relay(&l.conn); }
             }
         } else if let Some(code) = http1::status(&l.payload) {
             if (100..200).contains(&code) && code != 101 {
                 return;
             }
             let is_server = l.dir == 'W';
-            let p = if self.fifo_h1 {
+            let p = if fifo {
                 let q = if is_server { &mut self.h1_fifo_srv } else { &mut self.h1_fifo_cli };
                 q.pop_front()
             } else {
@@ -707,19 +727,26 @@ impl LiveDecoder {
             }
         } else {
             let server = l.dir == 'R';
-            let target = if self.fifo_h1 {
+            let target = if fifo {
                 if server { self.h1_fifo_srv.back_mut() } else { self.h1_fifo_cli.back_mut() }
             } else {
                 self.h1_by_conn.get_mut(&(server, l.conn.clone()))
             };
             let Some(p) = target else { return };
-            let Some(mut buf) = p.header_tail.take() else { return };
+            let relay = !server && p.relay.pending();
+            p.relay.feed(&l.payload);
+            let Some(mut buf) = p.header_tail.take() else {
+                if relay { self.bind_relay(&l.conn); }
+                return;
+            };
             buf.extend_from_slice(&l.payload);
             p.header_tail = header_tail(&buf);
             if self.native_otel && !server && otlp_path(&p.method, &p.path) && otlp_headers(&buf) {
                 p.native_covered = true;
             }
-            if p.ctx.is_none() && let Some((t, id, f)) = http1::traceparent(&buf) {
+            if (!server || self.traceparent_extract) && p.ctx.is_none()
+                && let Some((t, id, f)) = http1::traceparent(&buf)
+            {
                 p.ctx = Some((t.clone(), id.clone(), f));
                 if let Some((_, assigned, _, _)) = &p.assigned_server_ctx {
                     p.assigned_server_ctx = Some((t, assigned.clone(), Some(id), f));
@@ -727,12 +754,13 @@ impl LiveDecoder {
                 if !server && p.sdk_write && self.native_otel {
                     let (parent, wire, owner) = (p.parent_ctx.clone(), p.ctx.clone(), p.request_owner);
                     if self.native_http_pair(&parent, &wire, owner) {
-                        let client = if self.fifo_h1 { self.h1_fifo_cli.back_mut() }
+                        let client = if fifo { self.h1_fifo_cli.back_mut() }
                             else { self.h1_by_conn.get_mut(&(false, l.conn.clone())) };
                         if let Some(client) = client { client.native_covered = true; }
                     }
                 }
             }
+            if relay { self.bind_relay(&l.conn); }
         }
     }
 
@@ -946,6 +974,7 @@ impl LiveDecoder {
                     self.h2_pending.insert(
                         key_for(is_server, stream_id),
                         Pending {
+                            relay: Default::default(),
                             header_tail: None,
                             sdk_write: false,
                             request_owner: None,
@@ -1156,17 +1185,16 @@ impl LiveDecoder {
                     self.ws.bind_upgrade(&line.conn, upgrade);
                 }
             }
-            if self.sqlite_enabled {
-                self.sqlite.process(&line, out, &mut next_id);
-            }
+
             if self.http3_enabled {
                 self.h3.process(&line, out, &mut next_id);
             }
             // Background lookups and runtime events can precede the first request.
             // Never replace an actual task binding or infer ownership from timing.
-            if line.parent_ctx.is_none() && matches!(line.conn.as_str(), "0x2" | "0x3") {
+            if line.parent_ctx.is_none() && (matches!(line.conn.as_str(), "0x2" | "0x3") || line.payload.starts_with(b"SQLI ")) {
                 line.parent_ctx.clone_from(&self.cli_parent);
             }
+            if self.sqlite_enabled { self.sqlite.process(&line, out, &mut next_id); }
             if self.panic_enabled || !line.payload.starts_with(b"PANC ") {
                 self.runtime.process(&line, out, &mut next_id);
             }
@@ -1176,7 +1204,7 @@ impl LiveDecoder {
         }
         if self.http_client {
             let http = out[start_out..].iter().find(|s| s.kind == "CLIENT" &&
-                s.attributes.get("url.path").and_then(|v| v.as_str()).is_some_and(|p| p.ends_with("/responses")) &&
+                s.attributes.get("url.path").and_then(|v| v.as_str()).is_some_and(crate::decoders::responses::endpoint) &&
                 s.attributes.contains_key("http.response.status_code")).cloned();
             self.responses.process(&line, size, http.as_ref(), out, &mut || gen_id(&mut self.rnd_seq, 8));
         }
@@ -1341,6 +1369,11 @@ impl LiveDecoder {
                 self.last_ts = self.last_ts.max(line.ts);
                 self.h3.process(&line, out, &mut |n| gen_id(&mut self.rnd_seq, n));
             }
+            return;
+        }
+        // An SSE terminal event must reach the watcher before the process exits.
+        if line.dir == 'R' && self.responses.reading_chat(&line.conn) {
+            self.dispatch(line, out);
             return;
         }
         if matches!(line.dir, 'R' | 'B') {

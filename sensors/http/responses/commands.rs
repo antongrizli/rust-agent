@@ -36,6 +36,10 @@ fn digest(s: &str) -> u64 {
 // Never evaluate JavaScript. Only accept literal arguments to exec_command.
 pub(super) fn requested(item: &Value) -> Option<u64> {
     let args: Value = match item["name"].as_str()? {
+        "shell" => {
+            let args: Value = serde_json::from_str(item["arguments"].as_str()?).ok()?;
+            return Some(digest(args["command"].as_str()?));
+        }
         "exec_command" => serde_json::from_str(item["arguments"].as_str()?).ok()?,
         "exec" => {
             let src = item["input"].as_str()?.trim();

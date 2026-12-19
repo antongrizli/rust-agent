@@ -3,7 +3,7 @@ spec:
     spec:
       initContainers:
         - name: install-rust-agent
-          image: ghcr.io/antongrizli/rust-agent:0.1.4
+          image: ghcr.io/antongrizli/rust-agent:0.1.5
           command: ["/bin/sh", "-ec"]
           args:
             - |

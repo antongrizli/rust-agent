@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 pub fn notify(tx: &SyncSender<()>, span: &span_export::SpanRecord) {
     if matches!(
         span.name.as_str(),
-        "tool.call exec" | "tool.call exec_command"
+        "tool.call exec" | "tool.call exec_command" | "tool.call shell"
     ) {
         let _ = tx.try_send(());
     }
@@ -98,6 +98,21 @@ mod linux {
         }
     }
 
+    // A native executable receives argv[0], JSON. A shebang interpreter
+    // receives argv[0], script path, JSON. Never evaluate the argument.
+    fn tool_command(argv: &[u8]) -> Option<String> {
+        let mut words = argv.strip_suffix(&[0])?.rsplit(|b| *b == 0);
+        let args = words.next()?;
+        let file = words.next()?.rsplit(|b| *b == b'/').next()?;
+        let key = match file {
+            b"shell" => "command",
+            b"exec_command" => "cmd",
+            _ => return None,
+        };
+        let v: serde_json::Value = serde_json::from_slice(args).ok()?;
+        Some(v[key].as_str()?.to_owned())
+    }
+
     fn start_ticks(stat: &str, parent: u32) -> Option<u64> {
         let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
         if fields.nth(1)?.parse::<u32>().ok()? != parent {
@@ -119,7 +134,13 @@ mod linux {
         if argv.len() > 131072 {
             return None;
         }
-        let cmd = shell(&argv)?;
+        let external;
+        let cmd = if let Some(cmd) = shell(&argv) {
+            cmd
+        } else {
+            external = tool_command(&argv)?;
+            &external
+        };
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         if hz <= 0 {
             return None;
@@ -223,6 +244,17 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn json_tool_argv_requires_complete_known_invocation() {
+            let script = b"/bin/sh\0/tmp/bin/shell\0{\"command\":\"pwd\"}\0";
+            assert_eq!(tool_command(script).as_deref(), Some("pwd"));
+            assert_eq!(tool_command(b"exec_command\0{\"cmd\":\"pwd\"}\0").as_deref(), Some("pwd"));
+            assert!(tool_command(&script[..script.len()-1]).is_none());
+            assert!(tool_command(b"shell\0{\0").is_none());
+            assert!(tool_command(b"other\0{\"command\":\"pwd\"}\0").is_none());
+        }
+
         #[test]
         fn reject_truncated_argv_and_unrelated_processes() {
             assert_eq!(shell(b"/bin/bash\0-lc\0echo x\0"), Some("echo x"));

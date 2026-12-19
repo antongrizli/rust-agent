@@ -76,13 +76,13 @@ expected = Counter({
     ("CLIENT", "qdrant.Points/Search"): 1, ("CLIENT", "SELECT products"): 1,
     ("CLIENT", "SELECT orders"): 1, ("CLIENT", "GET"): 2, ("CLIENT", "SET"): 1,
     ("CLIENT", "SELECT accounts"): 1, ("CLIENT", "find reviews"): 1,
-    ("CLIENT", "SELECT metrics"): 1, ("CLIENT", "MEMCACHED GET"): 1,
-    ("CLIENT", "chat gpt-4o"): 1, ("CLIENT", "S3.PutObject"): 1,
+    ("CLIENT", "SELECT system.local"): 1, ("CLIENT", "SELECT metrics"): 1, ("CLIENT", "MEMCACHED GET"): 1,
+    ("CLIENT", "POST"): 1, ("CLIENT", "chat gpt-4o"): 1, ("CLIENT", "S3.PutObject"): 1,
     ("CLIENT", "AzureBlob.PUT"): 1, ("CLIENT", "graphql mutation CreateOrder"): 1,
     ("PRODUCER", "PubSub.publish"): 1, ("PRODUCER", "ws send /ws/stream"): 1,
     ("CONSUMER", "ws receive /ws/stream"): 1, ("INTERNAL", "memory.large_alloc"): 1,
 })
-for topic, count in [("orders.events", 4), ("alerts.new", 1), ("jobs.ex", 1)]:
+for topic, count in [("orders.events", 4), ("alerts.new", 2), ("jobs.ex", 2)]:
     expected["PRODUCER", topic + " publish"] = 1
     expected["CONSUMER", topic + " receive"] = count
 actual = Counter((s["kind"], s["name"]) for s in spans if s is not root)
@@ -91,6 +91,8 @@ for span in spans:
     if span is root:
         continue
     parent = root
+    if span["name"] == "chat gpt-4o":
+        parent, = [s for s in spans if s["kind"] == "CLIENT" and s["name"] == "POST"]
     if span["name"].endswith(" receive"):
         publish = span["name"].removesuffix(" receive") + " publish"
         parent, = [s for s in spans if s["name"] == publish]

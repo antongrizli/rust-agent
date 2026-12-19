@@ -190,8 +190,49 @@ fn parse() -> Result<Opts, String> {
 
 // Recognize a single client invocation by its runtime and command shape.
 // The executable may be renamed or reached through a wrapper/symlink.
-fn single_command(role: Role, subcommand: Option<&str>, tokio: bool, reqwest: bool) -> bool {
-    role != Role::Server && tokio && reqwest && matches!(subcommand, Some("exec" | "e"))
+fn single_command(role: Role, subcommand: Option<&str>, tokio: bool, reqwest: bool, prompt: bool) -> bool {
+    role != Role::Server && tokio && reqwest && (matches!(subcommand, Some("exec" | "e")) || (subcommand == Some("run") && prompt))
+}
+
+// A positional prompt may follow client options. Do not classify a daemon
+// or a management subcommand as a one-shot invocation.
+fn prompt_cli<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut positional = false;
+    let mut options = true;
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if options {
+            match arg.split('=').next().unwrap_or("") {
+                "--" => {
+                    options = false;
+                    continue;
+                }
+                "--serve" | "--server" | "--listen" | "--bind" | "--port" | "--daemon"
+                | "--help" | "--version" => return false,
+                "-m" | "--model" | "-r" | "--role" | "--prompt" | "--config" => {
+                    skip_value = !arg.contains('=');
+                    continue;
+                }
+                _ if arg.starts_with('-') => continue,
+                _ => {}
+            }
+        }
+        if !positional
+            && options
+            && matches!(
+                arg,
+                "serve" | "server" | "daemon" | "listen" | "start" | "app-server" | "run"
+            )
+        {
+            return false;
+        }
+        positional |= !arg.is_empty();
+    }
+    positional
 }
 
 fn sig_name(sig: i32) -> &'static str {
@@ -528,14 +569,40 @@ fn main() -> ExitCode {
         Some(args) => args.get(1).and_then(|a| a.to_str()),
         None => o.cmd.get(1).map(String::as_str),
     };
-    let cli = env::var("RUST_AGENT_CLI_ROOT")
-        .map_or_else(|_| single_command(o.role, subcommand, has_tokio, marker("reqwest::")), |v| v == "1");
+    let prompt_option = |arg: &str| matches!(arg.split('=').next(), Some("--text" | "--instructions" | "--recipe" | "--with-builtin" | "--no-session"));
+    let run_prompt = subcommand == Some("run") && match &o.original_argv {
+        Some(args) => args.iter().skip(2).take_while(|a| *a != "--").any(|a| a.to_str().is_some_and(prompt_option)),
+        None => o.cmd.iter().skip(2).take_while(|a| a.as_str() != "--").any(|a| prompt_option(a)),
+    };
+    let positional = marker("/chat/completions")
+        && marker("tool_calls")
+        && marker("no-stream")
+        && match &o.original_argv {
+            Some(args) => prompt_cli(args.iter().skip(1).filter_map(|s| s.to_str())),
+            None => prompt_cli(o.cmd.iter().skip(1).map(String::as_str)),
+        };
+    let cli = env::var("RUST_AGENT_CLI_ROOT").map_or_else(
+        |_| {
+            single_command(
+                o.role,
+                subcommand,
+                has_tokio,
+                marker("reqwest::"),
+                run_prompt,
+            ) || (positional && o.role != Role::Server && has_tokio && marker("reqwest::"))
+        },
+        |v| v == "1",
+    );
     let mut cli_root = cli.then(|| {
         let mut root = stream::cli_root(&svc_name, now_ns() as u64);
         root.trace_flags = u8::from(sampler.should_sample(&root));
         root
     });
     let mut cmd = Command::new(&target);
+    cmd.env_remove("RUST_AGENT_CAPTURE_CHAT");
+    if sensors.http_client && sensors.roles.enabled("openai") {
+        cmd.env("RUST_AGENT_CAPTURE_CHAT", "1");
+    }
     cmd.env_remove("RUST_AGENT_CLI_TRACE_ID");
     if let Some(root) = &cli_root {
         cmd.env("RUST_AGENT_CLI_TRACE_ID", format!("{}-{:02x}", root.trace_id, root.trace_flags));
@@ -1139,13 +1206,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn positional_prompts_exclude_server_and_option_values() {
+        assert!(prompt_cli(["-S", "execute tool"].into_iter()));
+        assert!(prompt_cli(["--model=lab", "hello"].into_iter()));
+        assert!(prompt_cli(["--", "--serve"].into_iter()));
+        assert!(!prompt_cli(["--model", "lab"].into_iter()));
+        assert!(!prompt_cli(["--serve", "localhost"].into_iter()));
+        assert!(!prompt_cli(["hello", "--serve=localhost"].into_iter()));
+        assert!(!prompt_cli(["server", "start"].into_iter()));
+    }
+
+
+    #[test]
     fn single_command_detection_uses_runtime_and_invocation() {
-        assert!(single_command(Role::Auto, Some("exec"), true, true));
-        assert!(single_command(Role::Auto, Some("e"), true, true));
-        assert!(!single_command(Role::Auto, Some("exec"), false, true));
-        assert!(!single_command(Role::Auto, Some("exec"), true, false));
-        assert!(!single_command(Role::Server, Some("exec"), true, true));
-        assert!(!single_command(Role::Auto, Some("app-server"), true, true));
+        assert!(single_command(Role::Auto, Some("run"), true, true, true));
+        assert!(!single_command(Role::Auto, Some("run"), true, true, false));
+        assert!(!single_command(Role::Server, Some("run"), true, true, true));
+        assert!(single_command(Role::Auto, Some("exec"), true, true, false));
+        assert!(single_command(Role::Auto, Some("e"), true, true, false));
+        assert!(!single_command(Role::Auto, Some("exec"), false, true, false));
+        assert!(!single_command(Role::Auto, Some("exec"), true, false, false));
+        assert!(!single_command(Role::Server, Some("exec"), true, true, false));
+        assert!(!single_command(Role::Auto, Some("app-server"), true, true, false));
         assert_eq!(sig_name(31), "SIGSYS");
     }
 

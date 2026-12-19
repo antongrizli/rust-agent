@@ -15,6 +15,7 @@ static inline ssize_t raw_write(int fd, const void *buf, size_t len)
 #include "tls_rings.h"
 #include "peer_cache.h"
 #include "http_status.h"
+#include "chat_http.h"
 #include "h2_vectored.h"
 #include "cql_rows.h"
 #include "quic_ids.h"
@@ -211,6 +212,11 @@ static void test_lmdb_commit(void)
 int main(void)
 {
     test_lmdb_commit();
+    const uint8_t chat[] = "POST /v1/chat/completions?x=a HTTP/1.1\r\n";
+    assert(chat_post(chat, sizeof(chat)-1));
+    for (size_t i=0; i<29; ++i) assert(!chat_post(chat,i));
+    const uint8_t unrelated[] = "POST /other?x=/chat/completions HTTP/1.1\r\n";
+    assert(!chat_post(unrelated, sizeof(unrelated)-1));
     const uint8_t headers[] = "POST /v1/traces HTTP/1.1\r\nContent-Type: application/x-protobuf\r\n\r\n";
     for (size_t split=1; split < sizeof headers-1; ++split) {
         unsigned state = header_fragment(0, headers, split);

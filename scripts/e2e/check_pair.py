@@ -188,15 +188,16 @@ def verify_retry(spans):
 
 def verify_matrix(spans, origin):
     verify_ids(spans)
-    assert len(spans) == 72
+    assert len(spans) == 73
     local = [s for s in spans if s["service.name"] == "AB"[origin]]
     remote = [s for s in spans if s["service.name"] == "BA"[origin]]
     root, = [s for s in local if s["kind"] == "SERVER"]
     assert path(root) == "/matrix" and root["trace_id"] == TRACE
     assert root["parent_span_id"] == "aaaaaaaaaaaaaaaa"
+    chat_http, = [s for s in local if s["name"] == "POST" and s["kind"] == "CLIENT"]
     for s in local:
         if s is not root:
-            link(s, root)
+            link(s, chat_http if s["name"] == "chat gpt-4o" else root)
 
     # Every pair of multiplexed streams uses the same IDs on two sockets.
     for fd in (22, 23):
@@ -215,7 +216,7 @@ def verify_matrix(spans, origin):
     expected = Counter([
         "DNS peer.test", "qdrant.Points/Search", "orders.events publish", "alerts.new publish", "jobs.ex publish",
         "SELECT products", "SELECT orders", "GET", "SET", "SELECT accounts", "find reviews",
-        "SELECT metrics", "SELECT system.local", "MEMCACHED GET", "chat gpt-4o", "GET", "ws send /ws/stream",
+        "SELECT metrics", "SELECT system.local", "MEMCACHED GET", "POST", "chat gpt-4o", "GET", "ws send /ws/stream",
         "ws receive /ws/stream", "S3.PutObject", "PubSub.publish", "AzureBlob.PUT",
         "graphql mutation CreateOrder",
     ])

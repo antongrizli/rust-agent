@@ -9,9 +9,9 @@ musl, another CPU or another version of the same crate.
 
 ## Reading the December 2026 snapshot
 
-The primary suite passed 19 of 19 fixtures across 33 libraries. Its receipts
-predate the fixes below. The additional diagnostics use development builds
-after 0.1.4 on an ARM64 Docker engine. The AMD64 static check also runs
+The primary suite passed 19 of 19 fixtures across 33 libraries. The primary
+suite and additional diagnostics use local 0.1.5 builds on an ARM64
+Docker engine. The AMD64 static check also runs
 in a separate guest with an x86-64 kernel.
 
 | Check | ARM64 | AMD64 | Observed result |

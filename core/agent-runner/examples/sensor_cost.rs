@@ -176,7 +176,7 @@ fn cases() -> Vec<Case> {
             "0x3",
             &["DNS api.openai.com", "DNS missing.invalid"][..],
         ),
-        ("genai", "fd:71", &["chat gpt-4o"]),
+        ("genai", "fd:71", &["POST"]),
         // The upgrade subtree includes both message spans.
         ("websocket", "fd:72", &["GET"]),
         ("s3", "fd:73", &["S3.PutObject"]),
@@ -281,7 +281,7 @@ fn isolated_and_combined() {
         let n = c.check();
         assert!(n > 0);
         if c.name == "all" {
-            assert_eq!(n, 67);
+            assert_eq!(n, 68);
         }
     }
 }
