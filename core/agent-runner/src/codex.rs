@@ -46,6 +46,7 @@ pub struct Rollout {
     pending: Vec<u8>,
     skipping: bool,
     turn: Option<Turn>,
+    provider: Option<Value>,
 }
 
 // Only text parts from user and final assistant items are eligible for export.
@@ -181,6 +182,11 @@ impl Turn {
                 }
                 let args = p.get("arguments").unwrap_or(&p["input"]);
                 let index = self.tool(&p["name"], now, now, args, &Value::Null);
+                let attributes = &mut self.spans[index].attributes;
+                if let Some(call) = crate::decoders::responses::label(&p["call_id"]) {
+                    attributes.insert("gen_ai.tool.call.id".into(), json!(call));
+                }
+                attributes.insert("gen_ai.tool.type".into(), json!("function"));
                 self.calls.insert(call.to_owned(), index);
             }
             Some("function_call_output" | "custom_tool_call_output") => {
@@ -194,6 +200,40 @@ impl Turn {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn record_usage(root: &mut SpanRecord, payload: &Value) {
+    // The rollout stores a cumulative snapshot for this turn alongside each
+    // individual response. Replacing the snapshot avoids counting retries twice.
+    for (field, attribute) in [
+        ("input_tokens", "gen_ai.usage.input_tokens"),
+        ("output_tokens", "gen_ai.usage.output_tokens"),
+        (
+            "cached_input_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
+        ),
+        (
+            "cache_write_input_tokens",
+            "gen_ai.usage.cache_creation.input_tokens",
+        ),
+        (
+            "reasoning_output_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
+        ),
+        ("total_tokens", "gen_ai.usage.total_tokens"),
+    ] {
+        if let Some(count) = payload["turn_token_usage"][field].as_u64() {
+            root.attributes.insert(attribute.into(), json!(count));
+        }
+    }
+    for (field, attribute) in [
+        ("model", "gen_ai.response.model"),
+        ("response_id", "gen_ai.response.id"),
+    ] {
+        if let Some(value) = payload.get(field).filter(|v| v.is_string()) {
+            root.attributes.insert(attribute.into(), value.clone());
         }
     }
 }
@@ -287,6 +327,10 @@ impl Rollout {
     fn event(&mut self, row: &Value, service: &str, since: u64) -> Option<Vec<SpanRecord>> {
         let p = &row["payload"];
         let now = timestamp(row["timestamp"].as_str()?)?;
+        if row["type"] == "session_meta" {
+            self.provider = p.get("model_provider").cloned();
+            return None;
+        }
         if now < since {
             return None;
         }
@@ -298,7 +342,7 @@ impl Rollout {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}{}", id(), id()));
             let previous = self.finish(now, "interrupted");
-            let root = SpanRecord {
+            let mut root = SpanRecord {
                 service_name: service.into(),
                 trace_id: trace,
                 span_id: id(),
@@ -315,6 +359,14 @@ impl Rollout {
                     ("gen_ai.agent.name".into(), json!("Codex")),
                 ]),
             };
+            if let Some(provider) = &self.provider {
+                root.attributes
+                    .insert("gen_ai.provider.name".into(), provider.clone());
+            }
+            if let Some(window) = p["model_context_window"].as_u64() {
+                root.attributes
+                    .insert("gen_ai.request.model_context_window".into(), json!(window));
+            }
             self.turn = Some(Turn {
                 turn_id,
                 spans: vec![root],
@@ -330,7 +382,17 @@ impl Rollout {
             return None;
         }
         let root = &mut turn.spans[0];
+        if row["type"] == "token_usage_record" {
+            if p["turn_id"].as_str() == Some(turn.turn_id.as_str()) {
+                record_usage(root, p);
+            }
+            return None;
+        }
         if row["type"] == "turn_context" {
+            if let Some(effort) = p.get("effort").filter(|v| v.is_string()) {
+                root.attributes
+                    .insert("gen_ai.request.reasoning_effort".into(), effort.clone());
+            }
             root.attributes
                 .insert("gen_ai.request.model".into(), p["model"].clone());
             return None;
@@ -344,6 +406,10 @@ impl Rollout {
         }
         match p["type"].as_str()? {
             "task_complete" => {
+                if let Some(ms) = p["time_to_first_token_ms"].as_u64() {
+                    root.attributes
+                        .insert("agent.gen_ai.ttft_ms".into(), json!(ms));
+                }
                 if self.capture_messages
                     && let Some(text) = p["last_agent_message"].as_str().filter(|s| !s.is_empty())
                 {
@@ -406,6 +472,16 @@ impl Rollout {
                         .or_else(|| item.get("aggregated_output"))
                         .unwrap_or(&item["output"]);
                     let index = turn.tool(name, start, now, args, result);
+                    if let Some(id) = crate::decoders::responses::label(&item["id"]) {
+                        turn.spans[index]
+                            .attributes
+                            .insert("gen_ai.tool.call.id".into(), json!(id));
+                    }
+                    if item["type"] == "Extension" {
+                        turn.spans[index]
+                            .attributes
+                            .insert("gen_ai.tool.type".into(), json!("extension"));
+                    }
                     if item["status"] == "failed"
                         || item["exit_code"].as_i64().is_some_and(|n| n != 0)
                     {
@@ -439,6 +515,33 @@ mod tests {
     const START: &str = r#"{"timestamp":"2026-12-18T19:26:17.771Z","type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}
 {"timestamp":"2026-12-18T19:26:17.835Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"a","item":{"type":"UserMessage","content":"TEST_SECRET"}}}
 "#;
+
+    #[test]
+    fn rollout_usage_keeps_zeroes_and_ignores_thread_totals() {
+        let mut decoder = Rollout::default();
+        let mut spans = Vec::new();
+        decoder.push(START.as_bytes(), "test", 0, |_| panic!());
+        let usage = json!({
+            "timestamp":"2026-12-18T19:26:17.900Z","type":"token_usage_record",
+            "payload":{"turn_id":"a","turn_token_usage":{"input_tokens":10,"output_tokens":0,
+                "cached_input_tokens":0,"reasoning_output_tokens":-1},
+                "thread_token_usage":{"input_tokens":900},"private":"TEST_SECRET"}
+        });
+        for part in format!("{usage}\n").as_bytes().chunks(4) {
+            decoder.push(part, "test", 0, |batch| spans.extend(batch));
+        }
+        assert!(spans.is_empty());
+        let spans = decoder
+            .finish(1_797_621_978_000_000_000, "interrupted")
+            .unwrap();
+        let attributes = &spans[0].attributes;
+        assert_eq!(attributes["gen_ai.usage.input_tokens"], 10);
+        assert_eq!(attributes["gen_ai.usage.output_tokens"], 0);
+        assert_eq!(attributes["gen_ai.usage.cache_read.input_tokens"], 0);
+        assert_eq!(attributes["gen_ai.usage.total_tokens"], 10);
+        assert!(!attributes.contains_key("gen_ai.usage.reasoning.output_tokens"));
+        assert!(!format!("{spans:?}").contains("TEST_SECRET"));
+    }
 
     #[test]
     fn split_reads_and_crash_drain_once() {

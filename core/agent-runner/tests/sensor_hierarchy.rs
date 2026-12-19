@@ -635,6 +635,17 @@ fn chat_relay_links_forwarded_request_without_fabricating_execution() {
 #[test]
 fn codex_turn_links_request_tool_and_response() {
     let sc = fixtures::scenario_codex(BASE_WALL_NS, "codex");
+    let root = &sc.spans[0].attributes;
+    for (field, count) in [
+        ("input_tokens",13),("output_tokens",4),("cache_read.input_tokens",3),
+        ("cache_creation.input_tokens",2),("reasoning.output_tokens",1),("total_tokens",17),
+    ] {
+        assert_eq!(root[&format!("gen_ai.usage.{field}")], count);
+    }
+    assert_eq!(root["gen_ai.provider.name"], "openai");
+    assert_eq!(root["gen_ai.response.id"], "resp_recorded");
+    assert_eq!(root["gen_ai.response.model"], "test-model");
+    assert_eq!(root["agent.gen_ai.ttft_ms"], 24.0);
     for (key, content) in [("gen_ai.input.messages", "Weather?"), ("gen_ai.output.messages", "Cloudy")] {
         assert!(sc.spans[0].attributes[key].as_str().unwrap().contains(content));
     }

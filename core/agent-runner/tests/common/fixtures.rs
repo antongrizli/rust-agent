@@ -2756,6 +2756,11 @@ pub fn scenario_relay(base: u128, service: &str) -> SensorScenario {
 pub fn scenario_codex(base: u128, service: &str) -> SensorScenario {
     let mut decoder = agent_runner::codex::Rollout::new(true).with_tools(true);
     let mut spans = Vec::new();
+    for row in [
+        serde_json::json!({"timestamp":"2026-12-18T19:26:16.900Z","type":"session_meta","payload":{"model_provider":"openai","creator_account_id":"TEST_SECRET"}}),
+    ] {
+        decoder.push(format!("{row}\n").as_bytes(), service, 0, |batch| spans.extend(batch));
+    }
     for (ms, event, item) in [
         (0, "task_started", ""),
         (10, "item_completed", "UserMessage"),
@@ -2763,10 +2768,22 @@ pub fn scenario_codex(base: u128, service: &str) -> SensorScenario {
         (30, "item_completed", "AgentMessage"),
         (40, "task_complete", ""),
     ] {
+        if event == "task_complete" {
+            for (id, input) in [("turn", 5), ("turn", 13), ("wrong-turn", 999)] {
+                let row = serde_json::json!({
+                    "timestamp":"2026-12-18T19:26:17.035Z","type":"token_usage_record",
+                    "payload":{"turn_id":id,"response_id":"resp_recorded","model":"test-model",
+                        "turn_token_usage":{"input_tokens":input,"output_tokens":4,"cached_input_tokens":3,
+                            "cache_write_input_tokens":2,"reasoning_output_tokens":1,"total_tokens":input+4},
+                        "thread_token_usage":{"input_tokens":99999},"account_id":"TEST_SECRET"}
+                });
+                decoder.push(format!("{row}\n").as_bytes(), service, 0, |batch| spans.extend(batch));
+            }
+        }
         let row = serde_json::json!({
             "timestamp": format!("2026-12-18T19:26:17.{ms:03}Z"),
             "type": "event_msg",
-            "payload": {"type": event, "turn_id": "turn", "thread_id": "thread",
+            "payload": {"type": event, "turn_id": "turn", "thread_id": "thread", "time_to_first_token_ms": 24,
                 "item": {"type": item, "kind": "web.search", "phase": "final_answer",
                     "action": {"type":"search","query":"weather London","token":"TEST_SECRET"},
                     "results": [{"snippet":"Cloudy"}],

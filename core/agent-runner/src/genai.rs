@@ -12,13 +12,19 @@ fn field(key: &str, v: &Value) -> Option<(&'static str, Value)> {
         "provider.name" => "gen_ai.provider.name",
         "operation.name" => "gen_ai.operation.name",
         "request.model" => "gen_ai.request.model",
+        "response.id" => "gen_ai.response.id",
+        "request.reasoning_effort" => "gen_ai.request.reasoning_effort",
+        "request.model_context_window" => "gen_ai.request.model_context_window",
         "response.model" => "gen_ai.response.model",
         "agent.name" => "gen_ai.agent.name",
         "conversation.id" => "gen_ai.conversation.id",
+        "tool.call.id" => "gen_ai.tool.call.id",
+        "tool.type" => "gen_ai.tool.type",
         "tool.name" => "gen_ai.tool.name",
         "usage.input_tokens" | "usage.prompt_tokens" => "gen_ai.usage.input_tokens",
         "usage.output_tokens" | "usage.completion_tokens" => "gen_ai.usage.output_tokens",
         "usage.total_tokens" => "gen_ai.usage.total_tokens",
+        "usage.cache_creation.input_tokens" => "gen_ai.usage.cache_creation.input_tokens",
         "usage.cache_read.input_tokens" => "gen_ai.usage.cache_read.input_tokens",
         "usage.reasoning.output_tokens" => "gen_ai.usage.reasoning.output_tokens",
         "response.time_to_first_token" => "gen_ai.response.time_to_first_token",
@@ -30,7 +36,11 @@ fn field(key: &str, v: &Value) -> Option<(&'static str, Value)> {
         "agent.gen_ai.tool_calls" => "agent.gen_ai.tool_calls",
         _ => return None,
     };
-    let value = if name.contains(".usage.") || name == "agent.gen_ai.tool_calls" {
+    let value = if name.contains(".usage.")
+        || matches!(
+            name,
+            "agent.gen_ai.tool_calls" | "gen_ai.request.model_context_window"
+        ) {
         json!(v.as_u64().or_else(|| v.as_str()?.parse().ok())?)
     } else if name.contains(".time_to_") || name.ends_with("ttft_ms") {
         let n = v.as_f64().or_else(|| v.as_str()?.parse().ok())?;

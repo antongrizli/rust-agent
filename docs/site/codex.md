@@ -87,6 +87,10 @@ To disable turn capture entirely, set `RUST_AGENT_CODEX=false` or use `RUST_AGEN
 
 Open [Jaeger](http://localhost:16686), select service **codex-genai** and operation **invoke_agent Codex**, then click **Find Traces**. Open a trace and select a span to see its **GenAI** tab. Select any screenshot below to open it at full size.
 
+### Inspect model and token usage
+
+On the root span, open **Details → Attributes** for input, output, cached input, cache-write, reasoning and total token counts when Codex records them. The agent uses the final reported usage snapshot for that turn. It also exposes the provider, requested model, final response model and ID, context window, reasoning effort and time to first token when present. Input tokens account for model context and can exceed the tokens in the visible prompt.
+
 ### Read the question and final answer
 
 Select **invoke_agent Codex**. The **Conversation** section shows the user’s question and the final reply together. Here the answer links to a Met Office forecast. You can check that link against the search results in the same trace.
