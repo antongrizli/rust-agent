@@ -91,8 +91,21 @@ pub fn select(f: &Facts, mode: Mode) -> Vec<Strategy> {
     out
 }
 
+// Rosetta executes translated system calls on the ARM kernel. The x86
+// static sensor requires an x86 kernel ABI for its seccomp/SIGSYS path.
+pub fn rosetta_mapping(maps: &str) -> bool {
+    maps.lines().any(|line| line.split_whitespace().last() == Some("/run/rosetta/rosetta"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_rosetta_runtime_mapping_rules_out_static_capture() {
+        assert!(super::rosetta_mapping("1000-2000 r-xp 0 00:01 2 /run/rosetta/rosetta\n"));
+        assert!(!super::rosetta_mapping("1000-2000 r-xp 0 00:01 2 /app/rosetta\n"));
+        assert!(!super::rosetta_mapping(""));
+    }
+
     use super::*;
 
     fn dynamic() -> Facts {

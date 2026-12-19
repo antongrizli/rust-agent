@@ -7,19 +7,19 @@ A successful HTTP pair on Tokio only establishes the operations listed in that r
 It gives no guarantee for arbitrary task migration, TLS, a different compiler,
 musl, another CPU or another version of the same crate.
 
-## Reading the December 18, 2026 snapshot
+## Reading the December 2026 snapshot
 
-The primary suite passed 19 of 19 fixtures across 33 libraries. The separate
-diagnostics linked 19 of 22 cases. The primary and platform receipts predate
-the worker fix. Only the worker and storage measurements were refreshed with
-the updated agent. AMD64 ran under emulation on an ARM64 Docker engine.
+The primary suite passed 19 of 19 fixtures across 33 libraries. Its receipts
+predate the fixes below. The additional diagnostics use development builds
+after 0.1.4 on an ARM64 Docker engine. The AMD64 static check also runs
+in a separate guest with an x86-64 kernel.
 
 | Check | ARM64 | AMD64 | Observed result |
 |---|---|---|---|
 | Rayon 1.12.0 and crossbeam-channel 0.5.17 | Linked | Linked | HTTP CLIENT → HTTP SERVER → Redis GET |
 | parking_lot 0.12.5 | Linked | Linked | HTTP CLIENT → HTTP SERVER → lock.contention, about 100 ms |
-| heed 0.22.1 | Missing | Missing | The LMDB write and read succeeded. Only HTTP spans were captured. |
-| Static musl | Linked | Launch failed | AMD64 returned EINVAL under emulation. Native AMD64 remains unverified. |
+| heed 0.22.1 | Linked | Linked | HTTP CLIENT → HTTP SERVER → LMDB COMMIT |
+| Static musl | Linked | Linked in QEMU | Rosetta alone runs the application without static capture. |
 
 The queue and mutex checks passed in both `auto` and `on` modes with unchanged
 stripped binaries. The [recorded measurements](measurements/) include SHA-256
@@ -79,7 +79,7 @@ scripts use the bundles under `target/dist`. The primary suite uses
 ```sh
 RUST_AGENT_ARCH=arm64 sh build-release.sh
 RUST_AGENT_ARCH=amd64 sh build-release.sh
-sh compatibility/profiles.sh
+STATIC_AMD64_VM=1 sh compatibility/profiles.sh
 RUST_AGENT_ARCH=arm64 sh compatibility/workers.sh
 RUST_AGENT_ARCH=amd64 sh compatibility/workers.sh
 ```
@@ -129,8 +129,41 @@ excludes sequence counters above 2. If the read fails the event is retained.
 | unlinked | The operation exists but its parent or trace ID differs. |
 | missing | Only the HTTP pair is present. |
 | unexpected | The count, operation or HTTP tree differs from the fixture contract. |
+| unsupported (Rosetta) | Application exited successfully without static capture. |
 | launch failed | The baseline succeeded but the instrumented run did not complete successfully. |
 | stale | The fixture or collection code has changed since measurement. |
+
+## Static AMD64 on ARM64
+
+The extra run requires `qemu-system-x86_64` and `cpio` on the host. Omit
+`STATIC_AMD64_VM=1` for Docker-only results. [The VM script](static-vm.sh)
+boots a disposable Alpine kernel with loopback only. It copies the stripped
+binary from the Docker run, checks its SHA-256 inside the guest before and
+after execution and applies the same four-span verifier. The direct Docker
+row remains separate.
+
+Under Docker Desktop Rosetta, `execveat(AT_EMPTY_PATH)` on a close-on-exec
+memfd returned ENOENT. Wrapping that error as a string inside `pre_exec`
+lost the errno and surfaced EINVAL. Retrying through procfs was unreliable.
+Even when the translated process ran, its system calls reached an ARM64
+kernel. The static filter requires an x86-64 syscall ABI and SIGSYS context.
+The launcher now detects the Rosetta mapping, warns on stderr and records
+`static_memfd_unsupported_rosetta` in metadata. A zero exit in this mode
+establishes application startup only. The VM test complements the
+[native AMD64 Alpine CI test](https://github.com/antongrizli/rust-agent/actions/runs/50321848805).
+
+## LMDB scope
+
+The stripped heed 0.22.1 fixture embeds LMDB through lmdb-master-sys 0.2.6.
+There is no socket protocol or dynamically imported transaction function.
+The glibc preload sensor recognizes the default 64-bit LMDB metadata write
+by its length, page offset, synchronous write-only descriptor and `/data.mdb`
+suffix via procfs. This heuristic can miss alternate layouts and sync modes,
+or match another writer with the same pattern. Duration covers the final
+metadata write only. A short or failed write produces an error span.
+Keys, values and file paths are never included in the event.
+The fixture independently verifies the subsequent mapped read.
+Set `RUST_AGENT_SENSORS=disable:lmdb` to disable capture.
 
 ## Reading results
 

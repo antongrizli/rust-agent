@@ -57,7 +57,10 @@ def classify(name, spans):
             found = (op["kind"] == "INTERNAL" and op["name"] == "lock.contention"
                      and attrs.get("os.mutex.wait_ms", 0) >= 40)
         elif name == "heed":
-            found = attrs.get("db.system") == "lmdb"
+            found = (op["kind"] == "CLIENT" and op["name"] == "LMDB COMMIT"
+                     and op.get("status") == "UNSET" and attrs.get("db.system") == "lmdb"
+                     and attrs.get("db.operation.name") == "COMMIT"
+                     and "db.query.text" not in attrs)
         else:
             found = (op["kind"] == "CLIENT" and attrs.get("db.system") == "redis"
                      and attrs.get("db.operation.name") == "GET")
@@ -71,6 +74,8 @@ def fingerprint(workers):
     folder = HERE / "workers" if workers else ROOT / "experiments/runtime-matrix/std-blocking"
     paths = [HERE / "profiles.py", HERE / ("workers.sh" if workers else "profiles.sh"),
              ROOT / "docker-platform.sh", folder / "src/main.rs", folder / "Cargo.toml", folder / "Cargo.lock"]
+    if not workers:
+        paths.append(HERE / "static-vm.sh")
     return hashlib.sha256("".join(map(digest, paths)).encode()).hexdigest()
 
 
@@ -93,6 +98,10 @@ def measurement(path, arch, mode, case):
     if result == "launch failed" and (path / "stderr").exists():
         if "os error 22" in (path / "stderr").read_text():
             result = "launch failed (EINVAL)"
+    if (arch == "amd64" and mode == "musl-static" and not spans
+            and not code and meta.get("exit_code") == 0
+            and "static_memfd_unsupported_rosetta" in meta.get("limitations", [])):
+        result = "unsupported (Rosetta)"
     waits = [s["attributes"]["os.mutex.wait_ms"] for s in spans
              if s["name"] == "lock.contention" and "os.mutex.wait_ms" in s["attributes"]]
     return dict(arch=arch, mode=mode, case=case, status=result, spans=len(spans), exit=code,
@@ -109,6 +118,16 @@ def save(raw, arch=None):
     else:
         name = "platforms"
         rows = [measurement(raw / f"{a}-{m}", a, m, "std-blocking") for a in ARCHES for m in MODES]
+        path = raw / "amd64-musl-static"
+        if (path / "vm").is_dir():
+            guest = measurement(path / "vm", "amd64", "musl-static", "std-blocking")
+            kernel = (path / "vm/kernel").read_text().strip()
+            if not kernel.endswith(" x86_64") or guest["binary_sha256"] != digest(path / "std-blocking"):
+                raise ValueError("wrong VM kernel or fixture")
+            guest["kernel"] = kernel
+            guest["kernel_sha256"] = digest(path / "kernel")
+            guest["runtime"] = "QEMU system"
+            rows.append(guest)
     agents = {}
     for a in {r["arch"] for r in rows}:
         bundle = ROOT / "target/dist" / f"rust-agent-linux-{a}"

@@ -6,7 +6,7 @@ Primary suite 2026-12-18T06:16:06+00:00. **19 passed** · **0 failed** · **0 bl
 
 33 library entries across 19 fixtures. Passed scenarios cover 36 distinct versions across 33 libraries. [Library index](#library-index) · [Gaps](#gaps-in-versioned-coverage) · [Sensors](#sensor-and-test-inventory)
 
-Additional diagnostics — **19 of 22** have the expected links. [Platforms](#platform-checks) · [Workers and storage](#worker-and-storage-checks)
+Additional diagnostics — **22 of 23** have the expected links. [Platforms](#platform-checks) · [Workers and storage](#worker-and-storage-checks)
 
 Only **passed** rows confirm the listed scenario on the recorded build. A version in an unrun row is a test target. Wire fixtures exercise protocols without the corresponding client crates.
 
@@ -36,20 +36,21 @@ Only **passed** rows confirm the listed scenario on the recorded build. A versio
 
 ## Platform checks
 
-Independent of the primary suite. The same stripped std-blocking fixture must produce two HTTP spans and a separate Kafka producer and consumer pair. The Docker engine architecture identifies cross-platform runs.
+Independent of the primary suite. The same stripped std-blocking fixture must produce two HTTP spans and a separate Kafka producer and consumer pair. Rosetta translates user processes only. The optional QEMU row repeats the same binary with an x86-64 kernel. Both runs count separately.
 
 | Engine | Target | Linkage | Strategy | Spans | Result |
 |---|---|---|---|---:|---|
 | aarch64 | x86_64-unknown-linux-gnu | gnu-dynamic | ld_preload, ld_preload_tls | 4 | linked |
 | aarch64 | x86_64-alpine-linux-musl | musl-dynamic | ld_preload, ld_preload_tls | 4 | linked |
-| aarch64 | x86_64-alpine-linux-musl | musl-static | — | 0 | launch failed (EINVAL) |
+| aarch64 | x86_64-alpine-linux-musl | musl-static | — | 0 | unsupported (Rosetta) |
 | aarch64 | aarch64-unknown-linux-gnu | gnu-dynamic | ld_preload, ld_preload_tls | 4 | linked |
 | aarch64 | aarch64-alpine-linux-musl | musl-dynamic | ld_preload, ld_preload_tls | 4 | linked |
 | aarch64 | aarch64-alpine-linux-musl | musl-static | static_memfd | 4 | linked |
+| aarch64 / QEMU system (7.3.9-0-virt x86_64) | x86_64-alpine-linux-musl | musl-static | static_memfd | 4 | linked |
 
 ## Worker and storage checks
 
-Each [fixture](https://github.com/antongrizli/rust-agent/blob/main/compatibility/workers/src/main.rs) handles one HTTP request. The inline control and both worker paths issue the same Redis GET. The lock case waits on a held mutex. The storage case writes and reads LMDB. **Unlinked** means the operation was captured without its expected HTTP parent. **Missing** means only the HTTP pair was observed.
+Each [fixture](https://github.com/antongrizli/rust-agent/blob/main/compatibility/workers/src/main.rs) handles one HTTP request. The inline control and both worker paths issue the same Redis GET. The lock case waits on a held mutex. The storage case verifies an LMDB COMMIT child. The mapped read is checked by the application only. **Unlinked** means the operation was captured without its expected HTTP parent. **Missing** means only the HTTP pair was observed.
 
 A linked worker operation has the HTTP SERVER span as its direct parent. See [handoff limits and reproduction](https://github.com/antongrizli/rust-agent/blob/main/compatibility/README.md#additional-platform-and-worker-measurements).
 
@@ -58,19 +59,19 @@ A linked worker operation has the HTTP SERVER span as its direct parent. See [ha
 | aarch64 | amd64 glibc | inline  | auto | 3 | — | linked |
 | aarch64 | amd64 glibc | rayon 1.12.0 | auto | 3 | — | linked |
 | aarch64 | amd64 glibc | crossbeam-channel 0.5.17 | auto | 3 | — | linked |
-| aarch64 | amd64 glibc | parking_lot 0.12.5 | auto | 3 | 100.15 | linked |
-| aarch64 | amd64 glibc | heed 0.22.1 | auto | 2 | — | missing |
+| aarch64 | amd64 glibc | parking_lot 0.12.5 | auto | 3 | 100.02 | linked |
+| aarch64 | amd64 glibc | heed 0.22.1 | auto | 3 | — | linked |
 | aarch64 | amd64 glibc | rayon 1.12.0 | on | 3 | — | linked |
 | aarch64 | amd64 glibc | crossbeam-channel 0.5.17 | on | 3 | — | linked |
-| aarch64 | amd64 glibc | parking_lot 0.12.5 | on | 3 | 100.02 | linked |
+| aarch64 | amd64 glibc | parking_lot 0.12.5 | on | 3 | 101.61 | linked |
 | aarch64 | arm64 glibc | inline  | auto | 3 | — | linked |
 | aarch64 | arm64 glibc | rayon 1.12.0 | auto | 3 | — | linked |
 | aarch64 | arm64 glibc | crossbeam-channel 0.5.17 | auto | 3 | — | linked |
-| aarch64 | arm64 glibc | parking_lot 0.12.5 | auto | 3 | 100.41 | linked |
-| aarch64 | arm64 glibc | heed 0.22.1 | auto | 2 | — | missing |
+| aarch64 | arm64 glibc | parking_lot 0.12.5 | auto | 3 | 100.52 | linked |
+| aarch64 | arm64 glibc | heed 0.22.1 | auto | 3 | — | linked |
 | aarch64 | arm64 glibc | rayon 1.12.0 | on | 3 | — | linked |
 | aarch64 | arm64 glibc | crossbeam-channel 0.5.17 | on | 3 | — | linked |
-| aarch64 | arm64 glibc | parking_lot 0.12.5 | on | 3 | 100.67 | linked |
+| aarch64 | arm64 glibc | parking_lot 0.12.5 | on | 3 | 110.07 | linked |
 
 ## Library index
 
@@ -126,7 +127,7 @@ These targets lack primary suite coverage. The separate worker table records par
 
 ## Sensor and test inventory
 
-22 registered decoders and 10 supporting components. 34 directly referenced scenarios in [38 hierarchy tests](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/sensor_hierarchy.rs). [Jaeger export](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/common/fixtures.rs) selects 30 scenarios.
+23 registered decoders and 10 supporting components. 34 directly referenced scenarios in [38 hierarchy tests](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/sensor_hierarchy.rs). [Jaeger export](https://github.com/antongrizli/rust-agent/blob/main/core/agent-runner/tests/common/fixtures.rs) selects 30 scenarios.
 
 Rust counts are literal `#[test]` declarations in the source subtree. C counts are test files. A scenario name links a decoder to one hierarchy fixture. Components are listed separately from registered decoders.
 
@@ -140,6 +141,7 @@ Rust counts are literal `#[test]` declarations in the source subtree. C counts a
 | [http3](https://github.com/antongrizli/rust-agent/blob/main/sensors/http/http3/mod.rs) | http3 | 28 | 0 | — |
 | [kafka](https://github.com/antongrizli/rust-agent/blob/main/sensors/messaging/kafka/mod.rs) | kafka | 7 | 0 | std-blocking, broker-app |
 | [kafka_codec](https://github.com/antongrizli/rust-agent/blob/main/sensors/messaging/kafka/codec.rs) | kafka | 2 | 0 | — |
+| [lmdb](https://github.com/antongrizli/rust-agent/blob/main/sensors/databases/lmdb/mod.rs) | databases_and_caches | 1 | 0 | — |
 | [memcached](https://github.com/antongrizli/rust-agent/blob/main/sensors/cache/memcached/mod.rs) | databases_and_caches | 1 | 0 | — |
 | [mongodb](https://github.com/antongrizli/rust-agent/blob/main/sensors/databases/mongodb/mod.rs) | databases_and_caches | 1 | 0 | mongo-app |
 | [mqtt](https://github.com/antongrizli/rust-agent/blob/main/sensors/messaging/mqtt/mod.rs) | mqtt_tds | 2 | 0 | mqtt-app |

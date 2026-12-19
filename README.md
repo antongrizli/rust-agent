@@ -53,10 +53,10 @@ separate glibc, dynamic musl and static musl. The [worker checks](compatibility/
 show whether Redis and lock spans retain their HTTP parent on ARM64 and AMD64.
 See [how to reproduce the measurements](compatibility/README.md).
 
-Two results need context.
+The following results apply to the development build after 0.1.4.
 
-- The x86-64 static musl fixture failed to launch with `EINVAL` on an ARM64 Docker engine. [Native AMD64 CI for 0.1.4](https://github.com/antongrizli/rust-agent/actions/runs/50321848805) passed the Alpine static PIE client/server test using `static_memfd`. The fixtures differ, so the cause of the cross-architecture failure remains open.
-- With heed 0.22.1 on both targets, the HTTP client and server spans linked successfully. The [check](compatibility/profiles.py) found no LMDB child span. Treat LMDB operations as uncovered.
+- Static AMD64 tracing needs an x86-64 Linux kernel. On ARM64, Rosetta runs the application with a warning and no static capture. The [full-system QEMU check](compatibility/README.md#static-amd64-on-arm64) verifies both HTTP and Kafka trees with the same binary.
+- On both glibc targets, heed 0.22.1 produced a linked `LMDB COMMIT` span for the synchronous metadata write. Memory-mapped reads and individual keys remain outside capture.
 
 ## HTTP overhead
 

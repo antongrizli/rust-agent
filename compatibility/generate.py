@@ -158,13 +158,29 @@ def load_profiles():
         else:
             require(path.stem == "platforms", path.name)
             expected = {(a, m, "std-blocking") for a in profiles.ARCHES for m in profiles.MODES}
-        actual = [(r["arch"], r["mode"], r["case"]) for r in data["rows"]]
+        actual = [(r["arch"], r["mode"], r["case"]) for r in data["rows"] if "runtime" not in r]
         require(sorted(expected) == sorted(actual), f"{path.name}: incomplete or duplicate cases")
+        guests = [r for r in data["rows"] if "runtime" in r]
+        require(len(guests) <= 1 and not (workers and guests), f"{path.name}: unexpected VM rows")
+        if guests:
+            guest = guests[0]
+            direct = next(r for r in data["rows"] if r["arch"] == "amd64"
+                          and r["mode"] == "musl-static" and "runtime" not in r)
+            require(guest["runtime"] == "QEMU system" and guest["kernel"].endswith(" x86_64")
+                    and re.fullmatch(r"[a-f0-9]{64}", guest["kernel_sha256"])
+                    and all(guest[k] == direct[k] for k in ("arch", "mode", "case", "binary_sha256")),
+                    "VM must repeat the same static AMD64 fixture")
         current = data["fingerprint"] == profiles.fingerprint(workers)
         for r in data["rows"]:
             require(re.fullmatch("[0-9a-f]{64}", r["binary_sha256"])
                     and data["agents"][r["arch"]]["rust-agent-run"], "missing artifact identity")
+            if r["status"] == "unsupported (Rosetta)":
+                require(not workers and "runtime" not in r and r["arch"] == "amd64"
+                        and r["mode"] == "musl-static" and r["exit"] == 0
+                        and r["spans"] == 0 and not r["strategies"], "invalid Rosetta result")
             if r["status"] == "linked":
+                if r["mode"] == "musl-static":
+                    require("static_memfd" in r["strategies"], "missing static sensor")
                 require(r["exit"] == 0 and r["spans"] == (3 if workers else 4),
                         f"{path.name}: inconsistent linked result")
             if not current:
@@ -177,18 +193,21 @@ def profile_tables(groups):
     lines = ["", "## Platform checks", "",
              "Independent of the primary suite. The same stripped std-blocking fixture must produce "
              "two HTTP spans and a separate Kafka producer and consumer pair. "
-             "The Docker engine architecture identifies cross-platform runs.", "",
+             "Rosetta translates user processes only. The optional QEMU row repeats the same binary with an x86-64 kernel. Both runs count separately.", "",
              "| Engine | Target | Linkage | Strategy | Spans | Result |",
              "|---|---|---|---|---:|---|"]
     platforms = groups.get("platforms", {})
     for row in platforms.get("rows", []):
         strategy = ", ".join(row["strategies"]) or "—"
-        lines.append(f"| {platforms['engine']} | {row['target']} | {row['mode']} | "
+        engine = platforms["engine"]
+        if "runtime" in row:
+            engine += f" / {row['runtime']} ({row['kernel']})"
+        lines.append(f"| {engine} | {row['target']} | {row['mode']} | "
                      f"{strategy} | {row['spans']} | {row['status']} |")
     lines += ["", "## Worker and storage checks", "",
               "Each [fixture](workers/src/main.rs) handles one HTTP request. "
               "The inline control and both worker paths issue the same Redis GET. "
-              "The lock case waits on a held mutex. The storage case writes and reads LMDB. "
+              "The lock case waits on a held mutex. The storage case verifies an LMDB COMMIT child. The mapped read is checked by the application only. "
               "**Unlinked** means the operation was captured without its expected HTTP parent. "
               "**Missing** means only the HTTP pair was observed.", "",
               "A linked worker operation has the HTTP SERVER span as its direct parent. "

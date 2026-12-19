@@ -4,12 +4,12 @@
       "libagent_auto.so": "f04fefba9827d0c9dcbfc01e4a68a5b6057ddc38d890289dbc501300c9f6e58e",
       "libcql_copy.so": "25b9f287c1a61bb98053548388e40cc054821d2d88728e15c015d272913f1dc0",
       "librust_agent_preload.so": "66386b49f15ca2f75eef5fd3dafdc96b20cd5ab85d71220599d44e0c95eda91c",
-      "libtls_preload.so": "254ffb609795f53df9a1d761067dfe5485b7f2355297449c7d7b69157e3d2016",
-      "libtokio_corr.so": "4324840e3fb89cda0125398d5fd6bab9b02ecc06e0faf4a47ab392a3adacf685",
+      "libtls_preload.so": "532ce9c98ed9d663ce9428d3b38cc7bf25042a073fc6c1b0cadbbaf69e294083",
+      "libtokio_corr.so": "1e0f0dce9eb2a9d0a382fbdacc0e148a08070f14d2d9ae4f64293ed29818c25d",
       "musl/librust_agent_preload.so": "398423ad525869dea7ae305ad2db0f29ba81e3f8aa5615ca54b897ed7d38f9da",
-      "musl/libtls_preload.so": "314bbb0ff03b8b2251135b5deb4274bf10be6b0a7c9741a136b500053ecdbb00",
-      "musl/libtokio_corr.so": "8ed6312c4effab0a63d97593a78eee4cf900d8814e66a487cdc76b6b47f0b0cd",
-      "rust-agent-run": "210d04aeb1a7f39a6a12fea32c2dccc8c1d8b911c27c6d71a7ff04c72fd1730a",
+      "musl/libtls_preload.so": "f6cc77d083fbd229d6019511b051880da291103a4d61c4b3668de71c8295bc51",
+      "musl/libtokio_corr.so": "46f4475a385629c553385b66a12e7fad40f222b206ae9911265d81bb00c6f7c2",
+      "rust-agent-run": "99541867fdf20cc909df40ab1e0848094bff0c49d3bda2182a7af5172000a9f5",
       "sensor-probe": "9ad9f451018a05867b76c8e93dfdab398d2f8dd5da4924d18c2ea045ca4eddf9",
       "static-sensor.bin": "8075147a81bf0f34251d709be21737a2e6a350c40a6064a8e6731a489de92bc6",
       "tower-events": "8c6e6e15f839dd7e44b3491c0df92f87a46a40804be911c0e21f798ba53957da"
@@ -18,19 +18,19 @@
       "libagent_auto.so": "bdee7ab3c79ba25ab2ae95bff4dcce2347ded0e75b647afa3f131cf54ae6ffde",
       "libcql_copy.so": "736ef37899333fcbbb3fbcbb797fe92717a8ef3df8dccb33f5c4950c13e969bf",
       "librust_agent_preload.so": "4774caf0903bcbf273c423d2542eca8162bb9df900d53091c895b6d8fff537fd",
-      "libtls_preload.so": "833620c4a01381fd0edb87dc663b8f4c7dadbfe28ec3883a2b382112efc71042",
-      "libtokio_corr.so": "e31daa124a49d1faee489f2741cc924848ab24e1b3ce57df9e81bfd6877086a3",
+      "libtls_preload.so": "ec74a9ca9c529b55fca49d33f01fabdc0a7ff111d8c275e486bf4d86bed26fbc",
+      "libtokio_corr.so": "6826df977641c36e8863561f53931a1bbbb89182008d23abfe56396d8adbbcd8",
       "musl/librust_agent_preload.so": "f1332f888c6ad60d3cea7447111cfe063f311595a3f3de903d55626b06d77271",
-      "musl/libtls_preload.so": "4150ac2f7743ae24ce73274f1830b82036ccd0a5dbe03c6431397b1a93f9ac9a",
-      "musl/libtokio_corr.so": "de27c087745d9cb9b4343556c48d39ea54bda838f987feb83773607995c51ec9",
-      "rust-agent-run": "8b1c91480a79301c3eeba7ed1c44153dec407b2979f5f1d30dbb1f8143b1bab2",
+      "musl/libtls_preload.so": "e292debbf121f18efcfbf510b5fcc0544525fff26f8996ca79a0983fb2e2e4dd",
+      "musl/libtokio_corr.so": "a1877bef6b196b04324b1b5aebdd6a7a66467bf32e699eaae3d41c20582d6889",
+      "rust-agent-run": "b0f4e733168f842438651699db24aba510c0b9d4c91bf311bfa0bd9bfa74281a",
       "sensor-probe": "1f13f6808cdfc607afa87a69647ad7ad17c69a2358926ca22effc906b4be0d8b",
       "static-sensor.bin": "562073fde9f462e06419c03e256ab9ee330af1e10fb11551402a80534fd9ccec",
       "tower-events": "2a391c9651fdbef7acf60c0112c4e36859337a711b535cda5661f2092197c272"
     }
   },
   "engine": "aarch64",
-  "fingerprint": "7af70fb9faf74b3b2f0491b40212b44cab8dedb0ba921e5a91bdd86d5663d889",
+  "fingerprint": "0a8b6d3582d052be661e76721c565a4b2afc695d2614f5501a237356d0ac934f",
   "rows": [
     {
       "arch": "amd64",
@@ -71,14 +71,14 @@
       "binary_sha256": "7a2c17af161da083f81145526b6c5f13d29eab6ed0901e2069dbd1c705ddd8f1",
       "case": "std-blocking",
       "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25) (Alpine Linux Rust 1.100.1-r0)",
-      "exit": 127,
+      "exit": 0,
       "lock_wait_ms": [],
       "mode": "musl-static",
       "spans": 0,
-      "status": "launch failed (EINVAL)",
+      "status": "unsupported (Rosetta)",
       "strategies": [],
       "target": "x86_64-alpine-linux-musl",
-      "tokio_corr": null
+      "tokio_corr": "skipped"
     },
     {
       "arch": "arm64",
@@ -129,7 +129,26 @@
       ],
       "target": "aarch64-alpine-linux-musl",
       "tokio_corr": "enabled"
+    },
+    {
+      "arch": "amd64",
+      "binary_sha256": "7a2c17af161da083f81145526b6c5f13d29eab6ed0901e2069dbd1c705ddd8f1",
+      "case": "std-blocking",
+      "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25) (Alpine Linux Rust 1.100.1-r0)",
+      "exit": 0,
+      "kernel": "7.3.9-0-virt x86_64",
+      "kernel_sha256": "e0d2b6564c86a6979191387635e362b980ae948046dc0e4c85112064245adea2",
+      "lock_wait_ms": [],
+      "mode": "musl-static",
+      "runtime": "QEMU system",
+      "spans": 4,
+      "status": "linked",
+      "strategies": [
+        "static_memfd"
+      ],
+      "target": "x86_64-alpine-linux-musl",
+      "tokio_corr": "enabled"
     }
   ],
-  "utc": "2026-12-18T06:28:15+00:00"
+  "utc": "2026-12-19T00:01:01+00:00"
 }

@@ -94,7 +94,7 @@ Restart the application after changes.
 | [Codex](codex.md) | `codex` (on), `codex_capture_messages` and `codex_capture_tools` (off) |
 | Context | `native_otel`, `traceparent_extract`, `traceparent_inject`, `tokio_corr` |
 | HTTP and TLS | `http_server`, `http_client`, `http_plain`, `tls_rustls`, `tls_openssl`, `quic`, `grpc`, `websocket` |
-| Data stores | `postgres`, `mysql`, `mongodb`, `cql`, `tds`, `sqlite`, `redis`, `memcached` |
+| Data stores | `postgres`, `mysql`, `mongodb`, `cql`, `tds`, `sqlite`, `lmdb`, `redis`, `memcached` |
 | Messaging | `nats`, `kafka`, `rabbitmq`, `mqtt` |
 | Runtime | `lock_contention`, `long_poll`, `blocking_fsync`, `large_alloc`, `rust_panic` |
 | Other | `dns`, `static_memfd`, `tower_events`, `metrics`, `crash_flush` |

@@ -451,8 +451,16 @@ fn main() -> ExitCode {
             && ring_offs["aesni_gcm_decrypt"].as_u64().is_some())
         || (ring_offs["chacha20_poly1305_seal_sse41"].as_u64().is_some()
             && ring_offs["chacha20_poly1305_open_sse41"].as_u64().is_some());
+    let pt_interp = elf["has_pt_interp"].as_bool().unwrap_or(false);
+    let translated_static = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && !pt_interp && sensors.static_memfd && static_sensor_bin.exists()
+        && matches!(sensors.mode, Mode::Auto | Mode::Preload)
+        && fs::read_to_string("/proc/self/maps").is_ok_and(|maps| strategy::rosetta_mapping(&maps));
+    if translated_static {
+        eprintln!("rust-agent-run: static_memfd unavailable under Rosetta. Running without static capture. Use an x86-64 Linux kernel for static tracing.");
+    }
     let facts = Facts {
-        pt_interp: elf["has_pt_interp"].as_bool().unwrap_or(false),
+        pt_interp,
         libc_io: (sensors.http_plain || sensors.metrics)
             && elf["libc_io_imports"].as_array().is_some_and(|a| !a.is_empty()),
         libssl: sensors.tls_openssl && libssl_name.is_some(),
@@ -473,7 +481,7 @@ fn main() -> ExitCode {
         tower_markers: sensors.tower_events && marker("tower_http::trace::on_response"),
         preload_lib: preload_lib.exists(),
         tls_preload_lib: tls_preload_lib.exists(),
-        static_sensor_blob: sensors.static_memfd && static_sensor_bin.exists(),
+        static_sensor_blob: sensors.static_memfd && static_sensor_bin.exists() && !translated_static,
         tower_bin: tool("tower-events").exists(),
     };
     let strategies = select(&facts, sensors.mode);
@@ -612,6 +620,9 @@ fn main() -> ExitCode {
             }
             if !sensors.websocket {
                 cmd.env("RUST_AGENT_DISABLE_WEBSOCKET", "1");
+            }
+            if !sensors.lmdb {
+                cmd.env("RUST_AGENT_DISABLE_LMDB", "1");
             }
             if !sensors.sqlite {
                 cmd.env("RUST_AGENT_DISABLE_SQLITE", "1");
@@ -802,7 +813,6 @@ fn main() -> ExitCode {
                         unsafe {
                             cmd.pre_exec(move || {
                                 memfd_inject::exec_memfd(memfd, &argv, &envp)
-                                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
                             });
                         }
                         let b_tls = batcher.clone();
@@ -1068,6 +1078,7 @@ fn main() -> ExitCode {
         stats.exported as usize
     };
     let mut limitations = vec!["in_process_server_to_client_async_correlation"];
+    if translated_static { limitations.push("static_memfd_unsupported_rosetta"); }
     if strategies.is_empty() { limitations.push("no_sensor_available"); }
     let mut meta = json!({
         "startup": if o.original_argv.is_some() { "ld_preload" } else { "launcher" },
@@ -1109,6 +1120,7 @@ fn main() -> ExitCode {
     for (name, enabled) in sensors.roles.settings() {
         meta["sensors"][name] = json!(enabled);
     }
+    meta["sensors"]["lmdb"] = json!(sensors.lmdb);
     meta["sensors"]["runtime_preload"] = json!(use_runtime);
     meta["sensors"]["worker_dispatch"] = json!(use_workers);
     meta["sensors"]["grpc_server"] = json!(grpc_server);

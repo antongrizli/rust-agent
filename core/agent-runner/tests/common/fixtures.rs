@@ -1265,7 +1265,11 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
         base_wall_ns,
         "0x4",
         b"SQLI 500 5 SELECT * FROM busy_cache WHERE k = 'SECRET_busy'".to_vec(),
-        srv_ctx,
+        srv_ctx.clone(),
+    )));
+    spans.extend(dec.push_parsed_line(line(
+        'W', 44_000, base_wall_ns, "0x4c4d444200000001",
+        b"LMDB 750 ok".to_vec(), srv_ctx,
     )));
 
     spans.extend(dec.push_parsed_line(line(
@@ -1297,6 +1301,7 @@ pub fn scenario_databases_and_caches(base_wall_ns: u128, service: &str) -> Senso
                 node("CLIENT", "MEMCACHED GET", vec![]),
                 node("CLIENT", "SELECT local_cache", vec![]),
                 node("CLIENT", "SELECT busy_cache", vec![]),
+                node("CLIENT", "LMDB COMMIT", vec![]),
             ],
         )],
         spans,

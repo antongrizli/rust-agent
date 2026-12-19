@@ -313,7 +313,7 @@ pub fn inject_static_elf(
     Ok(out)
 }
 
-/// Create an anonymous `memfd` containing `patched_elf` (CLOEXEC cleared so it can be exec'd).
+/// Create an anonymous `memfd` containing `patched_elf` (closed on successful exec).
 #[cfg(target_os = "linux")]
 pub fn write_memfd(patched_elf: &[u8]) -> Result<i32, String> {
     #[cfg(target_arch = "aarch64")]
@@ -354,7 +354,7 @@ pub fn write_memfd(patched_elf: &[u8]) -> Result<i32, String> {
 
 /// Execute `memfd` via `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` — works without `/proc` in `FROM scratch`.
 #[cfg(target_os = "linux")]
-pub fn exec_memfd(memfd: i32, argv: &[CString], envp: &[CString]) -> Result<(), String> {
+pub fn exec_memfd(memfd: i32, argv: &[CString], envp: &[CString]) -> std::io::Result<()> {
     #[cfg(target_arch = "aarch64")]
     const SYS_EXECVEAT: i64 = 281;
     #[cfg(target_arch = "x86_64")]
@@ -381,7 +381,7 @@ pub fn exec_memfd(memfd: i32, argv: &[CString], envp: &[CString]) -> Result<(), 
             AT_EMPTY_PATH,
         );
     }
-    Err(format!("execveat(memfd) failed: {}", std::io::Error::last_os_error()))
+    Err(std::io::Error::last_os_error())
 }
 
 #[cfg(target_os = "linux")]
@@ -421,8 +421,8 @@ pub fn write_memfd(_patched_elf: &[u8]) -> Result<i32, String> {
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-pub fn exec_memfd(_memfd: i32, _argv: &[CString], _envp: &[CString]) -> Result<(), String> {
-    Err("execveat is only supported on Linux".into())
+pub fn exec_memfd(_memfd: i32, _argv: &[CString], _envp: &[CString]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -438,6 +438,13 @@ pub fn close_fd(_fd: i32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_exec_preserves_raw_errno() {
+        let err = exec_memfd(-1, &[CString::new("test").unwrap()], &[]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
 
     fn synthetic_static_elf(e_type: u16, include_pt_phdr: bool) -> Vec<u8> {
         let mut elf = vec![0u8; 0x3000];

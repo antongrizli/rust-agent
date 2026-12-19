@@ -30,6 +30,7 @@ const COVERED_DECODERS: &[&str] = &[
     "redis",
     "runtime",
     "semantic",
+    "lmdb",
     "sqlite",
     "tokio_events",
     "websocket",
@@ -195,6 +196,11 @@ fn databases_and_caches_hierarchy() {
     assert_eq!(ch.status, "ERROR");
     assert_eq!(ch.attributes["error.type"], "400");
     assert!(!ch.attributes["db.query.text"].as_str().unwrap().contains("SECRET_CH"));
+    let commit = sc.spans.iter().find(|s| s.name == "LMDB COMMIT").unwrap();
+    assert_eq!(commit.attributes["db.system"], "lmdb");
+    assert_eq!(commit.attributes["db.operation.name"], "COMMIT");
+    assert_eq!(commit.duration_ns, 750);
+    assert!(!commit.attributes.contains_key("db.query.text"));
     let busy = sc.spans.iter().find(|s| s.name == "SELECT busy_cache").unwrap();
     assert_eq!(busy.status, "ERROR");
     assert_eq!(busy.attributes["error.type"], "SQLITE_BUSY");

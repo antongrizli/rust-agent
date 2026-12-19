@@ -38,6 +38,8 @@ pub mod runtime;
 pub mod semantic;
 #[path = "../../../../sensors/databases/sqlite/mod.rs"]
 pub mod sqlite;
+#[path = "../../../../sensors/databases/lmdb/mod.rs"]
+pub mod lmdb;
 #[path = "../../../../sensors/databases/tds/mod.rs"]
 pub mod tds;
 #[path = "../../../../sensors/runtime/tokio_events/mod.rs"]

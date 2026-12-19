@@ -426,7 +426,7 @@ static void emit_event(char dir, const uint8_t *buf, size_t len, const void *key
     int use_tls = tls_ctx.active && parent < 0;
     if (!use_tls && !use_one && blocking_fd >= 0 &&
         ((dir == 'R' && (uintptr_t)key == (0x100000000ULL | (uint32_t)blocking_fd)) ||
-         (dir == 'W' && ((len >= 5 && !memcmp(buf, "SQLI ", 5)) ||
+         (dir == 'W' && ((len >= 5 && (!memcmp(buf, "SQLI ", 5) || (uintptr_t)key == 0x4c4d444200000001ULL)) ||
                          ((uintptr_t)key >> 32 == 1 && (uint32_t)(uintptr_t)key != (uint32_t)blocking_fd)))) && blocking_active()) {
         memcpy(one_tid, blocking_ctx.trace_id, sizeof(one_tid));
         memcpy(one_sid, blocking_ctx.span_id, sizeof(one_sid));
@@ -1292,6 +1292,41 @@ static void maybe_emit_plain(char dir, int fd, const uint8_t *buf, size_t len)
     if (dir == 'W' && fd == blocking_fd && len >= 12 && !memcmp(buf, "HTTP/1.", 7)
         && (buf[9] != '1' || !memcmp(buf + 9, "101", 3)))
         expire_request(fd);
+}
+
+#include <errno.h>
+#include "lmdb_commit.h"
+
+static int enable_lmdb = 1;
+typedef ssize_t (*pwrite_fn)(int, const void *, size_t, off_t);
+static pwrite_fn real_pwrite;
+static pthread_once_t pwrite_once = PTHREAD_ONCE_INIT;
+static void resolve_pwrite(void)
+{
+    real_pwrite = (pwrite_fn)dlsym(RTLD_NEXT, "pwrite");
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
+{
+    int saved = errno;
+    pthread_once(&pwrite_once, resolve_pwrite);
+    int capture = enable_lmdb && out_fd >= 0 && lmdb_meta_write(fd, count, offset);
+    uint64_t start = capture ? now_mono_ns() : 0;
+    errno = saved;
+    ssize_t rc = real_pwrite ? real_pwrite(fd, buf, count, offset)
+                             : syscall(SYS_pwrite64, fd, buf, count, offset);
+    if (capture) {
+        saved = errno;
+        uint64_t end = now_mono_ns();
+        char rec[48];
+        int n = snprintf(rec, sizeof(rec), "LMDB %llu %s",
+                         (unsigned long long)(end >= start ? end - start : 0),
+                         rc == (ssize_t)count ? "ok" : "error");
+        if (n > 0 && (size_t)n < sizeof(rec))
+            emit_event('W', (const uint8_t *)rec, (size_t)n, (const void *)0x4c4d444200000001ULL);
+        errno = saved;
+    }
+    return rc;
 }
 
 /* ---------- 1c. In-process SQLite C ABI interposition (rusqlite / sqlx / libsql) ---------- */
@@ -2824,6 +2859,8 @@ static void agent_tls_preload_init(void)
     const char *d_ws = getenv("RUST_AGENT_DISABLE_WEBSOCKET");
     if (d_ws && d_ws[0] == '1')
         enable_websocket = 0;
+    const char *d_lmdb = getenv("RUST_AGENT_DISABLE_LMDB");
+    enable_lmdb = !d_lmdb || d_lmdb[0] != '1';
     const char *d_sq = getenv("RUST_AGENT_DISABLE_SQLITE");
     if (d_sq && d_sq[0] == '1')
         enable_sqlite = 0;

@@ -46,6 +46,7 @@
     "tds": true,
     "websocket": true,
     "sqlite": true,
+    "lmdb": true,
     "quic": true,
     "grpc": true,
     "codex": true,

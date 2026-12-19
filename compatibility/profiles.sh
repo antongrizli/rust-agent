@@ -29,6 +29,9 @@ for RUST_AGENT_ARCH in arm64 amd64; do
                     /src/experiments/runtime-matrix/std-blocking/src/main.rs -o /tmp/std-blocking
                 readelf -lW /tmp/std-blocking >"$path/headers"
                 sha256sum /tmp/std-blocking >"$path/sha"
+                if [ "$ARCH-$mode" = amd64-static ]; then
+                    cp /tmp/std-blocking "$path/std-blocking"
+                fi
                 timeout 15 /tmp/std-blocking
                 rc=0
                 timeout -k 3 30 env RUST_AGENT_BIN_DIR=/agent RUST_AGENT_CAPTURE_PLAIN_HTTP=1 \
@@ -39,5 +42,8 @@ for RUST_AGENT_ARCH in arm64 amd64; do
             done'
     done
 done
+if [ "${STATIC_AMD64_VM:-0}" = 1 ]; then
+    sh compatibility/static-vm.sh "$out/amd64-musl-static" "$PWD/target/dist/rust-agent-linux-amd64"
+fi
 python3 compatibility/profiles.py "$out"
 python3 compatibility/generate.py

@@ -1086,6 +1086,13 @@ impl LiveDecoder {
             }
             return;
         }
+        if line.conn == crate::decoders::lmdb::CHANNEL {
+            if line.parent_ctx.is_none() {
+                line.parent_ctx.clone_from(&self.cli_parent);
+            }
+            crate::decoders::lmdb::process(&line, &self.service, out, &mut |n| gen_id(&mut self.rnd_seq, n));
+            return;
+        }
         let start_out = out.len();
         if self.http_server || self.http_client {
             self.process_h1(&line, out, sdk_write, request_owner);

@@ -186,8 +186,31 @@ static void test_vectored_http1(void)
     }
 }
 
+#include <stdlib.h>
+#include "lmdb_commit.h"
+
+static void test_lmdb_commit(void)
+{
+    char dir[] = "/tmp/lmdb-test-XXXXXX", path[80];
+    assert(mkdtemp(dir));
+    snprintf(path, sizeof(path), "%s/data.mdb", dir);
+    int fd = open(path, O_CREAT | O_WRONLY | O_DSYNC, 0600);
+    assert(fd >= 0);
+    assert(lmdb_meta_write(fd, 120, 32));
+    assert(lmdb_meta_write(fd, 120, 4128));
+    assert(!lmdb_meta_write(fd, 119, 32));
+    assert(!lmdb_meta_write(fd, 120, 4096));
+    close(fd);
+    fd = open(path, O_WRONLY);
+    assert(fd >= 0 && !lmdb_meta_write(fd, 120, 32));
+    close(fd);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+    assert(!lmdb_meta_write(-1, 120, 32));
+}
+
 int main(void)
 {
+    test_lmdb_commit();
     const uint8_t headers[] = "POST /v1/traces HTTP/1.1\r\nContent-Type: application/x-protobuf\r\n\r\n";
     for (size_t split=1; split < sizeof headers-1; ++split) {
         unsigned state = header_fragment(0, headers, split);

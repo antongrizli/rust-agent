@@ -4,19 +4,19 @@
       "libagent_auto.so": "f04fefba9827d0c9dcbfc01e4a68a5b6057ddc38d890289dbc501300c9f6e58e",
       "libcql_copy.so": "25b9f287c1a61bb98053548388e40cc054821d2d88728e15c015d272913f1dc0",
       "librust_agent_preload.so": "66386b49f15ca2f75eef5fd3dafdc96b20cd5ab85d71220599d44e0c95eda91c",
-      "libtls_preload.so": "b760aa18e529f879a52c342a41c555250b5ce5185cab5b92dcd76e2ef8bcb371",
+      "libtls_preload.so": "532ce9c98ed9d663ce9428d3b38cc7bf25042a073fc6c1b0cadbbaf69e294083",
       "libtokio_corr.so": "1e0f0dce9eb2a9d0a382fbdacc0e148a08070f14d2d9ae4f64293ed29818c25d",
       "musl/librust_agent_preload.so": "398423ad525869dea7ae305ad2db0f29ba81e3f8aa5615ca54b897ed7d38f9da",
-      "musl/libtls_preload.so": "6af3fbb99ad61fab370870610d79b3de2a23f68da4d466dfa719a63c3cf861b0",
+      "musl/libtls_preload.so": "f6cc77d083fbd229d6019511b051880da291103a4d61c4b3668de71c8295bc51",
       "musl/libtokio_corr.so": "46f4475a385629c553385b66a12e7fad40f222b206ae9911265d81bb00c6f7c2",
-      "rust-agent-run": "c0aaa171a196a1ca8195e3dd549108d49863e53b9b38c80489cfe2cb2745a55c",
+      "rust-agent-run": "99541867fdf20cc909df40ab1e0848094bff0c49d3bda2182a7af5172000a9f5",
       "sensor-probe": "9ad9f451018a05867b76c8e93dfdab398d2f8dd5da4924d18c2ea045ca4eddf9",
       "static-sensor.bin": "8075147a81bf0f34251d709be21737a2e6a350c40a6064a8e6731a489de92bc6",
       "tower-events": "8c6e6e15f839dd7e44b3491c0df92f87a46a40804be911c0e21f798ba53957da"
     }
   },
   "engine": "aarch64",
-  "fingerprint": "e31f2e8653370f2f04808fd4865de9ee5abd6003dea8ed1c8137566432eee292",
+  "fingerprint": "1504dfe7548dc219fd7276d955dc2532c43a21734b3e8e8e4b88ebcc48452d7f",
   "rows": [
     {
       "arch": "amd64",
@@ -76,7 +76,7 @@
       "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
       "exit": 0,
       "lock_wait_ms": [
-        100.147459
+        100.01575
       ],
       "mode": "gnu-dynamic",
       "spans": 3,
@@ -96,8 +96,8 @@
       "exit": 0,
       "lock_wait_ms": [],
       "mode": "gnu-dynamic",
-      "spans": 2,
-      "status": "missing",
+      "spans": 3,
+      "status": "linked",
       "strategies": [
         "ld_preload",
         "ld_preload_tls"
@@ -146,7 +146,7 @@
       "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
       "exit": 0,
       "lock_wait_ms": [
-        100.024542
+        101.612583
       ],
       "mode": "gnu-dynamic",
       "spans": 3,
@@ -159,7 +159,7 @@
       "tokio_corr": "enabled"
     }
   ],
-  "utc": "2026-12-18T06:44:57+00:00",
+  "utc": "2026-12-19T00:00:24+00:00",
   "versions": {
     "crossbeam-channel": "0.5.17",
     "heed": "0.22.1",

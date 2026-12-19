@@ -24,6 +24,15 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(classify(case, self.http), "missing")
         self.assertEqual(classify("inline", []), "unexpected")
 
+    def test_heed_requires_a_successful_redacted_commit_under_server(self):
+        db = span("CLIENT", "d", "b", **{"db.system": "lmdb", "db.operation.name": "COMMIT"})
+        db.update(name="LMDB COMMIT", status="UNSET")
+        self.assertEqual(classify("heed", self.http + [db]), "linked")
+        for change in ({"status": "ERROR"}, {"kind": "SERVER"}, {"name": "GET"},
+                       {"parent_span_id": "a"}, {"trace_id": "another"},
+                       {"attributes": dict(db["attributes"], **{"db.query.text": "secret"})}):
+            self.assertNotEqual(classify("heed", self.http + [dict(db, **change)]), "linked")
+
     def test_kafka_needs_distinct_producer_and_linked_consumer(self):
         for item in self.http:
             item["attributes"]["url.path"] = "/std/ping"
@@ -41,6 +50,29 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(classify("parking_lot-on", self.http + [lock]), "unlinked")
         lock["attributes"]["os.mutex.wait_ms"] = 1
         self.assertEqual(classify("parking_lot-on", self.http + [lock]), "unexpected")
+
+    def test_guest_must_use_the_same_binary_and_static_sensor(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import profiles
+        from generate import load_profiles
+        data = json.loads((profiles.OUTPUT / "platforms.json").read_text())
+        data["rows"] = [r for r in data["rows"] if "runtime" not in r]
+        direct = next(r for r in data["rows"] if r["arch"] == "amd64" and r["mode"] == "musl-static")
+        guest = dict(direct, runtime="QEMU system", kernel="test x86_64", kernel_sha256="b"*64,
+                     status="linked", spans=4, exit=0, strategies=["static_memfd"])
+        data["rows"].append(guest)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(profiles, "OUTPUT", Path(tmp)):
+            path = Path(tmp) / "platforms.json"
+            path.write_text(json.dumps(data))
+            load_profiles()
+            for change in ({"binary_sha256": "0"*64}, {"strategies": []}, {"spans": 0}):
+                data["rows"][-1] = dict(guest, **change)
+                path.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    load_profiles()
 
     def test_profile_source_change_invalidates_only_matching_group(self):
         from unittest.mock import patch

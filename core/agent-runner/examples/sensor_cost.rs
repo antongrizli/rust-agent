@@ -281,7 +281,7 @@ fn isolated_and_combined() {
         let n = c.check();
         assert!(n > 0);
         if c.name == "all" {
-            assert_eq!(n, 66);
+            assert_eq!(n, 67);
         }
     }
 }

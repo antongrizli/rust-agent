@@ -39,6 +39,7 @@ pub struct SensorsConfig {
     pub tds: bool,
     pub websocket: bool,
     pub sqlite: bool,
+    pub lmdb: bool,
     pub quic: bool,
     pub http3_fallback_wait_ms: u64,
     pub grpc: bool,
@@ -78,7 +79,7 @@ const PAIRS: &[(&str, &str, &str)] = &[
 ];
 
 const CLIENTS: &[&str] = &[
-    "postgres", "mysql", "mongodb", "tds", "cql", "redis", "sqlite", "memcached", "dns",
+    "postgres", "mysql", "mongodb", "tds", "cql", "redis", "sqlite", "lmdb", "memcached", "dns",
 ];
 
 const EXTRA: &[&str] = &[
@@ -270,6 +271,7 @@ impl SensorsConfig {
             ("tds", &mut self.tds),
             ("websocket", &mut self.websocket),
             ("sqlite", &mut self.sqlite),
+            ("lmdb", &mut self.lmdb),
             ("quic", &mut self.quic),
             ("grpc", &mut self.grpc),
             ("codex", &mut self.codex),
@@ -315,6 +317,7 @@ impl Default for SensorsConfig {
             tds: true,
             websocket: true,
             sqlite: true,
+            lmdb: true,
             quic: true,
             http3_fallback_wait_ms: crate::http3::DEFAULT_FALLBACK_WAIT_MS,
             grpc: true,

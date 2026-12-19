@@ -41,7 +41,7 @@ For each logical switch in JSON use `true` or `false` without quotes. The short 
 |---|---|
 | Context | `native_otel`, `traceparent_extract`, `traceparent_inject`, `tokio_corr` |
 | HTTP and encryption | `http_server`, `http_client`, `http_plain`, `tls_rustls`, `tls_openssl`, `quic`, `grpc`, `websocket`, `dns` |
-| Databases and caching | `postgres`, `mysql`, `mongodb`, `cql`, `tds`, `sqlite`, `redis`, `memcached` |
+| Databases and caching | `postgres`, `mysql`, `mongodb`, `cql`, `tds`, `sqlite`, `lmdb`, `redis`, `memcached` |
 | Messaging | `nats`, `kafka`, `rabbitmq`, `mqtt` |
 | Anomalies | `lock_contention`, `long_poll`, `blocking_fsync`, `large_alloc`, `rust_panic` |
 | Collection and export | `static_memfd`, `tower_events`, `metrics`, `crash_flush` |
