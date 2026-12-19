@@ -45,6 +45,7 @@ static struct {
   poll_fn poll;
   poll_fn dealloc;
   uint8_t dealloc_idx;
+  uint8_t worker_loop;
 } hooks[MAX_HOOKS];
 static unsigned hook_count;
 static int active_mask; /* 0 = off, 1 = Vtable, 3 = Vtable + Hyper Waker */
@@ -435,11 +436,27 @@ rust_agent_http1_parent(char *tid, char *sid, uint8_t *flags, int consume) {
   return 1;
 }
 
-static poll_fn find_hook(word *task, int is_dealloc) {
+/* sensor-probe supplies ELF virtual addresses. Only
+ * accept poll methods referenced by an independently validated task table. */
+static int named_offset(const char *env, const char *prefix, word offset) {
+  size_t len = strlen(prefix);
+  while (env && *env) {
+    if (!strncmp(env, prefix, len)) {
+      const char *eq=env+len;
+      while (*eq>='0' && *eq<='9') ++eq;
+      if (*eq=='=' && strtoull(eq+1,NULL,16)==offset) return 1;
+    }
+    const char *sep=strchr(env,',');
+    env=sep ? sep+1 : NULL;
+  }
+  return 0;
+}
+
+static typeof(*hooks) *find_hook(word *task) {
   word *v = (word *)task[2];
   for (unsigned i = 0; i < hook_count; i++) {
     if (hooks[i].table == v)
-      return is_dealloc ? hooks[i].dealloc : hooks[i].poll;
+      return &hooks[i];
   }
   /* Legacy Tokio 1.x may store vtable at a different Header word offset (e.g. task[1..6]). */
   for (unsigned off = 1; off <= 6; off++) {
@@ -448,14 +465,15 @@ static poll_fn find_hook(word *task, int is_dealloc) {
     word *cand = (word *)task[off];
     for (unsigned i = 0; i < hook_count; i++) {
       if (hooks[i].table == cand)
-        return is_dealloc ? hooks[i].dealloc : hooks[i].poll;
+        return &hooks[i];
     }
   }
   return NULL;
 }
 
 __attribute__((unused)) static void observed_dealloc(word *task) {
-  poll_fn target = find_hook(task, 1);
+  typeof(*hooks) *hook = find_hook(task);
+  poll_fn target = hook ? hook->dealloc : NULL;
   drop_task((word)task);
   if (!target)
     __builtin_trap();
@@ -470,7 +488,8 @@ static void observed_poll(word *task) {
       tls_get_ctx(prev_tls.trace_id, prev_tls.span_id, &prev_tls.flags))
     prev_tls.valid = 1;
 
-  poll_fn target = find_hook(task, 0);
+  typeof(*hooks) *hook = find_hook(task);
+  poll_fn target = hook ? hook->poll : NULL;
   if (!target)
     __builtin_trap();
 
@@ -478,9 +497,12 @@ static void observed_poll(word *task) {
   apply_tls_ctx(&current.ctx);
 
   __atomic_fetch_add(&metric_tokio_polls_total, 1, __ATOMIC_RELAXED);
-  uint64_t poll_t0 = long_poll_threshold_ns ? tc_now_mono_ns() : 0;
+  /* The scheduler's outer blocking poll includes idle waits and nested
+   * tasks. Preserve its context boundary but time only actual task polls. */
+  int timed = long_poll_threshold_ns && !hook->worker_loop;
+  uint64_t poll_t0 = timed ? tc_now_mono_ns() : 0;
   target(task);
-  if (long_poll_threshold_ns) {
+  if (timed) {
     uint64_t dur = tc_now_mono_ns() - poll_t0;
     if (dur >= long_poll_threshold_ns) {
       __atomic_fetch_add(&metric_tokio_long_polls_total, 1, __ATOMIC_RELAXED);
@@ -1084,21 +1106,6 @@ static unsigned pool_markers(const void *p, size_t n) {
 }
 
 #include "unwind_table.h"
-/* sensor-probe supplies ELF virtual addresses. Only
- * accept poll methods referenced by an independently validated task table. */
-static int named_poll(const char *env, word offset) {
-  while (env && *env) {
-    if (!strncmp(env,"bt_poll",7)) {
-      const char *eq=env+7;
-      while (*eq>='0' && *eq<='9') ++eq;
-      if (*eq=='=' && strtoull(eq+1,NULL,16)==offset) return 1;
-    }
-    const char *sep=strchr(env,',');
-    env=sep ? sep+1 : NULL;
-  }
-  return 0;
-}
-
 static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
   (void)size;
   (void)arg;
@@ -1182,12 +1189,13 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
     if (n != 7)
       continue;
     int candidate = portable ? unwind_start(table,v[0]) && unwind_start(table,v[2]) :
-        by_name ? named_poll(symbols, v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
+        by_name ? named_offset(symbols, "bt_poll", v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
     if (!candidate || hook_count == MAX_HOOKS) {
       hook_count = 0;
       return 1;
     }
-    hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[2], 2};
+    hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[2], 2,
+        named_offset(symbols, "bt_worker", v[0] - info->dlpi_addr)};
   }
   /* Pass 2 (fallback): legacy Tokio 1.x Vtable (6 fn ptrs, no offset fields yet), validated by symbol or poll_shape. */
   if (!portable && hook_count == 0) {
@@ -1197,14 +1205,15 @@ static int scan(struct dl_phdr_info *info, size_t size, void *arg) {
         n++;
       if (n != 6)
         continue;
-      int candidate = by_name ? named_poll(symbols, v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
+      int candidate = by_name ? named_offset(symbols, "bt_poll", v[0]-info->dlpi_addr) : poll_shape(v[0], lo, hi)!=SHAPE_UNKNOWN;
       if (!candidate)
         continue;
       if (hook_count == MAX_HOOKS) {
         hook_count = 0;
         return 1;
       }
-      hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[1], 1};
+      hooks[hook_count++] = (typeof(*hooks)){v, (poll_fn)v[0], (poll_fn)v[1], 1,
+          named_offset(symbols, "bt_worker", v[0] - info->dlpi_addr)};
       v += 5;
     }
   }

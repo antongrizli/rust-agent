@@ -3,7 +3,7 @@
 [Documentation](https://antongrizli.github.io/rust-agent/) ·
 [Docker and Kubernetes injection, sensor settings and OTLP export](deploy/injection.md)
 
-[Release 0.1.5](https://github.com/antongrizli/rust-agent/releases/tag/v0.1.5) · `ghcr.io/antongrizli/rust-agent:0.1.5` · Linux AMD64 and ARM64
+[Release 0.1.6](https://github.com/antongrizli/rust-agent/releases/tag/v0.1.6) · `ghcr.io/antongrizli/rust-agent:0.1.6` · Linux AMD64 and ARM64
 
 rust-agent traces Rust applications without source changes, elevated privileges, or eBPF. It runs on Linux with glibc, Alpine with musl, and `FROM scratch` or `distroless` images. For standalone use, start with [agent-runner](core/agent-runner/README.md). Optionally configure the agent with a JSON file (`--config`, `RUST_AGENT_CONFIG`, or `./rust-agent.json`) and environment variables (`OTEL_*`, `RUST_AGENT_*`). The agent injects W3C trace context by default.
 
@@ -20,7 +20,7 @@ The example compiles a small Rust HTTP server inside Alpine and sends traces thr
 ```sh
 git clone --depth 1 https://github.com/antongrizli/rust-agent.git
 cd rust-agent/deploy/quickstart
-docker pull ghcr.io/antongrizli/rust-agent:0.1.5
+docker pull ghcr.io/antongrizli/rust-agent:0.1.6
 docker compose up -d
 curl -fsS --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:18080/orders
 ```
@@ -53,7 +53,9 @@ separate glibc, dynamic musl and static musl. The [worker checks](compatibility/
 show whether Redis and lock spans retain their HTTP parent on ARM64 and AMD64.
 See [how to reproduce the measurements](compatibility/README.md).
 
-Two coverage details for 0.1.5 matter when choosing a deployment.
+In 0.1.6, [slow Tokio polls](docs/site/sensors.md#slow-tokio-polls) keep their duration and request parent with unset span status. Run `sh scripts/test-pingora.sh` after `sh build-release.sh` to check debug and release Pingora proxies.
+
+Two coverage details for 0.1.6 matter when choosing a deployment.
 
 - Static AMD64 tracing needs an x86-64 Linux kernel. On ARM64, Rosetta runs the application with a warning and no static capture. The [full-system QEMU check](compatibility/README.md#static-amd64-on-arm64) verifies both HTTP and Kafka trees with the same binary.
 - On both glibc targets, heed 0.22.1 produced a linked `LMDB COMMIT` span for the synchronous metadata write. Memory-mapped reads and individual keys remain outside capture.

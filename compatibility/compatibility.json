@@ -1777,7 +1777,7 @@
     },
     "probe": {
       "c_tests": [],
-      "rust_tests": 35,
+      "rust_tests": 36,
       "source": "tools/sensor-probe/src"
     },
     "redis": {

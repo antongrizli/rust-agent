@@ -161,10 +161,14 @@ def verify_operation(spans: list[dict], op_name: str, min_spans: int,
             continue
         c0, c1 = int(ch["startTimeUnixNano"]), int(ch["endTimeUnixNano"])
         error = ch.get("status", {}).get("code", 0) == 2
-        if (error and expect_long_poll and ch["name"] == "tokio.long_poll"
+        if ch["name"] == "tokio.long_poll":
+            assert expect_long_poll, f"unexpected long poll in {op_name}"
+            assert ch.get("status", {}).get("code", 0) == 0, "long poll must have UNSET status"
+            assert all(a["key"] != "error.type" for a in ch.get("attributes", []))
+        if (expect_long_poll and ch["name"] == "tokio.long_poll"
                 and normalize_kind(ch.get("kind")) == "INTERNAL"
                 and ch.get("parentSpanId") == srv["spanId"]
-                and any(a["key"] == "error.type" and a["value"].get("stringValue") == "blocking_async_executor"
+                and any(a["key"] == "tokio.poll.reason" and a["value"].get("stringValue") == "blocking_async_executor"
                         for a in ch.get("attributes", []))):
             # Tokio reports the entire poll, which can return after the response write.
             assert s0 <= c0 < s1 and c0 < c1, f"{op_name}: invalid long poll interval [{c0}..{c1}]"
@@ -189,7 +193,7 @@ def main() -> None:
     p.add_argument("--service", required=True)
     p.add_argument("--expect-op", action="append", default=[], help="op_name=min_spans")
     p.add_argument("--expect-long-poll", action="append", default=[], metavar="OP",
-                   help="Require one additional blocking_async_executor error under this --expect-op")
+                   help="Require one additional long poll diagnostic under this --expect-op")
     p.add_argument("--expect-any-op", action="append", default=[], help="operation that must exist (e.g. Kafka)")
     p.add_argument("--forbid-secret", action="append", default=[])
     p.add_argument("--allow-outside-op", action="append", default=[])

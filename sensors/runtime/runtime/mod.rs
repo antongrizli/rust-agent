@@ -137,7 +137,7 @@ impl RuntimeDecoder {
         let (name, err_type) = if is_tpol {
             attributes.insert("tokio.poll.duration_ms".into(), json!(dur_ms));
             attributes.insert("tokio.task.address".into(), json!(addr));
-            attributes.insert("error.type".into(), json!("blocking_async_executor"));
+            attributes.insert("tokio.poll.reason".into(), json!("blocking_async_executor"));
             ("tokio.long_poll", "blocking_async_executor")
         } else {
             attributes.insert("os.mutex.wait_ms".into(), json!(dur_ms));
@@ -156,7 +156,7 @@ impl RuntimeDecoder {
             name: name.into(),
             start_unix_ns: (l.wall_ns as u64).saturating_sub(dur_ns),
             duration_ns: dur_ns,
-            status: "ERROR".into(),
+            status: if is_tpol { "UNSET" } else { "ERROR" }.into(),
             outcome: Some(err_type.into()),
             attributes,
         });
@@ -203,11 +203,12 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].kind, "INTERNAL");
         assert_eq!(out[0].name, "tokio.long_poll");
-        assert_eq!(out[0].status, "ERROR");
+        assert_eq!(out[0].status, "UNSET");
+        assert!(!out[0].attributes.contains_key("error.type"));
         assert_eq!(out[0].duration_ns, 75_000_000);
         assert_eq!(out[0].start_unix_ns, 25_000_000);
         assert_eq!(out[0].parent_span_id.as_deref(), Some("abcdef1234567890"));
-        assert_eq!(out[0].attributes["error.type"], "blocking_async_executor");
+        assert_eq!(out[0].attributes["tokio.poll.reason"], "blocking_async_executor");
         assert_eq!(out[0].attributes["tokio.poll.duration_ms"], 75.0);
 
         assert_eq!(out[1].kind, "INTERNAL");

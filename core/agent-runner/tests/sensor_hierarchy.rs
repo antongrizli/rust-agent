@@ -231,7 +231,10 @@ fn dns_websocket_and_semantic_enrichment_hierarchy() {
 #[test]
 fn runtime_anomalies_hierarchy() {
     let sc = fixtures::scenario_runtime_anomalies(BASE_WALL_NS, "rt-svc");
-    for name in ["GET", "lock.contention"] {
+    let poll = sc.spans.iter().find(|s| s.name == "tokio.long_poll").unwrap();
+    assert_eq!(poll.status, "UNSET");
+    assert!(!poll.attributes.contains_key("error.type"));
+    for name in ["GET", "lock.contention", "tokio.long_poll"] {
         let span = sc.spans.iter().find(|s| s.name == name).unwrap();
         assert_eq!(span.parent_span_id.as_deref(), Some("7777777777770001"));
         assert_eq!(span.trace_id, "77777777777777777777777777777707");

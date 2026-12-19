@@ -1448,7 +1448,7 @@ pub fn scenario_runtime_anomalies(base_wall_ns: u128, service: &str) -> SensorSc
 
     spans.extend(dec.push_parsed_line(line(
         'R',
-        100_000_000,
+        30_000_000,
         base_wall_ns,
         "fd:80",
         b"POST /heavy HTTP/1.1\r\nHost: api.local\r\n\r\n".to_vec(),
@@ -1459,7 +1459,7 @@ pub fn scenario_runtime_anomalies(base_wall_ns: u128, service: &str) -> SensorSc
         120_000_000,
         base_wall_ns,
         "0x2",
-        b"TPOL 15000000 0x7f001111".to_vec(),
+        b"TPOL 80000000 0x7f001111".to_vec(),
         srv_ctx.clone(),
     )));
     spans.extend(dec.push_parsed_line(line(

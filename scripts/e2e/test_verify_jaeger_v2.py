@@ -46,8 +46,7 @@ class TestVerifyJaegerV2(unittest.TestCase):
         server = mk_span("t", "s", None, 2, op)
         query = mk_span("t", "q", "s", 3, "SELECT users")
         poll = mk_span("t", "p", "s", 1, "tokio.long_poll")
-        poll["status"] = {"code": 2}
-        poll["attributes"] = [{"key": "error.type", "value": {"stringValue": "blocking_async_executor"}}]
+        poll["attributes"] = [{"key": "tokio.poll.reason", "value": {"stringValue": "blocking_async_executor"}}]
         trace = [server, query, poll]
         self.assertEqual(vj.verify_operation(trace, op, 2, False, True), 1)
         overrun = [server, query, dict(poll, endTimeUnixNano="2001")]
@@ -56,6 +55,8 @@ class TestVerifyJaegerV2(unittest.TestCase):
         with self.assertRaises(AssertionError):
             vj.verify_operation(trace, op, 2, False, False)
         for invalid in (
+            [server, query, dict(poll, status={"code": 2})],
+            [server, query, dict(poll, attributes=poll["attributes"] + [{"key": "error.type"}])],
             [server, poll], [server, query], trace + [dict(poll, spanId="extra")],
             [server, dict(query, status={"code": 2}), poll],
             [server, query, dict(poll, parentSpanId="q")],

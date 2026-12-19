@@ -568,6 +568,13 @@ int main(void) {
     /* Re-bind task A with ctx first */
     put_task((word)fake_task_a, &parent);
     hooks[0].poll = slow_poll;
+    assert(named_offset("bt_poll0=11,bt_worker0=22", "bt_worker", 0x22));
+    assert(!named_offset("bt_poll0=11,bt_worker0=22", "bt_worker", 0x11));
+    hooks[0].worker_loop = 1;
+    observed_poll(fake_task_a);
+    assert(stub_rt_events == before_ev);
+    hooks[0].worker_loop = 0;
+    put_task((word)fake_task_a, &parent);
     observed_poll(fake_task_a);
     assert(stub_rt_events > before_ev);
     assert(strncmp(stub_last_rt, "TPOL ", 5) == 0);

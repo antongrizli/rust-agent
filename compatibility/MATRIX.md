@@ -165,6 +165,6 @@ Rust counts are literal `#[test]` declarations in the source subtree. C counts a
 | [rustls-quic](https://github.com/antongrizli/rust-agent/tree/main/sensors/http/rustls-quic) | component | 1 | 0 | — |
 | [tower-events](https://github.com/antongrizli/rust-agent/tree/main/sensors/http/tower-events/src) | component | 3 | 0 | — |
 | [correlation](https://github.com/antongrizli/rust-agent/tree/main/core/correlation) | component | 4 | 0 | — |
-| [probe](https://github.com/antongrizli/rust-agent/tree/main/tools/sensor-probe/src) | component | 35 | 0 | — |
+| [probe](https://github.com/antongrizli/rust-agent/tree/main/tools/sensor-probe/src) | component | 36 | 0 | — |
 
 Scenarios referenced directly in tests outside the Jaeger export list — `env_sensors`, `http2_mux`, `mqtt_role`, `preload_otlp`.

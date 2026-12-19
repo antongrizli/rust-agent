@@ -30,6 +30,21 @@ fn same_link(app: &[u8], symbols: &[u8]) -> bool {
         && build_id(app).is_some_and(|id| Some(id) == build_id(symbols))
 }
 
+// Tokio runs its scheduler loop inside a blocking task. Its poll measures
+// worker lifetime, including idle waits, rather than async executor latency.
+fn worker_poll(name: &str) -> bool {
+    name.starts_with("tokio::runtime::task::raw::poll::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::")
+        && name.ends_with(">, tokio::runtime::blocking::schedule::BlockingSchedule>")
+}
+
+#[test]
+fn distinguishes_scheduler_loop_from_user_tasks() {
+    let worker = "tokio::runtime::task::raw::poll::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>";
+    assert!(worker_poll(worker));
+    assert!(!worker_poll(&worker.replace("worker::Launch", "app::Launch")));
+    assert!(!worker_poll(&worker[..worker.len() - 1]));
+}
+
 fn entry(raw: &str) -> Option<&'static str> {
     match raw {
         "rd_kafka_msg_new0" => return Some("bk_new"),
@@ -196,10 +211,7 @@ fn resolve(
                 }
                 continue;
             }
-            if scheduler_only {
-                continue;
-            }
-            if native
+            if !scheduler_only && native
                 && row[4] & 15 == 6
                 && u16_at(row, 6) != Some(0)
                 && u64_at(row, 16) == Some(64)
@@ -222,9 +234,15 @@ fn resolve(
             let Some(raw) = cstr(strings, u32_at(row, 0).unwrap() as usize) else {
                 continue;
             };
+            if scheduler_only && !(raw.contains("tokio") && raw.contains("poll")) {
+                continue;
+            }
             let Some(name) = entry(raw) else {
                 continue;
             };
+            if scheduler_only && name != "bt_poll" {
+                continue;
+            }
             if va == 0
                 || (matches!(name, "bk_new" | "bk_partition" | "bn_read")
                     && u64_at(row, 16).unwrap() < 32)
@@ -235,6 +253,12 @@ fn resolve(
                 && let Some(names) = &mut keep
             {
                 names.insert(raw.into());
+            }
+            if name == "bt_poll" && raw.contains("Launch")
+                && let Ok(symbol) = rustc_demangle::try_demangle(raw)
+                && worker_poll(&format!("{symbol:#}"))
+            {
+                candidates.entry("bt_worker").or_default().insert(va);
             }
             candidates.entry(name).or_default().insert(va);
         }
@@ -247,13 +271,13 @@ fn resolve(
         candidates.entry("condvar_end").or_default().insert(end);
     }
     for (name, values) in candidates {
-        let poll = name == "bt_poll";
+        let poll = matches!(name, "bt_poll" | "bt_worker");
         if (!poll && values.len() != 1) || values.len() > 1024 {
             continue;
         }
         for (i, va) in values.into_iter().enumerate() {
             let key = if poll {
-                format!("bt_poll{i}")
+                format!("{name}{i}")
             } else {
                 name.to_string()
             };

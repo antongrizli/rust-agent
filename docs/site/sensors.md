@@ -156,3 +156,25 @@ launcher to finish flushing before checking for orphans.
 ```json
 --8<-- "deploy/rust-agent.example.json"
 ```
+
+## Slow Tokio polls
+
+Starting with 0.1.6, a `tokio.long_poll` span has OpenTelemetry status
+`UNSET` and omits `error.type`. A slow poll can delay other tasks even
+when the request succeeds. HTTP failures still appear on the HTTP spans.
+
+In Jaeger, select the service and search for operation `tokio.long_poll`.
+Inspect `tokio.poll.duration_ms` and the parent request. Update any alerts
+that previously matched `error.type=blocking_async_executor` to use
+`tokio.poll.reason=blocking_async_executor`. Existing traces retain their
+original status.
+
+The default threshold is 50 ms. Set `RUST_AGENT_LONG_POLL_MS` on the
+monitored process to change it. With matching Tokio symbols, the agent
+excludes scheduler worker lifetimes from poll timing while measuring
+the application tasks those workers run.
+
+The [Pingora test](https://github.com/antongrizli/rust-agent/blob/main/scripts/test-pingora.sh)
+checks debug and release HTTP/1.1 proxies with symbols. It deliberately
+blocks one request for 80 ms and verifies that the diagnostic and upstream
+call share the incoming request as their parent.

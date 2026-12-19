@@ -8,7 +8,12 @@ and ARM64 with glibc, musl and fully static binaries.
 [Deploy with Docker](deployment.md#docker-with-environment-variables){ .md-button .md-button--primary }
 [Deploy on Kubernetes](deployment.md#kubernetes-with-environment-variables){ .md-button }
 
-## What's new in 0.1.5
+## What's new in 0.1.6
+
+- [Slow Tokio polls](sensors.md#slow-tokio-polls) appear as timing diagnostics with unset span status.
+- The agent uses Tokio symbols to correlate unoptimized Pingora requests and distinguish scheduler worker loops from application polls.
+
+## Changes in 0.1.5
 
 - Trace HTTP/1 Chat Completions, including streamed tool calls and token usage.
   The [Goose fixture](https://github.com/antongrizli/rust-agent/tree/main/experiments/goose)
@@ -43,8 +48,8 @@ for the expected trace shape and limitations.
 With Docker running, pull the versioned image and run a short process.
 
 ```sh
-docker pull ghcr.io/antongrizli/rust-agent:0.1.5
-docker run --rm ghcr.io/antongrizli/rust-agent:0.1.5 -- /bin/true
+docker pull ghcr.io/antongrizli/rust-agent:0.1.6
+docker run --rm ghcr.io/antongrizli/rust-agent:0.1.6 -- /bin/true
 ```
 
 Look for `"agent_runner":true` and exit code 0. This verifies startup.

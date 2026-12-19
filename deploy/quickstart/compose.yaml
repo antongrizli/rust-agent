@@ -7,7 +7,7 @@ services:
     volumes: ["./collector.yaml:/etc/otelcol/config.yaml:ro"]
     depends_on: [jaeger]
   bundle:
-    image: ghcr.io/antongrizli/rust-agent:0.1.5
+    image: ghcr.io/antongrizli/rust-agent:0.1.6
     entrypoint: ["cp", "-R", "/opt/rust-agent/.", "/bundle/"]
     volumes: ["agent:/bundle"]
   orders:
